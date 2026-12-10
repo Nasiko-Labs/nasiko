@@ -2,7 +2,8 @@
  * The workspace's rail (`/code/$sessionId`): Code's heading and New session (back to the launcher), then the caller's
  * coding sessions as compact rows (a state dot, the title, harness · repository · time, and the ⋯ menu that
  * `SessionActions` is: Suspend while it runs, Rename, Delete; deleting the open one goes back to `/code`), the open
- * one marked, and Load more. The same list as `/code`'s (`useCodingSessions`), so both read one cache. Rows are Chat's
+ * one marked, and Load more. The dot is the session's one status (`logic.ts` `sessionStatus`, as the list's badge),
+ * an unread one's title stands out; the open session has nothing unread. The same list as `/code`'s (`useCodingSessions`), so both read one cache. Rows are Chat's
  * rail rows (`RAIL_ROW`, the open one `RAIL_ROW_ACTIVE`) and the header is Chat's rail header.
  */
 import { Link } from '@tanstack/react-router'
@@ -19,23 +20,21 @@ import {
   type CodingSession,
   type Harness,
 } from '@nasiko/features/chat/coding/api'
-import { sessionStateLabel, type RuntimeState } from '@nasiko/features/chat/coding/session'
+import { useCodingSignals } from '@nasiko/features/chat/coding/signals'
 import { RAIL_ROW, RAIL_ROW_ACTIVE } from '@nasiko/features/chat/components/turnStyles'
 import { copy } from '../copy'
-import { harnessLabel, lastActivity, shortRepo, storedState } from '../logic'
+import {
+  harnessLabel,
+  isUnread,
+  lastActivity,
+  sessionStatus,
+  shortRepo,
+  statusLabel,
+} from '../logic'
 import type { CodeSessionSearch } from '../search'
+import { useSeen } from '../seen'
 import { SessionActions } from './SessionActions'
-
-/**
- * The state dot, in the state badge's colours (`SESSION_STATE_BADGE`): running works, starting is on its way, going to
- * sleep warns, sleeping is quiet. The state is in words for screen readers.
- */
-const DOT: Record<RuntimeState, string> = {
-  running: 'text-success',
-  starting: 'text-info',
-  stopping: 'text-warning',
-  parked: 'text-muted-foreground',
-}
+import { StatusDot } from './SessionStatus'
 
 /**
  * A rail row: its link (`children`), its ⋯ menu over the link's right end (shown on hover or focus, on the open row,
@@ -83,12 +82,15 @@ function RailRow({
 }
 
 export function SessionRail({
+  userId,
   activeId,
   catalog,
   carry,
   onNavigate,
   ref: newSessionRef,
 }: {
+  /** The viewer: whose approvals, turns and seen sessions the statuses read. */
+  userId: string
   activeId: string
   catalog?: readonly Harness[]
   carry: CodeSessionSearch
@@ -99,6 +101,11 @@ export function SessionRail({
   const list = useCodingSessions()
   const rows = codingSessionRows(list.data)
   const now = useFrozenNow(list.dataUpdatedAt).getTime()
+  const signals = useCodingSignals(
+    userId,
+    rows.map((s) => s.session_id),
+  )
+  const seen = useSeen(userId)
   const focusNewSession = () => {
     if (newSessionRef && typeof newSessionRef === 'object') newSessionRef.current?.focus()
   }
@@ -141,7 +148,12 @@ export function SessionRail({
           <ul className="space-y-0.5">
             {rows.map((s) => {
               const active = s.session_id === activeId
-              const state = storedState(s)
+              const status = sessionStatus(s, {
+                approvals: signals.approvals.get(s.session_id) ?? 0,
+                live: signals.live.has(s.session_id),
+                open: active,
+                seen,
+              })
               const repo = shortRepo(s.workspace_repo)
               const at = lastActivity(s)
               const facts = [
@@ -171,15 +183,15 @@ export function SessionRail({
                     data-testid="code-rail-row"
                     className={cn(RAIL_ROW, 'pr-10', active && RAIL_ROW_ACTIVE)}
                   >
-                    <span
-                      aria-hidden
-                      className={cn(
-                        'size-2 shrink-0 rounded-full bg-current',
-                        state ? DOT[state] : 'text-transparent',
-                      )}
-                    />
+                    <StatusDot status={status} />
                     <span className="min-w-0 flex-1">
-                      <span className={cn('block truncate text-sm', active && 'font-medium')}>
+                      <span
+                        className={cn(
+                          'block truncate text-sm',
+                          active && 'font-medium',
+                          isUnread(status) && 'font-semibold',
+                        )}
+                      >
                         {s.title || copy.untitled}
                       </span>
                       <span
@@ -191,7 +203,7 @@ export function SessionRail({
                         {facts.join(' · ')}
                       </span>
                     </span>
-                    {state ? <span className="sr-only">, {sessionStateLabel(state)}</span> : null}
+                    {status ? <span className="sr-only">, {statusLabel(status)}</span> : null}
                   </Link>
                 </RailRow>
               )

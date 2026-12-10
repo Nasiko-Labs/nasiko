@@ -5,10 +5,11 @@
 //! an agent that lies. A call with no kind, or a kind this code has not met, is [`Action::Other`],
 //! which no mode below `auto` ever allows silently.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 use nasiko_acp_client::RequestPermissionRequest;
-use nasiko_acp_client::sdk::schema::v1::{ToolCallContent, ToolCallUpdateFields, ToolKind};
+use nasiko_acp_client::sdk::v1::schema::{ToolCallContent, ToolCallUpdateFields, ToolKind};
 use nasiko_types::session_mode::Action;
 use serde_json::Value;
 
@@ -63,12 +64,35 @@ fn paths_of(fields: &ToolCallUpdateFields) -> Vec<PathBuf> {
         .content
         .iter()
         .flatten()
-        .filter_map(|content| match content {
-            ToolCallContent::Diff(diff) => Some(diff.path.clone()),
-            _ => None,
-        });
+        .filter_map(diff_path)
+        .cloned();
     let raw = fields.raw_input.iter().flat_map(raw_input_paths);
     located.chain(diffed).chain(raw).collect()
+}
+
+/// Whether a file change's request may hide where a file ends up. An adapter whose request carries
+/// no `rawInput` to read the call from (`@agentclientprotocol/codex-acp` asking about a patch) names
+/// where each file *starts* in `locations`, and where each *ends up* only in its diffs: the same
+/// file, or a move's destination. Each file has one location, and at most one place it ends up, so
+/// when the diffs name fewer distinct files than the locations do, some file's end is not shown (a
+/// move whose diff was too large to send, or a request that came before its call's diffs). Read
+/// with the diffs the call streamed before it (the client completes the request with them).
+pub fn hides_a_destination(fields: &ToolCallUpdateFields) -> bool {
+    let starts: HashSet<&PathBuf> = fields.locations.iter().flatten().map(|l| &l.path).collect();
+    let ends: HashSet<&PathBuf> = fields
+        .content
+        .iter()
+        .flatten()
+        .filter_map(diff_path)
+        .collect();
+    ends.len() < starts.len()
+}
+
+fn diff_path(content: &ToolCallContent) -> Option<&PathBuf> {
+    match content {
+        ToolCallContent::Diff(diff) => Some(&diff.path),
+        _ => None,
+    }
 }
 
 fn raw_input_paths(raw: &Value) -> impl Iterator<Item = PathBuf> + '_ {
@@ -81,7 +105,7 @@ fn raw_input_paths(raw: &Value) -> impl Iterator<Item = PathBuf> + '_ {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallLocation, ToolCallUpdate};
+    use nasiko_acp_client::sdk::v1::schema::{Diff, ToolCallLocation, ToolCallUpdate};
     use serde_json::json;
 
     fn request(fields: ToolCallUpdateFields) -> RequestPermissionRequest {
@@ -170,6 +194,45 @@ mod tests {
             .kind(ToolKind::Edit)
             .raw_input(json!({ "path": 7, "filepath": null }));
         assert!(action_of(&request(fields)).paths.is_empty());
+    }
+
+    fn patch(starts: &[&str], ends: &[&str]) -> ToolCallUpdateFields {
+        ToolCallUpdateFields::new()
+            .kind(ToolKind::Edit)
+            .locations(
+                starts
+                    .iter()
+                    .map(|p| ToolCallLocation::new(*p))
+                    .collect::<Vec<_>>(),
+            )
+            .content(
+                ends.iter()
+                    .map(|p| ToolCallContent::Diff(Diff::new(*p, "new")))
+                    .collect::<Vec<_>>(),
+            )
+    }
+
+    #[test]
+    fn a_patch_whose_diffs_show_every_file_hides_nothing() {
+        // An update shows its own file, once per hunk; a move shows its destination.
+        assert!(!hides_a_destination(&patch(&["/w/a"], &["/w/a", "/w/a"])));
+        assert!(!hides_a_destination(&patch(&["/w/a"], &["/etc/b"])));
+        assert!(!hides_a_destination(&patch(
+            &["/w/a", "/w/b"],
+            &["/w/a", "/w/c"]
+        )));
+        assert!(!hides_a_destination(&ToolCallUpdateFields::new()));
+    }
+
+    #[test]
+    fn a_patch_with_fewer_diffs_than_files_may_hide_a_destination() {
+        assert!(hides_a_destination(&patch(&["/w/a"], &[])));
+        let no_content = ToolCallUpdateFields::new()
+            .kind(ToolKind::Edit)
+            .locations(vec![ToolCallLocation::new("/w/a")]);
+        assert!(hides_a_destination(&no_content));
+        // One file moved to a shown place, another whose diff never came.
+        assert!(hides_a_destination(&patch(&["/w/a", "/w/b"], &["/w/c"])));
     }
 
     #[test]

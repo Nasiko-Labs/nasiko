@@ -22,7 +22,6 @@ use super::chat::{
 };
 use crate::LlmRouterCtx;
 use crate::error::GatewayError;
-use crate::guardrail::GuardrailOutcome;
 use crate::inbound::responses::{
     ResponsesRequest, ResponsesStreamRenderer, TerminalOutcome, parse_request, render_response,
 };
@@ -153,10 +152,6 @@ async fn responses_core_as(
         turn_ordinal: user_turn_ordinal(body.get("input")),
         is_tool_continuation: is_tool_continuation(body.get("input")),
         query,
-        needs_tools: body
-            .get("tools")
-            .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty()),
     };
     let mut routed = resolve_routed_request_scoped(
         ctx,
@@ -174,32 +169,6 @@ async fn responses_core_as(
     )
     .await?;
     routed.compression = compress_input(ctx, &routed, &mut body).await;
-
-    // ── content guardrail seam (request) ──────────────────────────────────────────────────
-    // One scan on the raw `input` array, before the native/translated split below: the native
-    // path forwards `body` untouched otherwise, and the translated path parses this same body
-    // via `parse_request` a few lines down — so scanning it here covers both.
-    match scan_responses_input(ctx, &mut body).await {
-        GuardrailOutcome::Pass => {}
-        GuardrailOutcome::Redacted(findings) => {
-            tracing::info!(
-                target: "nasiko::llm_router::guardrail",
-                agent_id = %routed.agent_id,
-                rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
-                "content guardrail: request redacted before dispatch"
-            );
-        }
-        GuardrailOutcome::Rejected(reason) => {
-            tracing::info!(
-                target: "nasiko::llm_router::guardrail",
-                agent_id = %routed.agent_id,
-                %reason,
-                "content guardrail: request rejected"
-            );
-            return Err(GatewayError::BadRequest(reason));
-        }
-    }
-
     let attempts = fallback::build_attempts(&routed.resolved, &ctx.cfg);
     let native_primary = routed.resolved.provider == "openai";
     let mut translated = if native_primary {
@@ -457,43 +426,14 @@ async fn translated_attempt(
                         cached_tokens: None,
                         reasoning_tokens: None,
                     });
-                    let mut value = render_response(chat, &attempt.model, &parsed.tool_kinds)
-                        .map_err(|error| {
+                    let value = render_response(chat, &attempt.model, &parsed.tool_kinds).map_err(
+                        |error| {
                             guard.fail("render", Some(CallFailure::new("parse", None)), &error);
                             classify_translated_error(ProviderError::Parse(error.to_string()))
-                        })?;
-
-                    // ── content guardrail seam (response, translated path) ───────────────────
-                    // Same scan as the native passthrough's `nonstream_response`, over the
-                    // Responses-shaped JSON this path rendered from the provider's own reply. A
-                    // rejected reply is still billed below: the provider answered and charged.
-                    let rejected = match scan_responses_output(ctx, &mut value).await {
-                        GuardrailOutcome::Pass => None,
-                        GuardrailOutcome::Redacted(findings) => {
-                            tracing::info!(
-                                target: "nasiko::llm_router::guardrail",
-                                agent_id = %routed.agent_id,
-                                rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
-                                "content guardrail: response redacted"
-                            );
-                            None
-                        }
-                        GuardrailOutcome::Rejected(reason) => {
-                            tracing::info!(
-                                target: "nasiko::llm_router::guardrail",
-                                agent_id = %routed.agent_id,
-                                %reason,
-                                "content guardrail: response rejected"
-                            );
-                            Some(reason)
-                        }
-                    };
-
+                        },
+                    )?;
                     let outcome = response_outcome(&value);
-                    let finish_reason = match rejected {
-                        Some(_) => Some(crate::guardrail::REJECTED_FINISH_REASON.to_string()),
-                        None => outcome.map(outcome_finish_reason).or(finish_reason),
-                    };
+                    let finish_reason = outcome.map(outcome_finish_reason).or(finish_reason);
                     guard.disarm();
                     log_response_usage(
                         ctx,
@@ -508,11 +448,6 @@ async fn translated_attempt(
                             request_bytes: Some(crate::brevity::estimated_bytes(&parsed.chat)),
                         },
                     );
-                    if let Some(reason) = rejected {
-                        return Err(TranslatedAttemptError::Configuration(
-                            GatewayError::BadRequest(reason),
-                        ));
-                    }
                     return Ok(mark_lossy(Json(value).into_response()));
                 }
                 Err(error) => {
@@ -595,7 +530,6 @@ fn translated_stream_response(
         state: Arc::clone(&usage_state),
     };
     let model = attempt.model.clone();
-    let content_guardrail = ctx.content_guardrail.clone();
     let mut renderer = ResponsesStreamRenderer::new(model.clone(), parsed.tool_kinds.clone());
     let stream = async_stream::stream! {
         let _guard = guard;
@@ -614,13 +548,6 @@ fn translated_stream_response(
                     }
                     if let Some(reason) = chunk.choices.first().and_then(|choice| choice.finish_reason.clone()) {
                         usage_state.lock().unwrap_or_else(|error| error.into_inner()).finish_reason = Some(reason);
-                    }
-                    // Log-only: a streamed reply is not redacted or blocked in place (see
-                    // `ContentGuardrail::scan_stream_chunk`'s docs).
-                    if let Some(text) = chunk.choices.first().and_then(|c| c.delta.content.as_deref())
-                        && !text.is_empty()
-                    {
-                        content_guardrail.scan_stream_chunk(text).await;
                     }
                     for frame in renderer.render(chunk) { yield Ok(frame); }
                 }
@@ -672,81 +599,6 @@ fn forward_request_headers(
     request
 }
 
-/// Collects one Responses `input`/`output` item's text — whichever of `content` (a conversation
-/// message item) or `output` (a tool-result item) it carries, as a bare string or as the
-/// `"text"` of each part.
-fn item_text_slots<'a>(item: &'a mut Value, slots: &mut Vec<&'a mut String>) {
-    let Some(fields) = item.as_object_mut() else {
-        return;
-    };
-    for (key, field) in fields.iter_mut() {
-        if key != "content" && key != "output" {
-            continue;
-        }
-        match field {
-            Value::String(text) => slots.push(text),
-            Value::Array(parts) => {
-                for part in parts.iter_mut() {
-                    if let Some(Value::String(text)) = part.get_mut("text") {
-                        slots.push(text);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
-/// Scans every collected string as one batch — one policy read per request, not per fragment
-/// — and writes the (possibly redacted) results back in place.
-async fn scan_text_slots(ctx: &LlmRouterCtx, slots: Vec<&mut String>) -> GuardrailOutcome {
-    if slots.is_empty() {
-        return GuardrailOutcome::Pass;
-    }
-    let mut texts: Vec<String> = slots.iter().map(|text| (**text).clone()).collect();
-    let outcome = ctx.content_guardrail.scan_texts(&mut texts).await;
-    for (slot, text) in slots.into_iter().zip(texts) {
-        *slot = text;
-    }
-    outcome
-}
-
-/// Request-side content-guardrail scan over the Responses `instructions` and `input` (a bare
-/// string or an array of items). Run once, before the native/translated split, so both paths
-/// are covered by one scan.
-async fn scan_responses_input(ctx: &LlmRouterCtx, body: &mut Value) -> GuardrailOutcome {
-    let Some(fields) = body.as_object_mut() else {
-        return GuardrailOutcome::Pass;
-    };
-    let mut slots = Vec::new();
-    for (key, field) in fields.iter_mut() {
-        match (key.as_str(), field) {
-            ("instructions" | "input", Value::String(text)) => slots.push(text),
-            ("input", Value::Array(items)) => {
-                for item in items.iter_mut() {
-                    item_text_slots(item, &mut slots);
-                }
-            }
-            _ => {}
-        }
-    }
-    scan_text_slots(ctx, slots).await
-}
-
-/// Response-side content-guardrail scan over the Responses `output` array — the final
-/// Responses-shaped JSON, whether rendered natively by OpenAI or translated from another
-/// provider's reply.
-async fn scan_responses_output(ctx: &LlmRouterCtx, value: &mut Value) -> GuardrailOutcome {
-    let Some(items) = value.get_mut("output").and_then(Value::as_array_mut) else {
-        return GuardrailOutcome::Pass;
-    };
-    let mut slots = Vec::new();
-    for item in items.iter_mut() {
-        item_text_slots(item, &mut slots);
-    }
-    scan_text_slots(ctx, slots).await
-}
-
 async fn nonstream_response(
     ctx: &LlmRouterCtx,
     upstream: reqwest::Response,
@@ -768,14 +620,12 @@ async fn nonstream_response(
             return Err(GatewayError::Upstream(error.to_string()));
         }
     };
-    let mut parsed = serde_json::from_slice::<Value>(&bytes).ok();
+    let parsed = serde_json::from_slice::<Value>(&bytes).ok();
     let details = parsed
         .as_ref()
         .and_then(|value| response_usage(value.get("usage")));
     let outcome = parsed.as_ref().and_then(response_outcome);
     let request_bytes = guard.request_bytes();
-    // Captured before `routed` moves into `log_response_usage` below.
-    let agent_id = routed.agent_id.clone();
     guard.disarm();
     log_response_usage(
         ctx,
@@ -790,42 +640,7 @@ async fn nonstream_response(
             request_bytes,
         },
     );
-
-    // ── content guardrail seam (response, native passthrough) ────────────────────────────
-    // The provider already answered — accounted for above — so this only decides what reaches
-    // the caller. `parsed` was already built for usage extraction above, so scanning it here
-    // costs no extra parse; only a real match pays for re-serializing the body.
-    let body = match parsed.as_mut() {
-        Some(value) => match scan_responses_output(ctx, value).await {
-            GuardrailOutcome::Pass => Body::from(bytes),
-            GuardrailOutcome::Redacted(findings) => {
-                tracing::info!(
-                    target: "nasiko::llm_router::guardrail",
-                    %agent_id,
-                    rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
-                    "content guardrail: response redacted"
-                );
-                match serde_json::to_vec(value) {
-                    Ok(redacted) => Body::from(redacted),
-                    Err(error) => {
-                        tracing::error!(%error, "content guardrail: failed to re-serialize a redacted Responses reply; forwarding it unredacted");
-                        Body::from(bytes)
-                    }
-                }
-            }
-            GuardrailOutcome::Rejected(reason) => {
-                tracing::info!(
-                    target: "nasiko::llm_router::guardrail",
-                    %agent_id,
-                    %reason,
-                    "content guardrail: response rejected"
-                );
-                return Err(GatewayError::BadRequest(reason));
-            }
-        },
-        None => Body::from(bytes),
-    };
-    build_success_response(status, &headers, body)
+    build_success_response(status, &headers, Body::from(bytes))
 }
 
 fn stream_response(
@@ -849,15 +664,14 @@ fn stream_response(
         state: Arc::clone(&state),
     };
     let bytes = upstream.bytes_stream();
-    let content_guardrail = ctx.content_guardrail.clone();
     let stream = async_stream::stream! {
         let _guard = guard;
-        let mut inspector = SseInspector::new(Arc::clone(&state), content_guardrail);
+        let mut inspector = SseInspector::new(Arc::clone(&state));
         futures::pin_mut!(bytes);
         while let Some(next) = bytes.next().await {
             match next {
                 Ok(chunk) => {
-                    inspector.push(&chunk).await;
+                    inspector.push(&chunk);
                     yield Ok::<Bytes, std::io::Error>(chunk);
                 }
                 Err(error) => {
@@ -869,7 +683,7 @@ fn stream_response(
                 }
             }
         }
-        inspector.finish().await;
+        inspector.finish();
     };
     build_success_response(status, &headers, Body::from_stream(stream))
 }
@@ -933,24 +747,19 @@ struct SseInspector {
     oversized: bool,
     separator_tail: Vec<u8>,
     state: Arc<Mutex<ResponseStreamState>>,
-    content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
 }
 
 impl SseInspector {
-    fn new(
-        state: Arc<Mutex<ResponseStreamState>>,
-        content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
-    ) -> Self {
+    fn new(state: Arc<Mutex<ResponseStreamState>>) -> Self {
         Self {
             event: Vec::new(),
             oversized: false,
             separator_tail: Vec::new(),
             state,
-            content_guardrail,
         }
     }
 
-    async fn push(&mut self, chunk: &[u8]) {
+    fn push(&mut self, chunk: &[u8]) {
         for &byte in chunk {
             if self.oversized {
                 self.separator_tail.push(byte);
@@ -966,7 +775,7 @@ impl SseInspector {
             self.event.push(byte);
             if let Some(separator_len) = separator_len_at_end(&self.event) {
                 self.event.truncate(self.event.len() - separator_len);
-                inspect_event(&self.event, &self.state, &self.content_guardrail).await;
+                inspect_event(&self.event, &self.state);
                 self.event.clear();
             } else if self.event.len() > MAX_INSPECTION_BYTES {
                 tracing::warn!(
@@ -982,9 +791,9 @@ impl SseInspector {
         }
     }
 
-    async fn finish(&mut self) {
+    fn finish(&mut self) {
         if !self.oversized && !self.event.is_empty() {
-            inspect_event(&self.event, &self.state, &self.content_guardrail).await;
+            inspect_event(&self.event, &self.state);
         }
     }
 }
@@ -999,11 +808,7 @@ fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
     }
 }
 
-async fn inspect_event(
-    event: &[u8],
-    state: &Arc<Mutex<ResponseStreamState>>,
-    content_guardrail: &Arc<dyn crate::guardrail::ContentGuardrail>,
-) {
+fn inspect_event(event: &[u8], state: &Arc<Mutex<ResponseStreamState>>) {
     let text = String::from_utf8_lossy(event);
     let data = text
         .lines()
@@ -1016,16 +821,7 @@ async fn inspect_event(
     let Ok(value) = serde_json::from_str::<Value>(&data) else {
         return;
     };
-    let kind = value.get("type").and_then(Value::as_str);
-    // Log-only, like the translated path's `scan_stream_chunk` — a streamed reply is never
-    // redacted or blocked in place (see `ContentGuardrail::scan_stream_chunk`'s docs).
-    if kind == Some("response.output_text.delta")
-        && let Some(delta) = value.get("delta").and_then(Value::as_str)
-        && !delta.is_empty()
-    {
-        content_guardrail.scan_stream_chunk(delta).await;
-    }
-    let Some(outcome) = terminal_event_outcome(kind) else {
+    let Some(outcome) = terminal_event_outcome(value.get("type").and_then(Value::as_str)) else {
         return;
     };
     let details = value
@@ -1353,7 +1149,8 @@ fn error_code(error: &GatewayError) -> &'static str {
         | GatewayError::SecretNotFound(_)
         | GatewayError::SecretUnreadable(_)
         | GatewayError::NoApiKey { .. }
-        | GatewayError::NoSharedUserConfig => "routing_configuration_error",
+        | GatewayError::NoSharedUserConfig
+        | GatewayError::KeyRejected(_) => "routing_configuration_error",
         GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
         GatewayError::Upstream(_) | GatewayError::UpstreamTimeout(_) => "upstream_error",
         GatewayError::Provider { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS => {
@@ -1415,7 +1212,7 @@ mod tests {
 
     #[async_trait]
     impl crate::routing::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: crate::routing::Tier, _: bool) -> Option<String> {
+        async fn model_for(&self, _: &str, _: crate::routing::Tier) -> Option<String> {
             None
         }
     }
@@ -1524,8 +1321,6 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
-            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
-            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -1536,7 +1331,6 @@ mod tests {
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
-            content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
     }
 
@@ -2002,7 +1796,6 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
-            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2402,27 +2195,24 @@ mod tests {
         assert_eq!(body(response).await, sse.as_bytes());
     }
 
-    #[tokio::test]
-    async fn oversized_sse_event_is_skipped_and_later_completion_is_inspected() {
+    #[test]
+    fn oversized_sse_event_is_skipped_and_later_completion_is_inspected() {
         let state = Arc::new(Mutex::new(ResponseStreamState::default()));
-        let mut inspector =
-            SseInspector::new(Arc::clone(&state), Arc::new(crate::guardrail::NoGuardrail));
+        let mut inspector = SseInspector::new(Arc::clone(&state));
         let oversized = format!("data: {}", "x".repeat(MAX_INSPECTION_BYTES + 1));
         for chunk in oversized.as_bytes().chunks(8191) {
-            inspector.push(chunk).await;
+            inspector.push(chunk);
             assert!(inspector.event.len() <= MAX_INSPECTION_BYTES);
             assert!(inspector.separator_tail.len() <= 3);
         }
-        inspector.push(b"\r\n").await;
-        inspector.push(b"\r").await;
-        inspector.push(b"\n").await;
-        inspector
-            .push(
-                b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n",
-            )
-            .await;
-        inspector.push(b"\n").await;
-        inspector.finish().await;
+        inspector.push(b"\r\n");
+        inspector.push(b"\r");
+        inspector.push(b"\n");
+        inspector.push(
+            b"data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}\n",
+        );
+        inspector.push(b"\n");
+        inspector.finish();
 
         let usage = state
             .lock()
@@ -2460,25 +2250,21 @@ mod tests {
         assert_eq!(latest_user_text(Some(&only_reminder)), None);
     }
 
-    #[tokio::test]
-    async fn inspector_accounts_for_all_terminal_outcomes() {
+    #[test]
+    fn inspector_accounts_for_all_terminal_outcomes() {
         for (event, expected) in [
             ("response.completed", "completed"),
             ("response.incomplete", "incomplete"),
             ("response.failed", "failed:response"),
         ] {
             let state = Arc::new(Mutex::new(ResponseStreamState::default()));
-            let content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail> =
-                Arc::new(crate::guardrail::NoGuardrail);
             inspect_event(
                 format!(
                     "data: {{\"type\":\"{event}\",\"response\":{{\"usage\":{{\"input_tokens\":2,\"output_tokens\":1,\"total_tokens\":3}}}}}}"
                 )
                 .as_bytes(),
                 &state,
-                &content_guardrail,
-            )
-            .await;
+            );
             let state = state.lock().unwrap_or_else(|error| error.into_inner());
             assert_eq!(state.finish_reason.as_deref(), Some(expected));
             assert_eq!(state.details.as_ref().unwrap().usage.total_tokens, Some(3));
@@ -2515,7 +2301,6 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
-            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2569,7 +2354,6 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
-            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2589,55 +2373,5 @@ mod tests {
         guard.fail("routing", None, &"no provider");
         assert!(guard.record.as_ref().unwrap().failure.is_none());
         guard.disarm();
-    }
-
-    /// Upper-cases every text it is handed and counts its batches.
-    #[derive(Default)]
-    struct CountingUpper(std::sync::atomic::AtomicUsize);
-
-    #[async_trait]
-    impl crate::guardrail::ContentGuardrail for CountingUpper {
-        async fn scan_texts(&self, texts: &mut Vec<String>) -> GuardrailOutcome {
-            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            for text in texts.iter_mut() {
-                *text = text.to_uppercase();
-            }
-            GuardrailOutcome::Pass
-        }
-    }
-
-    fn guarded_ctx(guardrail: Arc<CountingUpper>) -> LlmRouterCtx {
-        LlmRouterCtx {
-            content_guardrail: guardrail,
-            ..ctx("http://127.0.0.1:1".into())
-        }
-    }
-
-    #[tokio::test]
-    async fn responses_input_scan_covers_a_string_input_and_instructions() {
-        let guardrail = Arc::new(CountingUpper::default());
-        let ctx = guarded_ctx(Arc::clone(&guardrail));
-        let mut body = json!({"model": "gpt-4o", "instructions": "be brief", "input": "my ssn"});
-        scan_responses_input(&ctx, &mut body).await;
-        assert_eq!(body["instructions"], json!("BE BRIEF"));
-        assert_eq!(body["input"], json!("MY SSN"));
-        assert_eq!(body["model"], json!("gpt-4o"));
-    }
-
-    #[tokio::test]
-    async fn responses_input_scan_is_one_batch_for_every_item() {
-        let guardrail = Arc::new(CountingUpper::default());
-        let ctx = guarded_ctx(Arc::clone(&guardrail));
-        let mut body = json!({"input": [
-            {"role": "user", "content": "one"},
-            {"role": "user", "content": [{"type": "input_text", "text": "two"}]},
-            {"type": "function_call_output", "call_id": "c", "output": "three"},
-        ]});
-        scan_responses_input(&ctx, &mut body).await;
-        assert_eq!(guardrail.0.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(body["input"][0]["content"], json!("ONE"));
-        assert_eq!(body["input"][1]["content"][0]["text"], json!("TWO"));
-        assert_eq!(body["input"][2]["output"], json!("THREE"));
-        assert_eq!(body["input"][2]["call_id"], json!("c"));
     }
 }

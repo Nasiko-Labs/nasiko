@@ -1,46 +1,148 @@
 /**
- * What a harness turn did, laid out for the mode it ran in (TECH-2026-019 §9), from the stream's own events:
- *
- * - `plan`: the checklist first, then the calls, the ones that only read or search as one quiet line each;
- * - `ask`: every call as a row (its approval is the card above the composer), then the changed files;
- * - `auto_edit`: the changed files first, open, with a diff each, then the calls;
- * - `auto`: the calls folded into one timeline, and once the turn is over a summary of the files changed and the
- *   commands run, with the diffs behind it;
- * - no mode known (a path that sends none): the calls, then the changed files.
- *
- * In every mode: the mode line and any notices (a switch the agent made, a call refused), the plan when there is
- * one, and what the agent thought, folded.
+ * A harness turn in the order it happened, one layout for every mode, folded under the turn's timer row (`TurnTimer`):
+ * the mode it runs in, then the turn (`codingLog.ts` `turnLog`): the agent's messages between its calls, each call as a
+ * row, consecutive calls grouped under one sentence with the thinking between them, thinking between other things as
+ * its own folded row, the plan card where the first plan came, each mode notice where it happened, each subagent it
+ * started where it was first seen (`SubagentRow`, opening onto its own work drawn by these same entries, its subagents
+ * nested in it), and a pending approval in its call's place, a subagent's inside that subagent's row; then the files
+ * the turn changed. The text the turn ends on is its answer, which TurnView shows below the fold, not here.
  */
-import { changedFiles, codingTools, type CodingState } from '../codingEvents'
-import { summarize } from '../codingSummary'
+import type { ReactNode } from 'react'
+import { changedFiles, subagentOf, type CodingState } from '../codingEvents'
+import {
+  delegationCard,
+  subagentAsks,
+  subagentCard,
+  subagentLog,
+  turnLog,
+  type LogEntry,
+} from '../codingLog'
+import { copy } from '../copy'
 import { ChangedFiles } from './ChangedFiles'
-import { ModeNotes } from './ModeNotes'
+import { Markdown } from './Markdown'
+import { ModeLine, ModeNotice } from './ModeNotes'
 import { PlanChecklist } from './PlanChecklist'
+import { SubagentRow } from './SubagentRow'
 import { Thoughts } from './Thoughts'
-import { ToolCallList } from './ToolCallList'
-import { TurnSummary } from './TurnSummary'
+import { ToolGroup, ToolRow } from './ToolCallList'
+
+interface LogContext {
+  /** The turn's own state: it holds every subagent, whichever log names one. */
+  turn: CodingState
+  running: boolean
+  /** Its subagents may still work: the turn runs, or its background phase does. */
+  subagentsLive: boolean
+  approvals: ReadonlyMap<string, ReactNode>
+  asking: ReadonlySet<string>
+}
+
+/** A subagent's row, opening onto its own work. */
+function SubagentEntry({ id, ctx }: { id: string; ctx: LogContext }) {
+  const sub = subagentOf(ctx.turn, id)
+  if (!sub) return null
+  const entries = subagentLog(sub, ctx.asking)
+  return (
+    <SubagentRow
+      card={subagentCard(sub, ctx.subagentsLive)}
+      asking={subagentAsks(ctx.turn, id, ctx.asking)}
+    >
+      {entries.length ? <Entries entries={entries} coding={sub.coding} ctx={ctx} /> : null}
+    </SubagentRow>
+  )
+}
+
+function Entry({
+  entry,
+  coding,
+  ctx,
+}: {
+  entry: LogEntry
+  /** The log's own state (the turn's, or a subagent's): its plan. */
+  coding: CodingState
+  ctx: LogContext
+}) {
+  switch (entry.kind) {
+    case 'text':
+      return (
+        <div className="px-2 py-1">
+          <Markdown text={entry.text} />
+        </div>
+      )
+    case 'thought':
+      return <Thoughts text={entry.text} />
+    case 'plan':
+      return (
+        <div className="py-1">
+          <PlanChecklist entries={coding.plan ?? []} />
+        </div>
+      )
+    case 'notice':
+      return <ModeNotice notice={entry.notice} />
+    case 'approval':
+      return <div className="py-1">{ctx.approvals.get(entry.tool.id)}</div>
+    case 'tool':
+      return <ToolRow tool={entry.tool} />
+    case 'group':
+      return <ToolGroup steps={entry.steps} />
+    case 'subagent':
+      return <SubagentEntry id={entry.id} ctx={ctx} />
+    case 'delegation':
+      return <SubagentRow card={delegationCard(entry.tool, ctx.subagentsLive)} />
+  }
+}
+
+function Entries({
+  entries,
+  coding,
+  ctx,
+}: {
+  entries: LogEntry[]
+  coding: CodingState
+  ctx: LogContext
+}) {
+  return (
+    <ul>
+      {entries.map((entry) => (
+        <li key={entry.key} data-entry={entry.kind}>
+          <Entry entry={entry} coding={coding} ctx={ctx} />
+        </li>
+      ))}
+    </ul>
+  )
+}
 
 export function CodingActivity({
   coding,
-  turnOver,
+  running,
+  subagentsLive = running,
+  approvals = new Map(),
 }: {
   coding: CodingState
-  /** The turn has ended: only then is there a summary to give. */
-  turnOver: boolean
+  /** The turn is still going: what it thinks now is the live activity row's to show, not a row here. */
+  running: boolean
+  /**
+   * Its subagents may still work (by default while the turn runs): a background phase keeps them going after the turn's
+   * answer, so a subagent it says runs is shown running, not as having ended with the turn.
+   */
+  subagentsLive?: boolean
+  /** A pending approval to draw in its call's place, by the call's id (`RequestCard` with `inLog`). */
+  approvals?: ReadonlyMap<string, ReactNode>
 }) {
-  const mode = coding.mode?.canonical ?? null
-  const files = changedFiles(coding)
-  const tools = codingTools(coding)
-  const changes = <ChangedFiles files={files} defaultOpen={mode !== 'auto'} />
+  const asking = new Set(approvals.keys())
+  const all = turnLog(coding, asking).entries
+  // A running turn's thinking at the end is what it does now: the live activity row says it, with its last lines.
+  const entries = running && all.at(-1)?.kind === 'thought' ? all.slice(0, -1) : all
+  const ctx: LogContext = { turn: coding, running, subagentsLive, approvals, asking }
   return (
-    <div className="space-y-3" data-testid="coding-activity" data-mode={mode ?? undefined}>
-      <ModeNotes coding={coding} />
-      {coding.plan?.length ? <PlanChecklist entries={coding.plan} /> : null}
-      <Thoughts text={coding.thoughts} />
-      {mode === 'auto_edit' ? changes : null}
-      <ToolCallList tools={tools} mode={mode} />
-      {mode === 'auto' && turnOver ? <TurnSummary summary={summarize(coding)} /> : null}
-      {mode === 'auto_edit' ? null : changes}
-    </div>
+    <section
+      aria-label={copy.coding.workLog}
+      className="space-y-1"
+      data-testid="coding-activity"
+      data-mode={coding.mode?.canonical}
+    >
+      <ModeLine mode={coding.mode} />
+      {entries.length ? <Entries entries={entries} coding={coding} ctx={ctx} /> : null}
+      <ChangedFiles files={changedFiles(coding)} />
+    </section>
   )
 }

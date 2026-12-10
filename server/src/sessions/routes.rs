@@ -1,6 +1,9 @@
 //! `/api/harnesses` and `/api/sessions`: list harnesses, open a session on one (which creates the
 //! user's harness agent for it if they have none and starts the session's sandbox, `super::start`),
-//! read it back, list them, suspend a sandbox, and delete a session.
+//! read it back, list them, suspend a sandbox or wake it again, delete a session, browse and
+//! edit its workspace from the Files panel ([`workspace`]), read a subagent's whole transcript
+//! ([`transcript`]) or stop one ([`subagent_stop`]), add a message to the running turn
+//! ([`steer`]), and open the apps it serves as previews ([`preview`]).
 //!
 //! A session is owner-only. Anyone else gets the same 404 as for a session that does not
 //! exist, so ids cannot be probed. Bodies follow `docs/API_CONVENTIONS.md`: `{"data": ...}`
@@ -20,34 +23,53 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::admission::refuse_session;
+use super::background;
 use super::catalog::{Harness, HarnessCatalog};
 use super::delete::Deleted;
 use super::model::{
     HarnessSession, ListedSession, RecordedTurnMode, SessionFilter, SessionRow,
     SessionRuntimeState, SessionStore,
 };
-use super::modes::{self, ModeContext, ModeError, ViewInputs};
+use super::modes::{self, HarnessModeView, ModeContext, ModeError, ViewInputs};
 use super::own_agent;
 use super::suspend::{ReapError, Suspend, claim_suspend, claim_unaccounted};
 use crate::auth::Claims;
+use crate::coding::commands::{self, SessionCommand};
+use crate::coding::modes::harness_modes::HarnessModes;
 use crate::coding::proxy::{AgentTarget, load_agent_target, stored_ceiling};
 use crate::state::AppState;
 use nasiko_types::session_mode::SessionMode;
+
+mod preview;
+mod steer;
+pub(crate) mod subagent_stop;
+mod transcript;
+mod workspace;
+
+pub(crate) use workspace::record_file_activity;
 
 const MAX_REPO_LEN: usize = 2048;
 const DEFAULT_LIST_LIMIT: i64 = 50;
 const MAX_LIST_LIMIT: i64 = 200;
 
-pub fn router() -> Router<AppState> {
+/// The session routes; `subagent_stops` limits each caller's requests to stop a subagent or to
+/// steer a turn, both of which go to every replica.
+pub fn router(subagent_stops: crate::rate_limit::RateLimiter) -> Router<AppState> {
     Router::new()
         .route("/harnesses", get(list_harnesses))
         .route("/sessions", post(create_session).get(list_sessions))
         .route("/sessions/{id}", get(get_session).delete(delete_session))
         .route("/sessions/{id}/suspend", post(suspend_session))
+        .route("/sessions/{id}/wake", post(wake_session))
         .route("/sessions/{id}/tools/{tool_id}/diff", get(get_tool_diff))
         .route("/sessions/{id}/modes", get(get_session_modes))
         .route("/sessions/{id}/mode", put(put_session_mode))
         .route("/harness-agents/{id}/modes", get(get_new_session_modes))
+        .merge(workspace::router())
+        .merge(transcript::router())
+        .merge(steer::router(subagent_stops.clone()))
+        .merge(subagent_stop::router(subagent_stops))
+        .merge(preview::router())
 }
 
 /// A failed request: status, stable machine slug, human message.
@@ -94,11 +116,17 @@ struct HarnessView {
     image: String,
     protocol_version: i32,
     enabled: bool,
+    /// The harness's own modes a session can be opened in or picked into (`mode`), with the level
+    /// each counts as and the one a session that picks none runs in.
+    modes: Vec<HarnessModeView>,
 }
 
 impl From<Harness> for HarnessView {
     fn from(h: Harness) -> Self {
         Self {
+            modes: HarnessModes::for_harness(&h.id)
+                .map(modes::harness_mode_views)
+                .unwrap_or_default(),
             id: h.id,
             name: h.name,
             image: h.image,
@@ -132,10 +160,11 @@ async fn list_harnesses(State(state): State<AppState>, _claims: Claims) -> ApiRe
 struct CreateSession {
     harness: String,
     repo: Option<String>,
-    /// The session's mode from the start (`plan`, `ask`, `auto_edit`, `auto`), so the sandbox the
-    /// open starts is set up for it; the same as picking it with `PUT /sessions/{id}/mode` before
-    /// the first message, without the sandbox being made again on that message. An agent's own
-    /// mode (`agent:<id>`) is known only after the first turn.
+    /// The session's mode from the start: one of the harness's own modes (`agent:<id>` or its id,
+    /// as `GET /harnesses` lists them) or a level name (`plan`, `ask`, `auto_edit`, `auto`), so the
+    /// sandbox the open starts is set up for it; the same as picking it with
+    /// `PUT /sessions/{id}/mode` before the first message, without the sandbox being made again on
+    /// that message.
     mode: Option<String>,
 }
 
@@ -149,23 +178,36 @@ struct SessionView {
     last_turn_at: Option<DateTime<Utc>>,
     suspended_at: Option<DateTime<Utc>>,
     workspace_repo: Option<String>,
-    /// The mode the user picked (`plan`, `ask`, `auto_edit`, `auto`, `agent:<id>`); null until they
-    /// pick one. `GET /sessions/{id}/modes` has the rest.
+    /// The mode the user picked (`agent:<id>` for one of the harness's own modes, or a level name:
+    /// `plan`, `ask`, `auto_edit`, `auto`); null until they pick one. `GET /sessions/{id}/modes`
+    /// has the rest.
     desired_mode: Option<String>,
     /// The A2A task id of the turn running now, for `tasks/resubscribe` and `tasks/cancel` after a
     /// reload; null when no turn runs (starting a new session's sandbox is not a turn).
     running_turn_id: Option<String>,
     /// The session's chat title: its first message, or `Coding session` until it has one.
     title: Option<String>,
+    /// The `/` commands the session's agent last listed (`{name, description, hint}`); empty until
+    /// it lists any. A turn's stream sends the same list as a `commands` event when it arrives.
+    available_commands: Vec<SessionCommand>,
+    /// How the last finished turn ended: `completed`, `failed` or `canceled`; null before any.
+    last_turn_state: Option<String>,
     /// When the session was opened.
     created_at: DateTime<Utc>,
+    /// The background phase running now (`{task_id, since, subagents}`), `null` while none runs.
+    /// Read for one session (`GET /sessions/{id}`) only: absent from the other views.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    background: Option<Option<background::status::RunningPhase>>,
 }
 
 impl SessionView {
     fn new(row: SessionRow, harness: Option<String>) -> Self {
         Self {
+            background: None,
             running_turn_id: super::start::running_turn_id(&row).map(Into::into),
             title: None,
+            available_commands: commands::stored(row.available_commands.as_ref()),
+            last_turn_state: row.last_turn_state,
             created_at: row.created_at,
             session_id: row.session_id,
             harness,
@@ -184,14 +226,23 @@ impl SessionView {
         Self { title, ..self }
     }
 
+    /// With the background phase running on it, `None` while none does.
+    fn with_background(self, running: Option<background::status::RunningPhase>) -> Self {
+        Self {
+            background: Some(running),
+            ..self
+        }
+    }
+
     /// The view another user's session gets in a superuser's listing: its state, without its
-    /// repository, its title (its first message) or the running turn's id (only its owner may
-    /// follow or stop the turn).
+    /// repository, its title (its first message), the running turn's id (only its owner may
+    /// follow or stop the turn) or its agent's commands (what its owner works with, not state).
     fn state_only(self) -> Self {
         Self {
             workspace_repo: None,
             running_turn_id: None,
             title: None,
+            available_commands: Vec::new(),
             ..self
         }
     }
@@ -304,7 +355,6 @@ async fn enabled_harness(state: &AppState, id: &str) -> ApiResult<Harness> {
 
 /// The mode a new session of `harness` is opened in, checked against the user's harness agent for
 /// it without creating that agent: one that does not exist yet is judged as it will be created.
-/// No turn has run, so the agent's own modes are not known and an `agent:<id>` pick is refused.
 async fn open_mode(
     state: &AppState,
     user_id: Uuid,
@@ -318,7 +368,7 @@ async fn open_mode(
         Some(agent_id) => agent_mode_context(state, agent_id, harness).await?,
         None => ModeContext::for_new_agent(harness),
     };
-    Ok(modes::validate_pick(mode, &context, &[])?.to_string())
+    Ok(modes::validate_pick(mode, &context)?.to_string())
 }
 
 /// The user's own harness agent for `harness` (`own_agent`), created if they have none.
@@ -359,7 +409,12 @@ async fn get_session(
     Path(id): Path<String>,
 ) -> ApiResult<Response> {
     let found = owned_session(&state, &claims, &id).await?;
-    let view = SessionView::new(found.row, found.harness_id).titled(found.title);
+    let running = background::status::running_phase(&state.db, &found.row)
+        .await
+        .map_err(|e| ApiError::internal("read the session's background phase", e))?;
+    let view = SessionView::new(found.row, found.harness_id)
+        .titled(found.title)
+        .with_background(running);
     Ok(Json(json!({ "data": view })).into_response())
 }
 
@@ -369,23 +424,13 @@ impl From<ModeError> for ApiError {
             ModeError::Unknown => Self(
                 StatusCode::BAD_REQUEST,
                 "unknown_mode",
-                "unknown session mode; use plan, ask, auto_edit, auto or agent:<id>",
+                "unknown session mode; use one of the harness's modes (agent:<id>) \
+                 or plan, ask, auto_edit, auto",
             ),
             ModeError::UnknownAgentMode => Self(
                 StatusCode::BAD_REQUEST,
                 "unknown_agent_mode",
-                "the agent has no mode with that id",
-            ),
-            ModeError::AgentModesUnknown => Self(
-                StatusCode::CONFLICT,
-                "agent_modes_unknown",
-                "the agent's own modes are known only after the session's first turn; \
-                 pick a canonical mode now or the agent's mode after that turn",
-            ),
-            ModeError::AgentModeNotSelectable => Self(
-                StatusCode::BAD_REQUEST,
-                "agent_mode_not_selectable",
-                "this harness's own modes cannot be selected",
+                "the harness has no mode with that id",
             ),
             ModeError::UnsupportedHarness => Self(
                 StatusCode::BAD_REQUEST,
@@ -401,8 +446,8 @@ impl From<ModeError> for ApiError {
     }
 }
 
-/// What a session's mode is decided from: its agent's cap and HITL flag, and its harness's mode
-/// map. A session whose agent or harness is gone is not found, like one that is someone else's.
+/// What a session's mode is decided from: its agent's cap and HITL flag, and its harness's own
+/// modes. A session whose agent or harness is gone is not found, like one that is someone else's.
 async fn mode_context(state: &AppState, row: &SessionRow) -> ApiResult<ModeContext> {
     let agent_id = row.agent_id.ok_or(ApiError::NOT_FOUND)?;
     let target = harness_target(state, agent_id).await?;
@@ -465,7 +510,6 @@ async fn get_new_session_modes(
         &ViewInputs {
             stored_pick: None,
             current_agent_mode_id: None,
-            advertised: &[],
         },
         &context,
     );
@@ -473,8 +517,7 @@ async fn get_new_session_modes(
 }
 
 /// `mode` checked as the first pick of a new chat on the caller's own harness agent `agent_id`
-/// (`POST /api/chat/sessions` with a `mode`). No turn has run, so an `agent:<id>` pick is refused.
-/// The error is the response to send.
+/// (`POST /api/chat/sessions` with a `mode`). The error is the response to send.
 pub(crate) async fn first_pick(
     state: &AppState,
     user_id: Uuid,
@@ -484,7 +527,7 @@ pub(crate) async fn first_pick(
     let context = owned_agent_mode_context(state, user_id, agent_id)
         .await
         .map_err(IntoResponse::into_response)?;
-    modes::validate_pick(mode, &context, &[])
+    modes::validate_pick(mode, &context)
         .map(|pick| pick.to_string())
         .map_err(|e| ApiError::from(e).into_response())
 }
@@ -508,7 +551,7 @@ async fn harness_target(
 /// own tools are held to the same mode and a pick reaches both at the next turn (§10). Held to the
 /// agent's ceiling as it is now as well: an administrator who lowers the cap takes effect on a
 /// turn already running, not at its next one. A session no turn has recorded a mode for yet is held
-/// to what its pick (or, with none, `ask`) resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
+/// to what its pick (or, with none, its harness's default) resolves to now. `None` only when the token's agent is an exec-based coding agent, which has no
 /// modes: a harness session is always held to one.
 ///
 /// An error, so the gateway refuses rather than run unheld, whenever a harness session's mode
@@ -545,7 +588,7 @@ pub async fn enforced_mode(
     }
 }
 
-/// The mode a session's pick (or `ask`) resolves to now, for a session no turn has
+/// The mode a session's pick (or its harness's default) resolves to now, for a session no turn has
 /// recorded a mode for.
 async fn picked_mode(
     state: &AppState,
@@ -608,9 +651,8 @@ async fn mode_inputs(
     ))
 }
 
-/// `GET /api/sessions/{id}/modes`: the session's mode, the cap on it, which of the four Nasiko
-/// modes can be picked, and the agent's own modes (as the agent last advertised them: empty until
-/// a turn has opened the session).
+/// `GET /api/sessions/{id}/modes`: the harness's own modes, which of them can be picked, the one
+/// the session runs in, and the cap on it.
 async fn get_session_modes(
     State(state): State<AppState>,
     claims: Claims,
@@ -618,12 +660,10 @@ async fn get_session_modes(
 ) -> ApiResult<Response> {
     let row = owned_session(&state, &claims, &id).await?.row;
     let context = mode_context(&state, &row).await?;
-    let advertised = modes::stored_agent_modes(row.available_modes.as_ref());
     let view = modes::view(
         &ViewInputs {
             stored_pick: row.desired_mode.as_deref(),
             current_agent_mode_id: row.current_agent_mode_id.as_deref(),
-            advertised: &advertised,
         },
         &context,
     );
@@ -632,7 +672,9 @@ async fn get_session_modes(
 
 #[derive(Deserialize)]
 struct SetMode {
-    /// `plan`, `ask`, `auto_edit`, `auto`, or `agent:<id>`.
+    /// One of the harness's own modes (`agent:<id>`, or its bare id) or a level name (`plan`,
+    /// `ask`, `auto_edit`, `auto`), which stands for the harness's mode at that level. A bare name
+    /// is a level name first: Codex's own `auto` mode is `agent:auto`.
     mode: String,
 }
 
@@ -646,11 +688,14 @@ async fn put_session_mode(
 ) -> ApiResult<Response> {
     let row = owned_session(&state, &claims, &id).await?.row;
     let context = mode_context(&state, &row).await?;
-    let advertised: Vec<String> = modes::stored_agent_modes(row.available_modes.as_ref())
-        .into_iter()
-        .map(|mode| mode.id)
-        .collect();
-    let pick = modes::validate_pick(&body.mode, &context, &advertised)?.to_string();
+    let pick = modes::validate_pick(&body.mode, &context)?.to_string();
+    refuse_a_tightening_restart(
+        &state,
+        &row,
+        &modes::resolve(Some(&pick), &context),
+        &context,
+    )
+    .await?;
     let stored = SessionStore::new(state.db.clone())
         .set_desired_mode(&id, &pick)
         .await
@@ -661,11 +706,43 @@ async fn put_session_mode(
     let resolved = modes::resolve(Some(&pick), &context);
     Ok(Json(json!({ "data": {
         "desired": pick,
+        "mode_id": resolved.harness_mode.map(|mode| mode.id),
         "effective": resolved.effective,
         "applies": "next_turn",
         "warnings": resolved.warnings,
     }}))
     .into_response())
+}
+
+/// A pick that forces the agent to ask before it acts needs the harness restarted when its sandbox
+/// was not started asking; while background agents work in it, that would stop them, so the pick
+/// is refused (`409 background_running`) rather than put off. One that applies live, or loosens
+/// what the agent asks about, is not.
+async fn refuse_a_tightening_restart(
+    state: &AppState,
+    row: &SessionRow,
+    resolved: &modes::ResolvedMode,
+    context: &modes::ModeContext,
+) -> ApiResult<()> {
+    if !modes::needs_ask_posture(context.hitl_enabled, resolved) {
+        return Ok(());
+    }
+    let refused = super::background::refuses_tightening(&state.db, row)
+        .await
+        .map_err(|e| ApiError::internal("read the session's background work", e))?;
+    if refused {
+        return Err(background_running());
+    }
+    Ok(())
+}
+
+/// What a change refused while background agents work says (`background::restarts`).
+fn background_running() -> ApiError {
+    ApiError(
+        StatusCode::CONFLICT,
+        "background_running",
+        super::background::TIGHTENING_REFUSED,
+    )
 }
 
 #[derive(Deserialize)]
@@ -783,7 +860,8 @@ fn decode_cursor(cursor: &str) -> ApiResult<(DateTime<Utc>, String)> {
 /// sandbox token revoked (`delete::delete_session`). Only its owner may, superusers included;
 /// anyone else, and an unknown id, gets 404. A session a turn (or a suspend) holds is 409
 /// `session_busy`: a running turn is not killed, the caller suspends first. A session whose
-/// sandbox is still starting is deleted once the start ends.
+/// sandbox is still starting is deleted once the start ends, and one whose background phase works
+/// on once the phase has stopped its subagents (`delete::delete_session`).
 async fn delete_session(
     State(state): State<AppState>,
     claims: Claims,
@@ -905,9 +983,12 @@ fn tool_diff_body(
 
 /// Whether a turn (not the start of the sandbox) holds the session: its lease is live.
 fn turn_running(row: &SessionRow) -> bool {
-    row.turn_owner.is_some()
-        && !super::start::is_starting(row)
-        && row.lease_expires_at.is_some_and(|until| until > Utc::now())
+    lease_held(row) && !super::start::is_starting(row)
+}
+
+/// Whether a turn or a start holds the session: its lease is live.
+fn lease_held(row: &SessionRow) -> bool {
+    row.turn_owner.is_some() && row.lease_is_live()
 }
 
 /// Suspend the session's sandbox. A session with no sandbox, or one parked whose sandbox the
@@ -915,7 +996,9 @@ fn turn_running(row: &SessionRow) -> bool {
 /// the claim is fenced on the turn counter, so a turn that starts meanwhile wins. A session
 /// already being suspended is `202` while that claim's deadline holds; once it has lapsed the
 /// claim is taken over and finished. A session whose sandbox is still starting is suspended once
-/// the start ends (`start::wait_out`).
+/// the start ends (`start::wait_out`). A session whose last turn's subagents work on in a
+/// background phase is suspended once the phase has stopped them and made way
+/// (`background::preempt`, bounded; `409` when it does not in time).
 async fn suspend_session(
     State(state): State<AppState>,
     claims: Claims,
@@ -923,6 +1006,10 @@ async fn suspend_session(
 ) -> ApiResult<Response> {
     let row = owned_session(&state, &claims, &id).await?.row;
     let row = super::start::wait_out(&state, row)
+        .await
+        .map_err(|e| ApiError::internal("get harness session", e))?
+        .ok_or(ApiError::NOT_FOUND)?;
+    let row = super::background::preempt(&state, row)
         .await
         .map_err(|e| ApiError::internal("get harness session", e))?
         .ok_or(ApiError::NOT_FOUND)?;
@@ -1043,6 +1130,114 @@ fn suspending_response() -> Response {
         .into_response()
 }
 
+/// Start a suspended session's sandbox again, as opening a session starts it (`start::begin`), so
+/// its files can be browsed without sending it a message. `202` with the session as the start
+/// left it (`starting`, or `running` when it was quick); `200` with it as it is when its sandbox is
+/// running already; `409 session_busy` with its `runtime_state` while its sandbox is being started
+/// (by a start or a turn) or suspended. Refused as a turn is while sessions are switched off.
+///
+/// A wake is file activity (`workspace::record_file_activity`): the woken session's idle clock
+/// starts now, and browsing keeps it from the reaper as a turn would.
+async fn wake_session(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let found = owned_session(&state, &claims, &id).await?;
+    if let Some(refusal) = super::admission::refuse_turn(&state) {
+        return Ok(refusal.into_response());
+    }
+    workspace::record_file_activity(&state, &id).await;
+    match wake_plan(&state, &found.row).await? {
+        Wake::AlreadyRunning => Ok(session_response(StatusCode::OK, found)),
+        Wake::Busy => Ok(busy_in(&found.row.runtime_state)),
+        Wake::Start => start_again(&state, &claims, found).await,
+    }
+}
+
+/// What a wake does for a session.
+#[derive(Debug, PartialEq, Eq)]
+enum Wake {
+    /// Nothing: its sandbox is running.
+    AlreadyRunning,
+    /// Nothing yet: its sandbox is being started or suspended.
+    Busy,
+    /// Start its sandbox.
+    Start,
+}
+
+/// [`recorded_wake`], with a sandbox the row calls running asked of the provider too: one that is
+/// not (gone with its host, say) is started again rather than answered as running.
+async fn wake_plan(state: &AppState, row: &SessionRow) -> ApiResult<Wake> {
+    let recorded = recorded_wake(row);
+    if recorded != Wake::AlreadyRunning {
+        return Ok(recorded);
+    }
+    let handle = row
+        .handle(state.sandbox.kind())
+        .map_err(|e| ApiError::internal("session sandbox_ref", e))?;
+    Ok(if sandbox_is_live(state, &handle).await? {
+        Wake::AlreadyRunning
+    } else {
+        Wake::Start
+    })
+}
+
+/// What a wake does for `row`, from the row alone.
+fn recorded_wake(row: &SessionRow) -> Wake {
+    match row.runtime_state.as_str() {
+        "running" if row.sandbox_ref.is_some() => Wake::AlreadyRunning,
+        "stopping" => Wake::Busy,
+        _ if lease_held(row) => Wake::Busy,
+        _ => Wake::Start,
+    }
+}
+
+/// Start the session's sandbox and answer with the session as the start left it. A start that
+/// did not begin is answered from the session as it is now: running (a turn started it
+/// meanwhile), busy, or a failure the start logged.
+async fn start_again(
+    state: &AppState,
+    claims: &Claims,
+    found: HarnessSession,
+) -> ApiResult<Response> {
+    let id = found.row.session_id;
+    let agent_id = found.row.agent_id.ok_or(ApiError::NOT_FOUND)?;
+    let began = super::start::begin(state, &id, agent_id).await;
+    let now = owned_session(state, claims, &id).await?;
+    if began {
+        return Ok(session_response(StatusCode::ACCEPTED, now));
+    }
+    match recorded_wake(&now.row) {
+        Wake::AlreadyRunning => Ok(session_response(StatusCode::OK, now)),
+        Wake::Busy => Ok(busy_in(&now.row.runtime_state)),
+        Wake::Start => Err(ApiError(
+            StatusCode::BAD_GATEWAY,
+            "sandbox_error",
+            "could not start the session's sandbox",
+        )),
+    }
+}
+
+/// `{"data": <the session>}` with `status`, as `GET /sessions/{id}` shows it.
+fn session_response(status: StatusCode, found: HarnessSession) -> Response {
+    let view = SessionView::new(found.row, found.harness_id).titled(found.title);
+    (status, Json(json!({ "data": view }))).into_response()
+}
+
+/// `409 session_busy` naming the session's `runtime_state`.
+fn busy_in(runtime_state: &str) -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "the session's sandbox is being started or suspended",
+            "code": "session_busy",
+            "runtime_state": runtime_state,
+        })),
+    )
+        .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1100,6 +1295,7 @@ mod tests {
             volume_ref: None,
             turn_owner: turn_owner.map(Into::into),
             lease_expires_at: Some(Utc::now() + chrono::Duration::seconds(lease_in_secs)),
+            lease_live: lease_in_secs > 0,
             turn_fence: 1,
             last_turn_at: None,
             active_turn_id: turn.map(Into::into),
@@ -1112,8 +1308,40 @@ mod tests {
             available_modes: None,
             ask_posture: false,
             sandbox_posture: None,
+            available_commands: None,
+            last_turn_state: None,
             created_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn the_view_shows_the_agents_commands_and_the_last_outcome_and_state_only_drops_the_commands() {
+        let listed = json!([
+            { "name": "init", "description": "Create AGENTS.md", "hint": null },
+            { "name": "review", "description": "Review changes", "hint": "branch" }
+        ]);
+        let mut row = session_row(None, None, 30);
+        row.available_commands = Some(listed.clone());
+        row.last_turn_state = Some("canceled".into());
+
+        let own = serde_json::to_value(SessionView::new(row.clone(), None)).unwrap();
+        assert_eq!(own["available_commands"], listed);
+        assert_eq!(own["last_turn_state"], "canceled");
+
+        let someone_elses = serde_json::to_value(SessionView::new(row, None).state_only()).unwrap();
+        assert_eq!(someone_elses["available_commands"], json!([]));
+        assert_eq!(
+            someone_elses["last_turn_state"], "canceled",
+            "how a turn ended is state"
+        );
+    }
+
+    #[test]
+    fn a_session_whose_agent_listed_no_commands_shows_an_empty_list_and_no_outcome() {
+        let view =
+            serde_json::to_value(SessionView::new(session_row(None, None, 30), None)).unwrap();
+        assert_eq!(view["available_commands"], json!([]));
+        assert!(view["last_turn_state"].is_null());
     }
 
     #[test]
@@ -1130,6 +1358,58 @@ mod tests {
         assert!(
             !turn_running(&session_row(None, None, 30)),
             "nobody holds it"
+        );
+    }
+
+    fn in_state(state: &str, sandbox: bool, lease: Option<(&str, i64)>) -> SessionRow {
+        let (turn, secs) = lease.map_or((None, 30), |(turn, secs)| (Some(turn), secs));
+        SessionRow {
+            runtime_state: state.into(),
+            sandbox_ref: sandbox.then(|| "sb-1".into()),
+            ..session_row(turn.map(|_| "replica"), turn, secs)
+        }
+    }
+
+    #[test]
+    fn a_running_sandbox_is_not_woken_and_a_parked_one_is_started() {
+        assert_eq!(
+            recorded_wake(&in_state("running", true, None)),
+            Wake::AlreadyRunning
+        );
+        assert_eq!(
+            recorded_wake(&in_state("running", true, Some(("task-1", 30)))),
+            Wake::AlreadyRunning,
+            "a turn on a running sandbox leaves its files readable"
+        );
+        assert_eq!(recorded_wake(&in_state("parked", true, None)), Wake::Start);
+        assert_eq!(
+            recorded_wake(&in_state("parked", false, None)),
+            Wake::Start,
+            "never started"
+        );
+        assert_eq!(
+            recorded_wake(&in_state("running", false, None)),
+            Wake::Start,
+            "running with no sandbox: a start that failed after the lease"
+        );
+    }
+
+    #[test]
+    fn a_sandbox_being_started_or_suspended_is_busy_until_its_lease_lapses() {
+        assert_eq!(
+            recorded_wake(&in_state("starting", false, Some(("start:abc", 30)))),
+            Wake::Busy
+        );
+        assert_eq!(
+            recorded_wake(&in_state("parked", true, Some(("task-1", 30)))),
+            Wake::Busy,
+            "a turn is starting it"
+        );
+        assert_eq!(recorded_wake(&in_state("stopping", true, None)), Wake::Busy);
+        assert_eq!(
+            recorded_wake(&in_state("starting", false, Some(("start:abc", -30)))),
+            Wake::Start,
+            "a start whose replica died"
         );
     }
 

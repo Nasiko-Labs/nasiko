@@ -94,7 +94,8 @@ async function renderInApp(ui: ReactNode) {
       <RouterProvider router={router} />
     </QueryClientProvider>,
   )
-  await screen.findByTestId(/request-(card|receipt)/)
+  // A request draws as a card, a receipt, or a row in a coding turn's work log.
+  await screen.findByTestId(/request-(card|receipt)|approval-row/)
   return out
 }
 
@@ -776,7 +777,7 @@ describe('a live harness turn', () => {
   const wire = (seq: number, body: Record<string, unknown>) =>
     frame({ schema_version: '1.0', seq, ts: 't', session_id: 's', turn_id: 'k', ...body })
 
-  it('shows its plan, and the approval card with the change it asks to make', async () => {
+  it('shows its plan, and the approval in its work log with the change it asks to make', async () => {
     const frames = [
       wire(1, {
         event: 'plan',
@@ -788,6 +789,7 @@ describe('a live harness turn', () => {
       wire(2, {
         event: 'tool',
         tool_id: 'c1',
+        tool_kind: 'edit',
         status: 'awaiting_approval',
         locations: [{ path: '/workspace/parser.rs', line: 1 }],
         args: {
@@ -856,15 +858,15 @@ describe('a live harness turn', () => {
         }}
       />,
     )
-    expect(screen.getByRole('region', { name: 'Plan' })).toBeInTheDocument()
-    expect(screen.getByRole('region', { name: 'Tool calls' })).toBeInTheDocument()
-    const call = screen.getByTestId('tool-call')
-    expect(call).toHaveAttribute('data-status', 'awaiting_approval')
-    expect(within(call).getByText('Awaiting approval', { selector: 'span' })).toBeInTheDocument()
-    expect(screen.getByText('Fix the parser')).toBeInTheDocument()
-    expect(screen.getByText('/workspace/parser.rs')).toBeInTheDocument()
-    expect(screen.getByText('+let x = 1;')).toBeInTheDocument()
-    expect(screen.getByRole('button', { name: 'Approve once' })).toBeInTheDocument()
+    const log = screen.getByRole('region', { name: 'Work log' })
+    expect(within(log).getByRole('region', { name: 'Tasks' })).toHaveTextContent('Fix the parser')
+    // The approval sits in the log at its call's place, with the change it asks to make.
+    const row = within(log).getByTestId('approval-row')
+    expect(within(row).getByText('File change')).toBeInTheDocument()
+    expect(within(row).getByText('/workspace/parser.rs')).toBeInTheDocument()
+    expect(within(row).getByText('+let x = 1;')).toBeInTheDocument()
+    expect(within(row).getByRole('button', { name: 'Approve' })).toBeInTheDocument()
+    expect(screen.queryByTestId('request-card')).not.toBeInTheDocument()
   })
 })
 
@@ -982,11 +984,12 @@ describe('a harness turn after it ends', () => {
         <RouterProvider router={router} />
       </QueryClientProvider>,
     )
-    await screen.findByTestId('coding-activity')
+    await screen.findByTestId('turn-timer')
   }
   afterEach(() => clearCodingMemory())
+  const openLog = () => userEvent.click(screen.getByTestId('turn-timer'))
 
-  it('in auto mode folds its calls, and gives its summary only once the turn is over', async () => {
+  it('in every mode, shows its log open while it runs and folds it once the turn is over', async () => {
     await renderTurn({
       key: 't',
       user: userMessage,
@@ -994,16 +997,18 @@ describe('a harness turn after it ends', () => {
       requests: [],
       live: liveIn('streaming'),
     })
-    expect(screen.getByTestId('tool-timeline')).toBeInTheDocument()
-    expect(screen.queryByTestId('turn-summary')).not.toBeInTheDocument()
+    expect(screen.getByTestId('turn-timer')).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText('Auto mode')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edited 1 file, ran 1 command' })).toBeInTheDocument()
 
     act(() =>
       setTurn({ key: 't', user: userMessage, replies: [], requests: [], live: liveIn('done') }),
     )
-    const summary = await screen.findByTestId('turn-summary')
-    expect(within(summary).getByText('Changed 1 file (+3 −1)')).toBeInTheDocument()
-    expect(within(summary).getByText('Run tests')).toBeInTheDocument()
+    expect(screen.getByTestId('turn-timer')).toHaveTextContent('Worked for 0s')
+    expect(screen.queryByTestId('coding-activity')).not.toBeInTheDocument()
+    await openLog()
+    const files = screen.getByRole('region', { name: 'Changed files' })
+    expect(within(files).getByText('src/lib.rs')).toBeInTheDocument()
   })
 
   it('stays after the registry forgets the turn, because the reply is saved', async () => {
@@ -1014,13 +1019,14 @@ describe('a harness turn after it ends', () => {
       requests: [],
       live: liveIn('done'),
     })
-    expect(await screen.findByTestId('turn-summary')).toBeInTheDocument()
+    expect(screen.getByTestId('turn-timer')).toHaveTextContent('Worked for 0s')
 
     // The reply is saved and the live turn is gone: only the saved rows are left.
     act(() => setTurn({ key: 't', user: userMessage, replies: [], requests: [] }))
-    expect(screen.getByTestId('turn-summary')).toBeInTheDocument()
-    expect(screen.getByTestId('tool-timeline')).toBeInTheDocument()
+    expect(screen.getByTestId('turn-timer')).toHaveTextContent('Worked for 0s')
+    await openLog()
     expect(screen.getByText('Auto mode')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edited 1 file, ran 1 command' })).toBeInTheDocument()
   })
 
   it('is not shown for a turn this tab never saw: a reload loses it, as before', async () => {
@@ -1047,7 +1053,7 @@ describe('a harness turn after it ends', () => {
       </QueryClientProvider>,
     )
     await screen.findByText('fix it')
-    expect(screen.queryByTestId('coding-activity')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('turn-timer')).not.toBeInTheDocument()
   })
 
   it('is forgotten at sign-out, with the rest of the chat state', async () => {
@@ -1058,7 +1064,6 @@ describe('a harness turn after it ends', () => {
       requests: [],
       live: liveIn('done'),
     })
-    await screen.findByTestId('turn-summary')
     expect(recallCoding('u1')).toBeDefined()
     clearChatRegistry()
     expect(recallCoding('u1')).toBeUndefined()

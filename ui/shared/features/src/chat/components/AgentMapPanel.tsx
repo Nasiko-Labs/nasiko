@@ -1,0 +1,413 @@
+/**
+ * The agent map's body (`AgentMap.tsx` opens it): the session's agents, those at work first, each with its title, type,
+ * model, state and time, labelled by the turn that started it when several did; Stop all while a background phase runs.
+ * A row opens the agent's details: its task, its tool calls, its report, Stop while it works, and Open transcript
+ * (`SubagentTranscript`). Focus follows the view: its heading when one opens, the row it came from on the way back.
+ */
+import { ChevronLeft, FileText, Square } from 'lucide-react'
+import { useEffect, useRef, useState, type RefObject } from 'react'
+import { Button } from '@nasiko/ui/primitives/button'
+import { cn } from '@nasiko/ui/lib/utils'
+import { atWork, severalTurns, turnLabel, type AgentEntry } from '../agentMap'
+import { cardFacts } from '../codingLog'
+import { useAskedToStop, useStopSubagent } from '../coding/api'
+import { codingTools } from '../codingEvents'
+import { announce } from '../announce'
+import { copy } from '../copy'
+import { agentCopy, stopSubagentFailure } from '../coding/agentCopy'
+import type { AgentMapProps } from './AgentMap'
+import { Markdown } from './Markdown'
+import { SubagentTranscript } from './SubagentTranscript'
+import { PhaseIcon, Task } from './SubagentRow'
+import { ToolRow } from './ToolCallList'
+
+type View = { kind: 'list' } | { kind: 'detail'; key: string } | { kind: 'transcript'; key: string }
+
+const HEADING = 'text-sm font-semibold outline-none'
+const SECTION_TITLE = 'text-xs font-medium text-muted-foreground'
+
+export function AgentMapPanel({
+  sessionId,
+  entries,
+  transcripts,
+  onStopAll,
+  stoppingAll,
+  ended,
+  headingRef,
+}: AgentMapProps) {
+  const [view, setView] = useState<View>({ kind: 'list' })
+  /** The row a detail was opened from: focus goes back to it. */
+  const [cameFrom, setCameFrom] = useState<string | null>(null)
+  const selected = view.kind === 'list' ? undefined : entries.find((e) => e.key === view.key)
+  // An agent that left the map (its session was rewritten) takes its view with it.
+  if (view.kind !== 'list' && !selected) setView({ kind: 'list' })
+  const open = (key: string) => {
+    setCameFrom(key)
+    setView({ kind: 'detail', key })
+  }
+  if (view.kind === 'transcript' && selected?.kind === 'subagent')
+    return (
+      <SubagentTranscript
+        sessionId={sessionId}
+        subagentId={selected.id}
+        title={selected.card.title}
+        onBack={() => setView({ kind: 'detail', key: selected.key })}
+      />
+    )
+  if (view.kind === 'detail' && selected)
+    return (
+      <AgentDetail
+        sessionId={sessionId}
+        entry={selected}
+        several={severalTurns(entries)}
+        transcripts={transcripts}
+        onBack={() => setView({ kind: 'list' })}
+        onTranscript={() => setView({ kind: 'transcript', key: selected.key })}
+      />
+    )
+  return (
+    <AgentList
+      entries={entries}
+      focusKey={cameFrom}
+      onOpen={open}
+      onStopAll={onStopAll}
+      stoppingAll={!!stoppingAll}
+      ended={ended}
+      headingRef={headingRef}
+    />
+  )
+}
+
+/** Focus `el` when focus is in the map or nowhere: a view that opens never takes it from the page. */
+function focusInMap(el: HTMLElement | null | undefined) {
+  if (!el) return
+  const active = document.activeElement
+  const map = el.closest('[data-testid="agent-map"]')
+  if (!active || active === document.body || (map && map.contains(active))) el.focus()
+}
+
+/**
+ * Focus `ref`'s element once it mounts, and again a frame later if the popup itself took focus meanwhile (it does when
+ * it opened before this view's chunk arrived).
+ */
+function useFocusOnMount(ref: RefObject<HTMLElement | null> | null) {
+  useEffect(() => {
+    if (!ref) return
+    focusInMap(ref.current)
+    const frame = requestAnimationFrame(() => {
+      const map = ref.current?.closest('[data-testid="agent-map"]')
+      if (map && document.activeElement === map) ref.current?.focus()
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [ref])
+}
+
+function AgentList({
+  entries,
+  focusKey,
+  onOpen,
+  onStopAll,
+  stoppingAll,
+  ended,
+  headingRef: givenRef,
+}: {
+  entries: readonly AgentEntry[]
+  focusKey: string | null
+  onOpen(key: string): void
+  onStopAll?: () => Promise<string>
+  /** Asked already: the phase has not said the agents stopped yet. */
+  stoppingAll: boolean
+  ended?: string | null
+  /** The map's own ref for its heading, which it focuses as it opens. */
+  headingRef?: RefObject<HTMLHeadingElement | null>
+}) {
+  const several = severalTurns(entries)
+  const listRef = useRef<HTMLUListElement>(null)
+  const ownRef = useRef<HTMLHeadingElement>(null)
+  const headingRef = givenRef ?? ownRef
+  // Back from an agent: its row. First open: the heading (the map's `initialFocus`), so the list reads from the top.
+  useEffect(() => {
+    const row = focusKey
+      ? [...(listRef.current?.querySelectorAll<HTMLElement>('[data-agent-key]') ?? [])].find(
+          (el) => el.dataset.agentKey === focusKey,
+        )
+      : undefined
+    if (row) focusInMap(row)
+  }, [focusKey])
+  useFocusOnMount(focusKey ? null : headingRef)
+  const [asking, setAsking] = useState(false)
+  // Pressed while asked, and after, until the phase's own news says the agents stopped: never asked twice.
+  const stopping = asking || stoppingAll
+  const stoppable = !!onStopAll && entries.some(atWork)
+  const stopAll = async () => {
+    if (!onStopAll || stopping) return
+    setAsking(true)
+    try {
+      // Said even when the map has closed meanwhile.
+      announce(await onStopAll())
+    } finally {
+      setAsking(false)
+    }
+  }
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex items-start gap-2 border-b border-border px-3 py-2.5">
+        <div className="min-w-0 flex-1">
+          <h2 ref={headingRef} tabIndex={-1} id="agent-map-title" className={HEADING}>
+            {agentCopy.agentMap.title}
+          </h2>
+          <p className="text-xs text-muted-foreground">{agentCopy.agentMap.description}</p>
+        </div>
+        {stoppable ? (
+          <Button
+            type="button"
+            size="xs"
+            variant="outline"
+            className="shrink-0 pointer-coarse:min-h-11"
+            disabled={stopping}
+            onClick={() => void stopAll()}
+            data-testid="agent-map-stop-all"
+          >
+            <Square aria-hidden />
+            {stopping ? agentCopy.agentMap.stopping : agentCopy.agentMap.stopAll}
+          </Button>
+        ) : null}
+      </div>
+      <ul
+        ref={listRef}
+        aria-labelledby="agent-map-title"
+        className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5"
+        data-testid="agent-map-list"
+      >
+        {entries.map((entry) => (
+          <li key={entry.key}>
+            <AgentRow entry={entry} several={several} onOpen={() => onOpen(entry.key)} />
+          </li>
+        ))}
+      </ul>
+      {ended ? (
+        <p
+          role="note"
+          className="border-t border-border px-3 py-2 text-xs text-muted-foreground"
+          data-testid="agent-map-ended"
+        >
+          {ended}
+        </p>
+      ) : null}
+    </div>
+  )
+}
+
+/** Where an entry came from, when it says something: the subagent that started it, or the turn when there are several. */
+function origin(entry: AgentEntry, several: boolean): string | null {
+  if (entry.kind === 'subagent' && entry.parentTitle)
+    return agentCopy.agentMap.startedBy(entry.parentTitle)
+  return several && entry.turnText ? agentCopy.agentMap.fromTurn(turnLabel(entry.turnText)) : null
+}
+
+function AgentRow({
+  entry,
+  several,
+  onOpen,
+}: {
+  entry: AgentEntry
+  several: boolean
+  onOpen(): void
+}) {
+  const { card } = entry
+  const facts = [card.role, cardFacts(card)].filter(Boolean).join(' · ')
+  const from = origin(entry, several)
+  return (
+    <Button
+      type="button"
+      variant="ghost"
+      className="h-auto min-h-8 w-full items-start justify-start gap-2 rounded-md px-2 py-1.5 text-left font-normal whitespace-normal pointer-coarse:min-h-11"
+      onClick={onOpen}
+      data-agent-key={entry.key}
+      data-phase={card.phase}
+      data-testid="agent-map-row"
+    >
+      <span className="mt-0.5 flex shrink-0">
+        <PhaseIcon phase={card.phase} />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex min-w-0 items-baseline gap-2">
+          <span className="min-w-0 flex-1 truncate font-medium">{card.title}</span>
+          <span aria-hidden className="shrink-0 text-xs text-muted-foreground">
+            {copy.coding.subagentStatus[card.phase]}
+          </span>
+        </span>
+        {facts ? (
+          <span className="truncate text-xs text-muted-foreground tabular-nums">{facts}</span>
+        ) : null}
+        {from ? <span className="truncate text-xs text-muted-foreground">{from}</span> : null}
+      </span>
+    </Button>
+  )
+}
+
+function AgentDetail({
+  sessionId,
+  entry,
+  several,
+  transcripts,
+  onBack,
+  onTranscript,
+}: {
+  sessionId: string
+  entry: AgentEntry
+  several: boolean
+  transcripts: boolean
+  onBack(): void
+  onTranscript(): void
+}) {
+  const headingRef = useRef<HTMLHeadingElement>(null)
+  useFocusOnMount(headingRef)
+  const { card } = entry
+  const facts = [card.role, cardFacts(card)].filter(Boolean).join(' · ')
+  const from = origin(entry, several)
+  const calls = entry.kind === 'subagent' ? codingTools(entry.sub.coding) : []
+  const total = entry.kind === 'subagent' ? (entry.sub.toolCalls ?? calls.length) : 0
+  return (
+    <div
+      className="flex min-h-0 flex-1 flex-col"
+      data-testid="agent-map-detail"
+      data-phase={card.phase}
+    >
+      <div className="border-b border-border px-1.5 py-1.5">
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          className="pointer-coarse:min-h-11"
+          onClick={onBack}
+        >
+          <ChevronLeft aria-hidden />
+          {agentCopy.agentMap.back}
+        </Button>
+      </div>
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
+        <div className="space-y-1">
+          <h2 ref={headingRef} tabIndex={-1} className={cn(HEADING, 'break-words')}>
+            {card.title}
+          </h2>
+          <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
+            <PhaseIcon phase={card.phase} />
+            <span aria-hidden className="font-medium text-foreground">
+              {copy.coding.subagentStatus[card.phase]}
+            </span>
+            {facts ? <span className="tabular-nums">· {facts}</span> : null}
+          </p>
+          {from ? <p className="text-xs text-muted-foreground">{from}</p> : null}
+        </div>
+        <DetailActions
+          sessionId={sessionId}
+          entry={entry}
+          transcripts={transcripts}
+          onTranscript={onTranscript}
+        />
+        {card.prompt ? <Task text={card.prompt} /> : null}
+        {entry.kind === 'subagent' ? (
+          <section className="space-y-1">
+            <h3 className={SECTION_TITLE}>{agentCopy.agentMap.calls}</h3>
+            {calls.length ? (
+              <ul data-testid="agent-map-calls">
+                {calls.map((tool) => (
+                  <li key={tool.id}>
+                    <ToolRow tool={tool} />
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-muted-foreground">{agentCopy.agentMap.noCalls}</p>
+            )}
+            {total > calls.length && calls.length ? (
+              <p className="text-xs text-muted-foreground">
+                {agentCopy.agentMap.someCalls(calls.length, total)}
+              </p>
+            ) : null}
+          </section>
+        ) : null}
+        {card.error ? (
+          <p className="text-xs text-destructive">{copy.coding.subagentFailed(card.error)}</p>
+        ) : null}
+        {card.report ? (
+          <section className="space-y-1" data-testid="agent-map-report">
+            <h3 className={SECTION_TITLE}>{agentCopy.agentMap.report}</h3>
+            <Markdown text={card.report} />
+          </section>
+        ) : null}
+      </div>
+    </div>
+  )
+}
+
+/** What a stop came to, said aloud. */
+const STOP_SAID = {
+  asked: (title: string) => announce(agentCopy.agentMap.stopAsked(title)),
+  failed: (error: Error) => announce(stopSubagentFailure(error)),
+}
+
+/** Stop while it works (`…/subagents/{id}/stop`), and Open transcript where its harness keeps one. */
+function DetailActions({
+  sessionId,
+  entry,
+  transcripts,
+  onTranscript,
+}: {
+  sessionId: string
+  entry: AgentEntry
+  transcripts: boolean
+  onTranscript(): void
+}) {
+  // What came of it is said on the hook: said even when the map closed before the answer.
+  const stop = useStopSubagent(sessionId, STOP_SAID)
+  /** Asked to stop (in this view or an earlier one): it reads "Stopping…" until its own news says it stopped. */
+  const asked = useAskedToStop(sessionId)
+  const [note, setNote] = useState<string | null>(null)
+  const working = atWork(entry)
+  if (entry.kind !== 'subagent') return null
+  const { id, card } = entry
+  const onStop = () => {
+    setNote(null)
+    stop.mutate({ id, title: card.title }, { onError: (err) => setNote(stopSubagentFailure(err)) })
+  }
+  const stopping = stop.isPending || asked.includes(id)
+  if (!working && !transcripts) return null
+  return (
+    <div className="space-y-1.5">
+      <div className="flex flex-wrap gap-2">
+        {working ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="pointer-coarse:min-h-11"
+            disabled={stopping}
+            onClick={onStop}
+            data-testid="agent-map-stop"
+          >
+            <Square aria-hidden />
+            {stopping ? agentCopy.agentMap.stopping : agentCopy.agentMap.stop}{' '}
+            {/* Its name is what it shows, and whose it is: "Stop Map the API routes", "Stopping… Map the API routes". */}
+            <span className="sr-only">{card.title}</span>
+          </Button>
+        ) : null}
+        {transcripts ? (
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="pointer-coarse:min-h-11"
+            onClick={onTranscript}
+            data-testid="agent-map-open-transcript"
+          >
+            <FileText aria-hidden />
+            {agentCopy.agentMap.openTranscript}
+          </Button>
+        ) : null}
+      </div>
+      {note ? <p className="text-xs text-muted-foreground">{note}</p> : null}
+    </div>
+  )
+}

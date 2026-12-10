@@ -4,7 +4,7 @@
  * workspace brings its own Previous/Next.
  */
 import { Link, useNavigate } from '@tanstack/react-router'
-import { Activity, FolderGit2, MoreHorizontal } from 'lucide-react'
+import { Activity, FolderGit2, Loader2, MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { PrevNext, type StepVia } from '@nasiko/ui/composites/prev-next'
@@ -25,6 +25,7 @@ import { ApiError } from '@nasiko/data-access/client'
 import { siblingsAround } from '@nasiko/app-core/siblings'
 import { useRenameChat } from '../api'
 import { copy } from '../copy'
+import { agentCopy } from '../coding/agentCopy'
 import { announce } from '../announce'
 import { fmtCostPerOp, fmtTokens } from '@nasiko/ui/lib/format'
 import { useRailOrder } from '../railOrder'
@@ -79,9 +80,14 @@ export function SessionHeader({
     repo: string | null
     onSuspend?(): void
     suspending?: boolean
+    /** Subagents still work after a turn's answer (its background phase runs): a chip beside the state says so. */
+    agentsWorking?: boolean
   }
-  /** Shown in Code's workspace (`ViewProps.code`): its Previous/Next replaces the chat rail's. */
-  code?: { stepper: ReactNode }
+  /**
+   * Shown in Code's workspace (`ViewProps.code`): its Previous/Next replaces the chat rail's, and its side panel's
+   * button ends the actions.
+   */
+  code?: { stepper: ReactNode; panelButton?: ReactNode }
 }) {
   const [editing, setEditing] = useState(false)
   /** Set while Rename is chosen from the menu, so the closing menu doesn't pull focus off the input. */
@@ -121,7 +127,13 @@ export function SessionHeader({
           {identity ? (
             <IdentityChip identity={identity} className="hidden @min-[480px]:inline-flex" />
           ) : null}
-          {coding ? <CodingFacts state={coding.state} repo={coding.repo} /> : null}
+          {coding ? (
+            <CodingFacts
+              state={coding.state}
+              repo={coding.repo}
+              agentsWorking={!!coding.agentsWorking}
+            />
+          ) : null}
         </div>,
       ]}
       actions={
@@ -221,6 +233,7 @@ export function SessionHeader({
               </DropdownMenuItem>
             </DropdownMenuContent>
           </DropdownMenu>
+          {code?.panelButton}
         </>
       }
       stepper={code ? code.stepper : <ChatSiblings sessionId={sessionId} />}
@@ -232,7 +245,15 @@ export function SessionHeader({
  * A coding session's state badge and its repository (HARNESS_SESSIONS.md §2, §4), beside the identity: the coding
  * session's own pieces of the chat header.
  */
-function CodingFacts({ state, repo }: { state: RuntimeState | null; repo: string | null }) {
+function CodingFacts({
+  state,
+  repo,
+  agentsWorking,
+}: {
+  state: RuntimeState | null
+  repo: string | null
+  agentsWorking: boolean
+}) {
   const link = repo ? repoLink(repo) : null
   const repoClass =
     'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 font-mono text-xs @min-[640px]:inline-flex'
@@ -248,6 +269,12 @@ function CodingFacts({ state, repo }: { state: RuntimeState | null; repo: string
       {state ? (
         <Badge variant={SESSION_STATE_BADGE[state]} data-testid="session-state">
           {sessionStateLabel(state)}
+        </Badge>
+      ) : null}
+      {agentsWorking ? (
+        <Badge variant="info" data-testid="agents-working">
+          <Loader2 aria-hidden className="animate-spin motion-reduce:animate-none" />
+          {agentCopy.agentMap.working}
         </Badge>
       ) : null}
       {link?.href ? (

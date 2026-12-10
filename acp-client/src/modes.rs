@@ -15,7 +15,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     SessionConfigKind, SessionConfigOption, SessionConfigOptionCategory, SessionConfigSelectOption,
     SessionConfigSelectOptions, SessionId, SessionModeState, SessionNotification, SessionUpdate,
 };
@@ -170,7 +170,15 @@ struct Tracked {
 /// What each session's agent says about its modes, kept current as responses and notifications
 /// arrive. Cloning shares the state.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct ModeTracker(Arc<Mutex<HashMap<SessionId, Tracked>>>);
+pub(crate) struct ModeTracker(Arc<Mutex<Sessions>>);
+
+#[derive(Debug, Default)]
+struct Sessions {
+    tracked: HashMap<SessionId, Tracked>,
+    /// The mode a notice named for a session not tracked yet: one the connection goes on with
+    /// without opening it, whose modes are seeded later ([`ModeTracker::seed`]).
+    noticed: HashMap<SessionId, String>,
+}
 
 impl ModeTracker {
     /// Record the modes a response or a switch reported for `session`, keeping what is known about
@@ -178,10 +186,13 @@ impl ModeTracker {
     pub(crate) fn record(&self, session: &SessionId, modes: SessionModes) {
         let mut sessions = self.lock();
         let alternate = sessions
+            .tracked
             .get(session)
             .and_then(|tracked| tracked.alternate.clone())
             .filter(|alternate| *alternate != modes.surface);
-        sessions.insert(session.clone(), Tracked { modes, alternate });
+        sessions
+            .tracked
+            .insert(session.clone(), Tracked { modes, alternate });
     }
 
     /// Record a `session/new` or `session/load` response's modes, and the surface to fall back to.
@@ -191,12 +202,37 @@ impl ModeTracker {
         modes: SessionModes,
         alternate: Option<ModeSurface>,
     ) {
-        self.lock()
+        let mut sessions = self.lock();
+        sessions.noticed.remove(session);
+        sessions
+            .tracked
+            .insert(session.clone(), Tracked { modes, alternate });
+    }
+
+    /// Take `modes` as `session`'s, kept from an earlier connection, unless this one learned them
+    /// already (a mode option an update carried); a mode notice that came first names the current
+    /// one, being newer than what was kept.
+    pub(crate) fn seed(
+        &self,
+        session: &SessionId,
+        mut modes: SessionModes,
+        alternate: Option<ModeSurface>,
+    ) {
+        let mut sessions = self.lock();
+        if sessions.tracked.contains_key(session) {
+            return;
+        }
+        if let Some(noticed) = sessions.noticed.remove(session) {
+            modes.current = Some(noticed);
+        }
+        sessions
+            .tracked
             .insert(session.clone(), Tracked { modes, alternate });
     }
 
     pub(crate) fn get(&self, session: &SessionId) -> Option<SessionModes> {
         self.lock()
+            .tracked
             .get(session)
             .map(|tracked| tracked.modes.clone())
     }
@@ -205,6 +241,7 @@ impl ModeTracker {
     /// is refused.
     pub(crate) fn alternate(&self, session: &SessionId) -> Option<ModeSurface> {
         self.lock()
+            .tracked
             .get(session)
             .and_then(|tracked| tracked.alternate.clone())
     }
@@ -226,14 +263,20 @@ impl ModeTracker {
     }
 
     /// An update names the new current mode but nothing about what is offered, so it can only
-    /// change a session already known. One that arrives before the session is tracked is dropped:
-    /// the notification handler can run ahead of the command loop recording the response that
-    /// introduces the session, and that response reports the agent's current mode anyway. So
-    /// `current` is for display; nothing safety-relevant may lean on it (a mode is applied afresh
-    /// every turn rather than skipped because `current` already matches).
+    /// change a session already known. One that arrives before the session is tracked is kept
+    /// aside: the notification handler can run ahead of the command loop recording the response
+    /// that introduces the session (which reports the agent's current mode anyway, and replaces
+    /// it), and a session gone on with from an earlier connection is seeded after the notices the
+    /// connection was handed first ([`seed`](Self::seed)). So `current` is for display; nothing
+    /// safety-relevant may lean on it (a mode is applied afresh every turn rather than skipped
+    /// because `current` already matches).
     fn set_current(&self, session: &SessionId, id: String) {
-        if let Some(tracked) = self.lock().get_mut(session) {
-            tracked.modes.current = Some(id);
+        let mut sessions = self.lock();
+        match sessions.tracked.get_mut(session) {
+            Some(tracked) => tracked.modes.current = Some(id),
+            None => {
+                sessions.noticed.insert(session.clone(), id);
+            }
         }
     }
 
@@ -241,19 +284,22 @@ impl ModeTracker {
     /// session had before stays known as the one to fall back to.
     fn adopt_config_option(&self, session: &SessionId, modes: SessionModes) {
         let mut sessions = self.lock();
-        let alternate = match sessions.get(session) {
+        let alternate = match sessions.tracked.get(session) {
             Some(tracked) if tracked.modes.surface == ModeSurface::Legacy => {
                 Some(ModeSurface::Legacy)
             }
             Some(tracked) => tracked.alternate.clone(),
             None => None,
         };
-        sessions.insert(session.clone(), Tracked { modes, alternate });
+        sessions.noticed.remove(session);
+        sessions
+            .tracked
+            .insert(session.clone(), Tracked { modes, alternate });
     }
 
     /// The tracker holds plain data, so a panic elsewhere while it was locked left nothing half
     /// written: take the guard rather than propagate the poison.
-    fn lock(&self) -> MutexGuard<'_, HashMap<SessionId, Tracked>> {
+    fn lock(&self) -> MutexGuard<'_, Sessions> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }

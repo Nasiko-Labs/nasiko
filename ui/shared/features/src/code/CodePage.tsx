@@ -47,7 +47,11 @@ export function CodePage({ search }: { search: CodeSearch }) {
           refetch: () => void harnesses.refetch(),
         }}
       />
-      <SessionList catalog={harnesses.data} carry={{ mock: search.mock, debug: search.debug }} />
+      <SessionList
+        userId={me.data.sub}
+        catalog={harnesses.data}
+        carry={{ mock: search.mock, debug: search.debug }}
+      />
       <StatusAnnouncer live={undefined} agentName="" />
     </div>
   )

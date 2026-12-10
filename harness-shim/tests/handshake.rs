@@ -25,6 +25,7 @@ async fn start_in(mode: Mode, mount: std::path::PathBuf) -> Shim {
         token: None,
         workspace: None,
         workspace_mount: mount,
+        reserved_ports: vec![],
         files: vec![],
         mode,
     };
@@ -114,6 +115,71 @@ async fn reconfigure_with_a_new_hash_takes_effect_on_restart() {
     assert_eq!(after["running_env_hash"], "h2");
     assert_eq!(after["child_generation"], generation + 1);
     assert_eq!(first_line(addr, "t1").await.as_deref(), Some("x=2"));
+}
+
+/// A notification the buffer drops while no client reads is counted on the status, so a client
+/// that comes back can tell it missed some.
+#[tokio::test]
+async fn notifications_dropped_while_nobody_reads_are_counted() {
+    let config = Config {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        buffer_lines: 2,
+        argv: Some(vec![
+            "sh".to_owned(),
+            "-c".to_owned(),
+            r#"for i in 1 2 3 4 5; do echo '{"jsonrpc":"2.0","method":"note"}'; done; cat"#
+                .to_owned(),
+        ]),
+        token: None,
+        workspace: None,
+        workspace_mount: "/workspace".into(),
+        reserved_ports: vec![],
+        files: vec![],
+        mode: Mode::Env,
+    };
+    let (tx, rx) = oneshot::channel();
+    tokio::spawn(run(config, Some(tx)));
+    let addr = rx.await.unwrap();
+    let started = std::time::Instant::now();
+    loop {
+        let dropped = status(addr, None).await["evicted_notifications"].as_u64();
+        if dropped == Some(3) {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "dropped {dropped:?}, expected 3"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// The boot id names one run of the shim: the same across its calls and its children's restarts,
+/// so with `child_generation` it tells a caller which harness process it reaches; another run of
+/// the shim has another.
+#[tokio::test]
+async fn the_boot_id_stays_with_the_run_of_the_shim_and_the_generation_with_its_child() {
+    let addr = start(Mode::Handshake).await;
+    let body = configure_body("t1", json!({"HARNESS_CMD": "cat"}), "h1");
+    assert_eq!(configure(addr, None, &body).await, 204);
+    let first = wait_for_child(addr, "t1", "running").await;
+    let boot = first["boot_id"].as_str().expect("a boot id").to_owned();
+    assert_eq!(boot.len(), 32, "{first}");
+    assert_eq!(status(addr, Some("t1")).await["boot_id"], boot.as_str());
+
+    let (code, restarted) = http(addr, "POST", "/control/restart", Some("t1"), "").await;
+    assert_eq!(code, 200);
+    let after = status(addr, Some("t1")).await;
+    assert_eq!(
+        after["boot_id"],
+        boot.as_str(),
+        "a restarted child, the same shim"
+    );
+    assert_eq!(after["child_generation"], restarted["child_generation"]);
+    assert_ne!(after["child_generation"], first["child_generation"]);
+
+    let other = start(Mode::Env).await;
+    assert_ne!(status(other, None).await["boot_id"], boot.as_str());
 }
 
 #[tokio::test]
@@ -331,6 +397,7 @@ async fn env_mode_exits_when_its_child_does() {
         token: None,
         workspace: None,
         workspace_mount: "/workspace".into(),
+        reserved_ports: vec![],
         files: vec![],
         mode: Mode::Env,
     };
@@ -373,6 +440,34 @@ async fn a_failed_restart_answers_500_and_leaves_the_shim_serving() {
         http(fresh, "POST", "/control/restart", None, "").await.0,
         409
     );
+}
+
+#[tokio::test]
+async fn a_failed_restart_leaves_no_request_of_the_old_child_for_the_next_client() {
+    let shim = start_in(Mode::Handshake, "/workspace".into()).await;
+    let addr = shim.addr;
+    let dir = tempfile::tempdir().unwrap();
+    let request =
+        r#"{"jsonrpc":"2.0","id":"p1","method":"session/request_permission","params":{}}"#;
+    let cmd = script(
+        &dir,
+        "harness.sh",
+        &format!("echo '{request}'\nexec cat >/dev/null\n"),
+    );
+    let body = configure_body("t1", json!({"HARNESS_CMD": cmd}), "h1");
+    assert_eq!(configure(addr, None, &body).await, 204);
+    wait_for_child(addr, "t1", "running").await;
+    // Given to a client that goes away without answering it.
+    assert_eq!(first_line(addr, "t1").await.as_deref(), Some(request));
+
+    let bad = configure_body("t1", json!({"HARNESS_CMD": "/no/such/binary"}), "h2");
+    assert_eq!(configure(addr, Some("t1"), &bad).await, 204);
+    let (code, _) = http(addr, "POST", "/control/restart", Some("t1"), "").await;
+    assert_eq!(code, 500);
+
+    // Nothing is left to answer the request, so the next client is closed instead of given it.
+    let mut next = connect_acp(addr, "t1").await;
+    assert_eq!(next_text(&mut next).await, None);
 }
 
 #[tokio::test]
@@ -464,6 +559,7 @@ async fn env_mode_writes_its_files_before_the_child_starts() {
         token: Some("t".into()),
         workspace: None,
         workspace_mount: "/workspace".into(),
+        reserved_ports: vec![],
         files: vec![harness_shim::files::FileSpec {
             path: target.display().to_string(),
             content: "{\"ok\":true}\n".into(),

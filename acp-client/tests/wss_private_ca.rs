@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use futures::{SinkExt, StreamExt};
 use nasiko_acp_client::sdk::schema::ProtocolVersion;
-use nasiko_acp_client::sdk::schema::v1::InitializeResponse;
+use nasiko_acp_client::sdk::v1::schema::InitializeResponse;
 use nasiko_acp_client::{AcpConnectConfig, AcpError, ConnectFailure, TlsConfig, connect_ws};
 use rcgen::{
     BasicConstraints, CertificateParams, CertifiedIssuer, ExtendedKeyUsagePurpose, IsCa, KeyPair,

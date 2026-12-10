@@ -445,32 +445,34 @@ describe('a refused open', () => {
 })
 
 describe('the mode', () => {
-  it('before a first session offers the modes, Ask by default, Auto held back, and sends one only once picked', async () => {
+  it("before a first session offers the catalog's modes, the harness's default chosen, and sends one only once picked", async () => {
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    await userEvent.click(await modeChip('Ask (default)'))
-    expect((await screen.findAllByRole('menuitemradio')).map((r) => r.dataset.testid)).toEqual([
-      'mode-row-plan',
-      'mode-row-ask',
-      'mode-row-auto_edit',
-      'mode-row-auto',
+    await userEvent.click(await modeChip('Workspace access'))
+    const rows = await screen.findAllByRole('menuitemradio')
+    expect(rows.map((r) => r.dataset.testid)).toEqual([
+      'mode-row-agent:read-only',
+      'mode-row-agent:workspace-write',
+      'mode-row-agent:agent-full-access',
     ])
-    expect(screen.getByTestId('mode-row-ask')).toHaveAttribute('aria-checked', 'true')
-    // The server refuses Auto on a first session every time (no cap set yet), so it isn't offered, and says why.
-    const auto = screen.getByTestId('mode-row-auto')
-    expect(auto).toHaveAttribute('aria-disabled', 'true')
-    expect(auto).toHaveTextContent(modeCopy.unavailable('above_ceiling'))
+    expect(screen.getByTestId('mode-row-agent:workspace-write')).toHaveAttribute(
+      'aria-checked',
+      'true',
+    )
+    // The agent a first session creates has approvals off and no cap: every mode can be picked.
+    for (const r of rows) expect(r).not.toHaveAttribute('aria-disabled', 'true')
+    expect(within(rows[2]!).getByText(modeCopy.countsAs('Auto'))).toBeInTheDocument()
     // Never asked of an agent that doesn't exist yet.
     expect(rec.requests.some((r) => r.url.pathname.startsWith('/api/harness-agents/'))).toBe(false)
-    await userEvent.click(screen.getByTestId('mode-row-plan'))
-    expect(await modeChip('Plan')).toBeInTheDocument()
+    await userEvent.click(screen.getByTestId('mode-row-agent:read-only'))
+    expect(await modeChip('Read-only')).toBeInTheDocument()
     await start('Plan the date helper’s time zone tests')
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
-      { harness: 'codex', mode: 'plan' },
+      { harness: 'codex', mode: 'agent:read-only' },
     ])
-    expect(codingSessionsMockState().sessions[0]?.desired_mode).toBe('plan')
+    expect(codingSessionsMockState().sessions[0]?.desired_mode).toBe('agent:read-only')
     rec.stop()
   })
 
@@ -480,7 +482,7 @@ describe('the mode', () => {
     server.use(
       http.post('/api/sessions', async ({ request }) => {
         const body = (await request.clone().json()) as { mode?: string }
-        if (body.mode !== 'auto_edit' || refused) return undefined
+        if (body.mode !== 'agent:agent-full-access' || refused) return undefined
         refused = true
         return HttpResponse.json(
           { error: 'that mode is above what this agent allows', code: 'mode_above_ceiling' },
@@ -490,7 +492,7 @@ describe('the mode', () => {
     )
     const rec = recordRequestBodies()
     const { router } = renderApp('/code?harness=codex')
-    await pickMode('Ask (default)', 'auto_edit')
+    await pickMode('Workspace access', 'agent:agent-full-access')
     await start('Fix everything')
     expect(await screen.findByTestId('mode-problem')).toHaveTextContent(
       chatCopy.openSession.modeAboveCeiling,
@@ -498,14 +500,14 @@ describe('the mode', () => {
     expect(screen.queryByTestId('open-session-error')).toBeNull()
     expect(codingSessionsMockState().sessions).toEqual([])
     expect(message()).toHaveValue('Fix everything')
-    await pickMode('Auto-edit', 'ask')
+    await pickMode('Full access', 'agent:read-only')
     expect(screen.queryByTestId('mode-problem')).toBeNull()
     await userEvent.click(startButton())
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
-      { harness: 'codex', mode: 'auto_edit' },
-      { harness: 'codex', mode: 'ask' },
+      { harness: 'codex', mode: 'agent:agent-full-access' },
+      { harness: 'codex', mode: 'agent:read-only' },
     ])
     rec.stop()
   })
@@ -524,24 +526,24 @@ describe('the mode', () => {
         ),
       ).toBe(true),
     )
-    await pickMode('Ask (default)', 'plan')
-    expect(await modeChip('Plan')).toBeInTheDocument()
+    await pickMode('Workspace access', 'agent:read-only')
+    expect(await modeChip('Read-only')).toBeInTheDocument()
     await start('Plan it first')
     await waitFor(() => expect(router.state.location.pathname).toMatch(/^\/code\/5eed0022-/))
     expect(router.state.location.pathname).not.toBe(`/code/${SEEDED_CODING_SESSION}`)
     await rec.flush()
     expect(posts(rec, /^\/api\/sessions$/).map((r) => r.body)).toEqual([
-      { harness: 'codex', mode: 'plan' },
+      { harness: 'codex', mode: 'agent:read-only' },
     ])
     rec.stop()
   })
 
-  it('another harness forgets the pick', async () => {
+  it('another harness forgets the pick and offers its own modes', async () => {
     const rec = recordRequestBodies()
     renderApp('/code?harness=codex')
-    await pickMode('Ask (default)', 'plan')
+    await pickMode('Workspace access', 'agent:read-only')
     await pickHarness('Codex', 'OpenCode')
-    expect(await modeChip('Ask (default)')).toBeInTheDocument()
+    expect(await modeChip('auto-edit')).toBeInTheDocument()
     await start('hello')
     await waitFor(() => expect(codingSessionsMockState().sessions).toHaveLength(1))
     await rec.flush()

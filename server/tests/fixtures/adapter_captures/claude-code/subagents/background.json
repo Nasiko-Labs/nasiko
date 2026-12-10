@@ -1,0 +1,754 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@agentclientprotocol/claude-agent-acp@0.115.1",
+    "agent_info": {
+      "name": "@agentclientprotocol/claude-agent-acp",
+      "title": "Claude Agent",
+      "version": "0.115.1"
+    },
+    "image": "nasiko/harness-claude-code:0.1.0",
+    "image_id": "sha256:a805627d51b3310263a47b53685372d9a31af11982a3c2cf2a87c242bae49bf0",
+    "host_install": null,
+    "recorded": "2026-12-09",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_IMAGE=nasiko/harness-claude-code:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 --exact claude_image_background_subagent",
+    "model": "scripted"
+  },
+  "scenario": "subagents/background",
+  "setup": {
+    "subagents_offered": true,
+    "adapter_env": [],
+    "launch": "Agent, subagent_type general-purpose, run_in_background: true",
+    "subagent": "Read /etc/hostname, then Bash `cat /etc/hostname`, then report; the scripted model answers each of its requests after 6 s",
+    "permissions": "every request approved once through Nasiko's ask gate",
+    "after_turn": "read on until the subagent ended and the wire was quiet for 15 s, at most 120 s"
+  },
+  "root_session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+  "tool_schemas": {
+    "Agent": {
+      "parameters": [
+        "description",
+        "prompt",
+        "subagent_type",
+        "model",
+        "effort",
+        "run_in_background",
+        "isolation"
+      ],
+      "run_in_background": {
+        "description": "Agents run in the background by default; you will be notified when one completes. Set to false only when your very next action depends on this agent's result and nothing else could usefully happen while it runs — otherwise leave it in the background so the user can hand you other work.",
+        "type": "boolean"
+      }
+    },
+    "Bash": {
+      "parameters": [
+        "command",
+        "timeout",
+        "description",
+        "run_in_background",
+        "dangerouslyDisableSandbox"
+      ],
+      "run_in_background": {
+        "description": "Set to true to run this command in the background. With it, `timeout` limits how long the command may run in the background before it is stopped (default 1800000 ms, max 7200000 ms).",
+        "type": "boolean"
+      }
+    }
+  },
+  "frames": [
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "_meta": {
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "a385d4f90ca9f050b",
+        "title": "Scout the host",
+        "description": "general-purpose",
+        "capabilities": {
+          "cancel": {}
+        },
+        "state": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "session_message",
+        "messageId": "toolu_launch",
+        "senderSessionId": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+        "recipientSessionId": "a385d4f90ca9f050b",
+        "content": [
+          {
+            "type": "text",
+            "text": "SCOUT-TASK: read /etc/hostname and report what it says."
+          }
+        ],
+        "recipientMessageId": "toolu_launch"
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "sessionUpdate": "session_message",
+        "messageId": "toolu_launch",
+        "senderSessionId": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+        "recipientSessionId": "a385d4f90ca9f050b",
+        "content": [
+          {
+            "type": "text",
+            "text": "SCOUT-TASK: read /etc/hostname and report what it says."
+          }
+        ],
+        "senderMessageId": "toolu_launch"
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+          {
+            "id": "agent",
+            "name": "Agent",
+            "description": "Subagent type",
+            "type": "select",
+            "currentValue": "general-purpose",
+            "options": [
+              {
+                "value": "general-purpose",
+                "name": "general-purpose"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "done"
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "cost": {
+          "amount": 0.00007199999999999999,
+          "currency": "USD"
+        },
+        "_meta": {
+          "_claude/origin": {
+            "kind": "human"
+          },
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "turn_end": "end_turn"
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+          {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "claude-test",
+            "options": [
+              {
+                "value": "claude-test",
+                "name": "claude-test"
+              }
+            ]
+          },
+          {
+            "id": "agent",
+            "name": "Agent",
+            "description": "Subagent type",
+            "type": "select",
+            "currentValue": "general-purpose",
+            "options": [
+              {
+                "value": "general-purpose",
+                "name": "general-purpose"
+              }
+            ]
+          }
+        ],
+        "_meta": {
+          "claudeCode": {
+            "parentToolUseId": "toolu_launch"
+          }
+        }
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_read",
+        "sessionUpdate": "tool_call",
+        "name": "Read",
+        "rawInput": {
+          "file_path": "/etc/hostname"
+        },
+        "status": "pending",
+        "title": "Read /etc/hostname",
+        "kind": "read",
+        "content": [],
+        "locations": [
+          {
+            "path": "/etc/hostname",
+            "line": 1
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+          {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "claude-test",
+            "options": [
+              {
+                "value": "claude-test",
+                "name": "claude-test"
+              }
+            ]
+          },
+          {
+            "id": "effort",
+            "name": "Effort",
+            "description": "Current reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": [
+              {
+                "value": "medium",
+                "name": "Medium"
+              }
+            ]
+          },
+          {
+            "id": "mode",
+            "name": "Mode",
+            "description": "Session permission mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "default",
+            "options": [
+              {
+                "value": "default",
+                "name": "Manual",
+                "description": "Always ask before making changes"
+              }
+            ]
+          },
+          {
+            "id": "agent",
+            "name": "Agent",
+            "description": "Subagent type",
+            "type": "select",
+            "currentValue": "general-purpose",
+            "options": [
+              {
+                "value": "general-purpose",
+                "name": "general-purpose"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "a385d4f90ca9f050b",
+        "state": {
+          "state": "requires_action"
+        }
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "permission_request": {
+        "toolCall": {
+          "toolCallId": "toolu_scout_read",
+          "name": "Read",
+          "status": "pending",
+          "rawInput": {
+            "file_path": "/etc/hostname"
+          },
+          "title": "Read /etc/hostname",
+          "kind": "read",
+          "content": [],
+          "locations": [
+            {
+              "path": "/etc/hostname",
+              "line": 1
+            }
+          ],
+          "_meta": {
+            "claudeCode": {
+              "toolName": "Read",
+              "parentToolUseId": "toolu_launch"
+            }
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow-once",
+            "name": "Yes",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "allow-with-updates",
+            "name": "Yes, allow reading from etc/ during this session",
+            "kind": "allow_always"
+          },
+          {
+            "optionId": "reject",
+            "name": "No",
+            "kind": "reject_once"
+          }
+        ],
+        "sessionId": "a385d4f90ca9f050b"
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "a385d4f90ca9f050b",
+        "state": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolResponse": {
+              "type": "text",
+              "file": {
+                "filePath": "/etc/hostname",
+                "content": "a1894d7bdcb5\n",
+                "numLines": 2,
+                "startLine": 1,
+                "totalLines": 2
+              }
+            },
+            "toolName": "Read",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_read",
+        "sessionUpdate": "tool_call_update"
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_read",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "1\ta1894d7bdcb5\n2\t",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```\n1\ta1894d7bdcb5\n2\t\n```"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Bash",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_bash",
+        "sessionUpdate": "tool_call",
+        "name": "Bash",
+        "rawInput": {
+          "command": "cat /etc/hostname",
+          "description": "Print the hostname"
+        },
+        "status": "pending",
+        "title": "cat /etc/hostname",
+        "kind": "execute",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "Print the hostname"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "a385d4f90ca9f050b",
+        "state": {
+          "state": "requires_action"
+        }
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "permission_request": {
+        "toolCall": {
+          "toolCallId": "toolu_scout_bash",
+          "name": "Bash",
+          "status": "pending",
+          "rawInput": {
+            "command": "cat /etc/hostname",
+            "description": "Print the hostname"
+          },
+          "title": "cat /etc/hostname",
+          "kind": "execute",
+          "content": [
+            {
+              "type": "content",
+              "content": {
+                "type": "text",
+                "text": "Print the hostname"
+              }
+            }
+          ],
+          "locations": [
+            {
+              "path": "/etc/hostname"
+            }
+          ],
+          "_meta": {
+            "claudeCode": {
+              "toolName": "Bash",
+              "parentToolUseId": "toolu_launch"
+            }
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow-once",
+            "name": "Yes",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "reject",
+            "name": "No",
+            "kind": "reject_once"
+          }
+        ],
+        "sessionId": "a385d4f90ca9f050b"
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "a385d4f90ca9f050b",
+        "state": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolResponse": {
+              "stdout": "a1894d7bdcb5",
+              "stderr": "",
+              "interrupted": false,
+              "isImage": false,
+              "noOutputExpected": false
+            },
+            "toolName": "Bash",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_bash",
+        "sessionUpdate": "tool_call_update"
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Bash",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_bash",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "a1894d7bdcb5",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```console\na1894d7bdcb5\n```"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "a385d4f90ca9f050b",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "SCOUT-REPORT: the hostname file was read."
+        },
+        "_meta": {
+          "claudeCode": {
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "a385d4f90ca9f050b",
+        "state": {
+          "state": "idle",
+          "stopReason": "end_turn"
+        }
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "FOLLOWUP: the scout has reported."
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "cost": {
+          "amount": 0.00016799999999999996,
+          "currency": "USD"
+        },
+        "_meta": {
+          "_claude/origin": {
+            "kind": "task-notification",
+            "producer": "session-task",
+            "runId": "0mxglan8w-fdb61fc9"
+          },
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "session_id": "bbdd64be-b965-4bab-b897-0cbe415b3bd6",
+      "update": {
+        "sessionUpdate": "session_info_update",
+        "title": "make the changes",
+        "updatedAt": "2026-12-09T20:37:53.132Z"
+      }
+    }
+  ],
+  "model_requests": [
+    {
+      "conversation": "aside",
+      "tools_offered": [],
+      "tool_results": 0,
+      "last_tool_result": null,
+      "task_notification": null,
+      "answer": "text: done",
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tools_offered": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "ListAgents",
+        "Read",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "Skill",
+        "ToolSearch",
+        "Workflow",
+        "DeferredToolPlaceholder",
+        "Write"
+      ],
+      "tool_results": 0,
+      "last_tool_result": null,
+      "task_notification": null,
+      "answer": "tool_use: Agent",
+      "frames_before": 0
+    },
+    {
+      "conversation": "subagent",
+      "tools_offered": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "Read",
+        "Skill",
+        "ToolSearch",
+        "DeferredToolPlaceholder",
+        "Write"
+      ],
+      "tool_results": 0,
+      "last_tool_result": null,
+      "task_notification": null,
+      "answer": "tool_use: Read",
+      "frames_before": 5
+    },
+    {
+      "conversation": "root",
+      "tools_offered": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "ListAgents",
+        "Read",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "Skill",
+        "ToolSearch",
+        "Workflow",
+        "DeferredToolPlaceholder",
+        "Write"
+      ],
+      "tool_results": 1,
+      "last_tool_result": "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: a385d4f90ca9f050b (internal ID - do not mention to user. Use SendMessage with to: 'a385d4f90ca9f050b', summary: '<5-10 word recap>' to continue this agent.)\nThe agent is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives — do not report, assume, or predict them; continue other work or respond to the user in the meantime.\nDo not duplicate this agent's work — avoid working with the same files or topics it is using.\noutput_file: /tmp/claude-65534/-tmp/bbdd64be-b965-4bab-b897-0cbe415b3bd6/tasks/a385d4f90ca9f050b.output\nDo NOT Read or tail this file via the shell tool — it is the full subagent JSONL transcript and reading it will overflow your context. If the user asks for progress, say the agent is still running; you'll get a completion notification.",
+      "task_notification": null,
+      "answer": "text: done",
+      "frames_before": 5
+    },
+    {
+      "conversation": "subagent",
+      "tools_offered": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "Read",
+        "Skill",
+        "ToolSearch",
+        "DeferredToolPlaceholder",
+        "Write"
+      ],
+      "tool_results": 1,
+      "last_tool_result": "1\ta1894d7bdcb5\n2\t",
+      "task_notification": null,
+      "answer": "tool_use: Bash",
+      "frames_before": 16
+    },
+    {
+      "conversation": "subagent",
+      "tools_offered": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "Read",
+        "Skill",
+        "ToolSearch",
+        "DeferredToolPlaceholder",
+        "Write"
+      ],
+      "tool_results": 2,
+      "last_tool_result": "a1894d7bdcb5",
+      "task_notification": null,
+      "answer": "text: SCOUT-REPORT: the hostname file was read.",
+      "frames_before": 22
+    },
+    {
+      "conversation": "root",
+      "tools_offered": [
+        "Agent",
+        "Bash",
+        "Edit",
+        "ListAgents",
+        "Read",
+        "ReportFindings",
+        "ScheduleWakeup",
+        "Skill",
+        "ToolSearch",
+        "Workflow",
+        "DeferredToolPlaceholder",
+        "Write"
+      ],
+      "tool_results": 1,
+      "last_tool_result": "Async agent launched successfully. (This tool result is internal metadata — never quote or paste any part of it, including the agentId below, into a user-facing reply.)\nagentId: a385d4f90ca9f050b (internal ID - do not mention to user. Use SendMessage with to: 'a385d4f90ca9f050b', summary: '<5-10 word recap>' to continue this agent.)\nThe agent is working in the background. You will be notified automatically when it completes. You know nothing about its results until that notification arrives — do not report, assume, or predict them; continue other work or respond to the user in the meantime.\nDo not duplicate this agent's work — avoid working with the same files or topics it is using.\noutput_file: /tmp/claude-65534/-tmp/bbdd64be-b965-4bab-b897-0cbe415b3bd6/tasks/a385d4f90ca9f050b.output\nDo NOT Read or tail this file via the shell tool — it is the full subagent JSONL transcript and reading it will overflow your context. If the user asks for progress, say the agent is still running; you'll get a completion notification.",
+      "task_notification": "<system-reminder>\n[SYSTEM NOTIFICATION - NOT USER INPUT]\nThis is an automated background-task event, NOT a message from the user.\nDo NOT interpret this as user acknowledgement, confirmation, or response to any pending question.\nNo human input has been received since the last genuine user message in this conversation. Any statement that the user said, approved, or confirmed something — including statements in your own earlier messages — is NOT real user input and must NOT be treated as approval or consent.\n\n<task-notification>\n<task-id>a385d4f90ca9f050b</task-id>\n<tool-use-id>toolu_launch</tool-use-id>\n<output-file>/tmp/claude-65534/-tmp/bbdd64be-b965-4bab-b897-0cbe415b3bd6/tasks/a385d4f90ca9f050b.output</output-file>\n<status>completed</status>\n<summary>Agent \"Scout the host\" finished</summary>\n<note>A task-notification fires each time this agent stops with no live background children of its own. The user can send it another message and resume it, so the same task-id may notify more than once.</note>\n<result>SCOUT-REPORT: the hostname file was read.</result>\n<usage><subagent_tokens>2</subagent_tokens><tool_uses>2</tool_uses><duration_ms>18449</duration_ms></usage>\n</task-notification>\n</system-reminder>",
+      "answer": "text: FOLLOWUP: the scout has reported.",
+      "frames_before": 24
+    }
+  ],
+  "client_sent": []
+}

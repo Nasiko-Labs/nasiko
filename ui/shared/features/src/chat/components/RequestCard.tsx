@@ -3,7 +3,9 @@
  * pending: `allowed_actions` is static per kind (hitl.rs:256-262), so it can't tell a receipt
  * from a live request. Tool approvals carry no arguments on this server (protocol.rs:700-730).
  * A coding agent's permission request is answered once per call, so its card has no "Always
- * allow" (`isCodingApproval`).
+ * allow" (`isCodingApproval`); in a coding turn whose work log has the call, it is drawn as a row there
+ * (`ApprovalRow`, `inLog`) with the same answers. One a subagent asked says which ("Asked by Scout the host"), from the
+ * stream's `asked_by` or the question's `subagent`.
  * The typed answer is react-hook-form + zod (plan §2.4). It has no leave guard: the card sits in a
  * live turn, not a page form, and leaving the chat keeps the request pending to answer later.
  */
@@ -22,10 +24,11 @@ import { ApiError } from '@nasiko/data-access/client'
 import { fmtLongDay, fmtUtcTime } from '@nasiko/ui/lib/format'
 import type { ResolveBody } from '../api'
 import { announce } from '../announce'
-import type { CodingApprovalView } from '../codingEvents'
+import { questionAsker, type CodingApprovalView } from '../codingEvents'
 import { copy } from '../copy'
 import { isCodingApproval } from '../serverContract'
 import type { HitlDto, HitlFrame, HitlOption } from '../types'
+import { ApprovalRow } from './ApprovalRow'
 import { CodingAction } from './CodingAction'
 
 export interface RequestActions {
@@ -66,6 +69,7 @@ export function RequestCard({
   id,
   label,
   coding,
+  inLog,
 }: {
   request?: HitlDto
   /** The live stream's frame, used until history has the row. */
@@ -77,6 +81,11 @@ export function RequestCard({
   label?: string
   /** A harness session's approval joined to its call, from the stream: what the call will do and its risk. */
   coding?: CodingApprovalView
+  /**
+   * Drawn in the turn's work log at its call's place (`ApprovalRow`), with the session's mode for why it asks. Only a
+   * pending coding agent approval whose call `coding` has takes it; any other request stays a card.
+   */
+  inLog?: { mode: string | null }
 }) {
   const kind = request?.kind ?? frame?.kind ?? 'input_required'
   const question = request?.question ?? frame?.question ?? null
@@ -181,7 +190,41 @@ export function RequestCard({
   )
   const authUrl = safeHttpUrl(typeof question?.auth_url === 'string' ? question.auth_url : null)
   const canCancel = !request || request.allowed_actions.includes('cancel')
+  // A subagent's call: which one asked, as the stream joined it or the stored question names it.
+  const asker = coding?.askedBy ?? questionAsker(question)
   const expires = request?.expires_at ? fmtLongDay(request.expires_at) : ''
+
+  // A coding agent's approval the turn's work log has the call of: a row in the call's place, answered the same way.
+  if (inLog && kind === 'tool_approval' && isCoding && coding?.tool)
+    return (
+      <ApprovalRow
+        id={id}
+        view={coding}
+        tool={coding.tool}
+        mode={inLog.mode}
+        askedBy={asker}
+        preview={actionPreview(question?.action)}
+        busy={busy}
+        error={error}
+        note={note}
+        canCancel={canCancel}
+        onApprove={() => void resolve('once', { decision: 'approve', scope: 'once' })}
+        onDecline={() => void resolve('reject', { decision: 'reject' })}
+        onDeclineWithFeedback={() => setFeedbackOpen(true)}
+        onDismiss={() => void run('cancel', () => actions.cancel(requestId))}
+        feedback={
+          feedbackOpen ? (
+            <RejectFeedbackForm
+              busy={busy}
+              onReject={(feedback) =>
+                void resolve('reject-feedback', { decision: 'reject', note: feedback })
+              }
+              onCancel={() => setFeedbackOpen(false)}
+            />
+          ) : null
+        }
+      />
+    )
 
   const Icon = kind === 'auth_required' ? KeyRound : ShieldQuestion
   return (
@@ -202,6 +245,11 @@ export function RequestCard({
                 {requestedBy}
                 {request?.created_at ? ` · ${fmtUtcTime(request.created_at)} UTC` : ''}
               </div>
+              {asker ? (
+                <p className="text-xs text-muted-foreground" data-testid="asked-by">
+                  {copy.coding.askedBy(asker.title)}
+                </p>
+              ) : null}
               {coding ? <CodingAction view={coding} /> : null}
               {coding?.tool?.args
                 ? null

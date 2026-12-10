@@ -1,0 +1,43 @@
+# Commands Codex runs without asking in every mode (Codex's own exec-policy rules, Starlark).
+#
+# Below Full access the image runs Codex with `approval_policy = untrusted` (patch-modes.mjs), and
+# Codex 0.172 then asks before every command no rule allows: it has no built-in safe list under
+# `untrusted` (`codex-rs/core/src/exec_policy.rs`). Codex reads files only through its shell, so
+# without these a session in plan, whose gate refuses every command, could not even list a
+# directory.
+#
+# A rule matches a command by its leading words and cannot exclude a flag that comes later, so
+# only commands that cannot run anything or write, whatever their flags, are here. Left out for
+# that reason: `find` (`-exec`, `-delete`), `rg` (`--pre` runs a program on every file), `sed`
+# (`-i`, and its `w` and `e` commands write and run), `tree` (`-o` writes), `file` (`-C` writes a
+# compiled magic file), and `git diff`, `git log` and `git show` (`--output` writes, and they run
+# the pager, diff and textconv programs a repository's config names).
+#
+# A rule matches only a command Codex can split into plain words: a redirect, a substitution or a
+# variable leaves the whole line unmatched, so it asks. Every command of a pipeline or a `&&` chain
+# must match.
+#
+# The image installs this under /etc/codex/rules, Codex's system layer, which the session's HOME
+# does not reach: an agent can neither change it nor delete it.
+
+prefix_rule(pattern = ["ls"], decision = "allow")
+prefix_rule(pattern = ["cat"], decision = "allow")
+prefix_rule(pattern = ["head"], decision = "allow")
+prefix_rule(pattern = ["tail"], decision = "allow")
+prefix_rule(pattern = ["wc"], decision = "allow")
+prefix_rule(pattern = ["pwd"], decision = "allow")
+prefix_rule(pattern = ["nl"], decision = "allow")
+prefix_rule(pattern = ["stat"], decision = "allow")
+prefix_rule(pattern = ["which"], decision = "allow")
+prefix_rule(pattern = ["grep"], decision = "allow")
+
+# `git status` and `git rev-parse` read the repository. The gate keeps `.git` from the agent (a
+# write there asks), so the config they read is not the agent's to change unasked.
+prefix_rule(pattern = ["git", ["status", "rev-parse"]], decision = "allow")
+
+# `git branch` lists only with `--list` or `--show-current`: git refuses either beside a flag that
+# creates, deletes, renames or copies a branch, while a bare `git branch <name>` creates one.
+prefix_rule(
+    pattern = ["git", "branch", ["--list", "--show-current"]],
+    decision = "allow",
+)

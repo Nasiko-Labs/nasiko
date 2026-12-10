@@ -53,7 +53,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
 
     Config {
         bind: "127.0.0.1:0".into(),
-        bootstrap_token: None,
         shutdown_drain_delay_secs: 0,
         shutdown_grace_secs: 0,
         domain: None,
@@ -83,7 +82,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
-        builtin_mcp_catalog: false,
         mcp_tool_search_mode: "none".into(),
         mcp_tool_search_tool_limit: 15,
         mcp_tool_search_meta_limit: 10,
@@ -165,7 +163,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         coding_agent_otlp_endpoint: None,
         coding_agent_ingest: Default::default(),
         evals: Default::default(),
-        embedding_fallback: Default::default(),
         tempo_url: "http://localhost:3200".into(),
         loki_url: "http://localhost:3100".into(),
         // Off for benches so they never reach out to a provider or to Portkey.
@@ -180,7 +177,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         device_pairing_ttl_secs: 300,
         device_pairing_max_session_age_secs: 600,
         device_signature_skew_secs: 300,
-        push_content: nasiko_config::PushContent::Full,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,
@@ -189,6 +185,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
+        harness_runs: Default::default(),
         sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
         harness_sessions_enabled: true,
         build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
@@ -236,12 +233,10 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         git_clone_allowed_hosts: vec![],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
+        preview_base_domain: None,
         // Bench agents are loopback mock servers.
         agent_allow_private_urls: true,
-        mcp_private_networks: Vec::new(),
-        mcp_extra_ca_bundle: None,
         agent_current_time: true,
-        xray_enabled: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
         oidc_client_secret: None,

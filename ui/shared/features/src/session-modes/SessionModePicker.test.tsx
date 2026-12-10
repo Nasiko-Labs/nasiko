@@ -1,6 +1,7 @@
 /**
  * The connected picker against the mock server (`shared/mocks/src/sessionModes.ts`, the server's rules ported): what it
- * reads, what it sends, what it shows while a pick is saved, and what it does when the server refuses or has no modes.
+ * reads, what it sends (`agent:<id>`), what it shows while a pick is saved, and what it does when the server refuses or
+ * has no modes.
  */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { render, screen, waitFor, within } from '@testing-library/react'
@@ -14,17 +15,16 @@ import { Announcer } from '@nasiko/ui/composites/announcer'
 import { Toaster } from '@nasiko/ui/primitives/sonner'
 import { copy } from './copy'
 import { sessionModeKeys } from './api'
-import { chooseByKeyboard, openAgentModes } from './testing'
 import { SessionModePicker } from './SessionModePicker'
 
-function renderPicker(sessionId: string) {
+function renderPicker(sessionId: string, runningMode?: string) {
   const qc = trackQueryClient(
     new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } }),
   )
   render(
     <QueryClientProvider client={qc}>
       <Announcer testId="live">
-        <SessionModePicker sessionId={sessionId} />
+        <SessionModePicker sessionId={sessionId} runningMode={runningMode} />
       </Announcer>
       <Toaster />
     </QueryClientProvider>,
@@ -36,22 +36,39 @@ const trigger = (name: string) => screen.findByRole('button', { name: `Session m
 const row = (value: string) => screen.findByTestId(`mode-row-${value}`)
 const stored = (id: string) => sessionModesMockState().find((s) => s.id === id)!
 
+describe('a pick made while a turn runs', () => {
+  it('says it applies from the next message, and the turn keeps its mode', async () => {
+    const { user } = renderPicker(SESSION_MODE_IDS.fresh, 'ask')
+    await user.click(await trigger('Manual'))
+    expect(screen.queryByTestId('mode-next-turn')).toBeNull()
+    await user.click(await row('agent:plan'))
+
+    expect(await trigger('Plan')).toBeInTheDocument()
+    expect(screen.getByTestId('mode-next-turn')).toHaveTextContent(copy.nextTurn('Plan', 'Manual'))
+  })
+})
+
 describe('a session that never picked a mode', () => {
-  it('shows its default, saves a pick for the next turn and shows it', async () => {
+  it("shows its harness's default, saves a pick as `agent:<id>` for the next turn and shows it", async () => {
     const recorded = recordRequestBodies()
     try {
       const { user } = renderPicker(SESSION_MODE_IDS.fresh)
-      await user.click(await trigger('Ask (default)'))
-      await user.click(await row('plan'))
+      await user.click(await trigger('Manual'))
+      const accept = await row('agent:acceptEdits')
+      expect(within(accept).getByText('Automatically accept all file edits')).toBeInTheDocument()
+      expect(within(accept).getByText(copy.countsAs('Auto-edit'))).toBeInTheDocument()
+      await user.click(accept)
 
-      expect(await trigger('Plan')).toBeInTheDocument()
+      expect(await trigger('Accept edits')).toBeInTheDocument()
       await recorded.flush()
       const put = recorded.requests.find((r) => r.method === 'PUT')!
       expect(put.url.pathname).toBe(`/api/sessions/${SESSION_MODE_IDS.fresh}/mode`)
-      expect(put.body).toEqual({ mode: 'plan' })
-      expect(stored(SESSION_MODE_IDS.fresh).desired).toBe('plan')
+      expect(put.body).toEqual({ mode: 'agent:acceptEdits' })
+      expect(stored(SESSION_MODE_IDS.fresh).desired).toBe('agent:acceptEdits')
       // One live region, the page's: the confirmation goes through it.
-      await waitFor(() => expect(screen.getByTestId('live')).toHaveTextContent(copy.picked('Plan')))
+      await waitFor(() =>
+        expect(screen.getByTestId('live')).toHaveTextContent(copy.picked('Accept edits')),
+      )
     } finally {
       recorded.stop()
     }
@@ -70,8 +87,8 @@ describe('a session that never picked a mode', () => {
       }),
     )
     const { user } = renderPicker(SESSION_MODE_IDS.fresh)
-    await user.click(await trigger('Ask (default)'))
-    await user.click(await row('plan'))
+    await user.click(await trigger('Manual'))
+    await user.click(await row('agent:plan'))
 
     const saving = await trigger('Plan')
     expect(saving).toHaveAttribute('aria-busy', 'true')
@@ -80,7 +97,7 @@ describe('a session that never picked a mode', () => {
     expect(
       await screen.findByText("Couldn't change the mode. This agent does not allow that mode."),
     ).toBeInTheDocument()
-    expect(await trigger('Ask (default)')).toHaveAttribute('aria-busy', 'false')
+    expect(await trigger('Manual')).toHaveAttribute('aria-busy', 'false')
     expect(stored(SESSION_MODE_IDS.fresh).desired).toBeNull()
   })
 })
@@ -88,41 +105,41 @@ describe('a session that never picked a mode', () => {
 describe('a session whose agent is capped', () => {
   it('explains the pick it holds down, and will not offer what the cap forbids', async () => {
     const { user } = renderPicker(SESSION_MODE_IDS.capped)
-    // Picked auto before the cap came down: ask is what runs.
-    await user.click(await trigger('Ask'))
+    // OpenCode, picked build before the cap came down to Ask: plan is what runs.
+    await user.click(await trigger('plan'))
     expect(
-      await screen.findByText('this agent allows at most ask, so auto runs as ask'),
+      await screen.findByText('this agent allows at most ask, so build runs as plan'),
     ).toBeInTheDocument()
-    for (const mode of ['auto_edit', 'auto']) {
-      const disabled = await row(mode)
+    for (const id of ['auto-edit', 'build']) {
+      const disabled = await row(`agent:${id}`)
       expect(disabled).toHaveAttribute('aria-disabled', 'true')
       expect(within(disabled).getByText('Above what this agent allows')).toBeInTheDocument()
     }
+    expect(await row('agent:plan')).toHaveAttribute('aria-checked', 'true')
   })
 })
 
-describe("the coding agent's own modes", () => {
-  it('can be picked when the harness can always be put back, and show under the agent’s name', async () => {
-    const { user } = renderPicker(SESSION_MODE_IDS.planned)
-    await user.click(await trigger('Plan'))
-    await openAgentModes(user)
-    // Claude's `default` is what Ask maps to, so it counts as Ask.
-    const standard = await row('agent:default')
-    expect(within(standard).getByText(copy.countsAs('Ask'))).toBeInTheDocument()
-    await chooseByKeyboard(user, standard)
-
-    expect(await trigger('Default')).toBeInTheDocument()
-    expect(stored(SESSION_MODE_IDS.planned).desired).toBe('agent:default')
-  })
-
-  it('are listed but not selectable on a harness that cannot be reset natively', async () => {
-    const { user } = renderPicker(SESSION_MODE_IDS.codex)
-    await user.click(await trigger('Ask (default)'))
-    await openAgentModes(user)
-    for (const id of ['read-only', 'auto', 'full-access']) {
-      const displayOnly = await row(`agent:${id}`)
-      expect(displayOnly).toHaveAttribute('aria-disabled', 'true')
-      expect(within(displayOnly).getByText("Can't be picked here")).toBeInTheDocument()
+describe('a Codex session', () => {
+  it("lists Codex's own modes, every one pickable, and sends one as `agent:<id>`", async () => {
+    const recorded = recordRequestBodies()
+    try {
+      const { user } = renderPicker(SESSION_MODE_IDS.codex)
+      await user.click(await trigger('Workspace access'))
+      const rows = await screen.findAllByRole('menuitemradio')
+      expect(rows.map((r) => r.dataset.testid)).toEqual([
+        'mode-row-agent:read-only',
+        'mode-row-agent:workspace-write',
+        'mode-row-agent:agent-full-access',
+      ])
+      for (const r of rows) expect(r).not.toHaveAttribute('aria-disabled', 'true')
+      await user.click(await row('agent:agent-full-access'))
+      await recorded.flush()
+      expect(recorded.requests.find((r) => r.method === 'PUT')!.body).toEqual({
+        mode: 'agent:agent-full-access',
+      })
+      expect(stored(SESSION_MODE_IDS.codex).desired).toBe('agent:agent-full-access')
+    } finally {
+      recorded.stop()
     }
   })
 })
@@ -140,6 +157,23 @@ describe('when the server cannot say', () => {
     expect(screen.queryByText(copy.loadFailed)).toBeNull()
   })
 
+  it('shows nothing for a harness without modes of its own, or a server older than them', async () => {
+    server.use(
+      http.get('/api/sessions/:id/modes', () =>
+        HttpResponse.json({
+          data: { desired: null, effective: 'auto', ceiling: 'auto', warnings: [] },
+        }),
+      ),
+    )
+    const { qc } = renderPicker(SESSION_MODE_IDS.fresh)
+    await waitFor(() =>
+      expect(qc.getQueryState(sessionModeKeys.modes(SESSION_MODE_IDS.fresh))?.status).toBe(
+        'success',
+      ),
+    )
+    expect(screen.queryByTestId('mode-trigger')).toBeNull()
+  })
+
   it('offers a retry when the read failed, and shows the picker once it works', async () => {
     server.use(
       http.get(
@@ -152,7 +186,7 @@ describe('when the server cannot say', () => {
     const { user } = renderPicker(SESSION_MODE_IDS.fresh)
     expect(await screen.findByText(copy.loadFailed)).toBeInTheDocument()
     await user.click(screen.getByRole('button', { name: copy.retry }))
-    expect(await trigger('Ask (default)')).toBeInTheDocument()
+    expect(await trigger('Manual')).toBeInTheDocument()
     expect(screen.queryByText(copy.loadFailed)).toBeNull()
   })
 })

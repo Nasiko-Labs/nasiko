@@ -40,7 +40,8 @@ export const useSessionModes = (sessionId: string) =>
   })
 
 /**
- * `mode` is `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`. `onFailed` is a hook-level callback, so a pick that
+ * `mode` is `agent:<id>`, one of the session's harness's modes (the server also takes a level name, which the picker
+ * never sends: a bare name is read as a level first). `onFailed` is a hook-level callback, so a pick that
  * fails after the picker unmounted (the user moved on mid-save) is still reported: it did not apply.
  */
 export function useSetSessionMode(sessionId: string, onFailed?: (error: Error) => void) {

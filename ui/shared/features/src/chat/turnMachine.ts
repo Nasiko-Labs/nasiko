@@ -73,6 +73,13 @@ export interface LiveTurn {
   idle: boolean
   /** The user pressed Stop receiving. */
   stopped: boolean
+  /** When Stop was pressed (`deps.now()`): a coding turn's "Stopping · 4s" counts from it. */
+  stoppedAt?: number
+  /**
+   * Force stop: a coding turn whose stop hadn't landed stopped being read here. The cancel already sent goes on, so the
+   * agent may still be running on the server.
+   */
+  forced?: boolean
   finalized: boolean
   error: ChatError | null
   saved: ChatMessage | null
@@ -80,6 +87,8 @@ export interface LiveTurn {
   pendingSave: SaveMessageBody | null
   /** Last raw frames, for `?debug=turn`. */
   frames: string[]
+  /** Messages sent while a coding turn worked, as its stream's `steered` events said them (`ChatDeps.steered`). */
+  steered?: readonly { id: string; text: string }[]
   /** The request this turn resumed, once per id (EN9). */
   resumedRequestId?: string
   /** Who the chat talks to (EN-3). */
@@ -117,6 +126,14 @@ export interface LiveTurn {
  */
 export const codingStopped = (t: Pick<LiveTurn, 'coding' | 'stopped' | 'state'>) =>
   !!t.coding && (t.stopped || t.state.taskState === 'canceled')
+
+/**
+ * A coding turn whose Stop was pressed here and hasn't landed yet (the server is winding it down): the composer's Stop
+ * reads "Stopping…" and a line counts the wait. A forced one is no longer waited for.
+ */
+export const codingStopping = (
+  t: Pick<LiveTurn, 'coding' | 'stopped' | 'forced' | 'phase'> | undefined,
+) => !!t?.coding && t.stopped && !t.forced && isLivePhase(t.phase)
 
 /** The turn-end store key: user-message id plus the attempt label (§5.4). */
 export const attemptKeyOf = (t: Pick<LiveTurn, 'id' | 'userMessageId' | 'attempt'>) =>
@@ -370,6 +387,8 @@ export interface ChatDeps {
    * page never picks up a turn it did not start.
    */
   resubscribeTask?(agentId: string, taskId: string, signal: AbortSignal): Promise<Response>
+  /** `list` plus a coding turn's `steered` event in a raw frame, if any (here, as the reducer is in the shell). */
+  steered?(list: LiveTurn['steered'], data: string): LiveTurn['steered']
 }
 
 interface SendCommon {
@@ -391,8 +410,8 @@ interface SendCommon {
   /** Called synchronously once the turn exists, before create (placeholder rail row, EN8). */
   onStart?(sessionId: string): void
   /**
-   * The session mode a new chat with a harness agent starts in, picked before the first message; sent with the create
-   * so the first turn already runs in it. Ignored for a chat that exists.
+   * The session mode a new chat with a harness agent starts in, picked before the first message (one of the harness's
+   * own, as `agent:<id>`); sent with the create so the first turn already runs in it. Ignored for a chat that exists.
    */
   mode?: string
 }

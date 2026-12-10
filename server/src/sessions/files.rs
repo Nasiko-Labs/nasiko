@@ -6,7 +6,9 @@
 //! the turn's diffs stay as the agent sent them.
 //!
 //! A turn builds one from the connection it already has; [`attach_running`] builds one outside a
-//! turn, for the full-diff route, and only for a sandbox that is running: it never wakes one.
+//! turn, for the full-diff route and the Files panel ([`browse`]), and only for a sandbox that is
+//! running: it never wakes one. [`running_shim`] is the same reach for callers with requests of
+//! their own (the app preview).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -14,9 +16,9 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 
-use nasiko_runtime::{SandboxState, SandboxTransport};
+use nasiko_runtime::{SandboxState, SandboxTransport, TransportTls};
 
-use super::handshake::{control_http, control_url, sanitize_routing, upgrade_headers};
+use super::handshake::{control_http, control_url, sanitize_routing, shim_url, upgrade_headers};
 use super::identity::shim_token;
 use super::model::SessionRow;
 use crate::coding::files::{
@@ -24,6 +26,10 @@ use crate::coding::files::{
     TerminalOutput, TerminalSpec,
 };
 use crate::state::AppState;
+
+mod browse;
+
+pub(crate) use browse::{BrowseError, FileEdit, Listing};
 
 /// How long a file read may take.
 const READ_TIMEOUT: Duration = Duration::from_secs(5);
@@ -65,16 +71,24 @@ impl ShimFiles {
         }
     }
 
+    /// `POST /control/<path>` to this sandbox's shim: the one place its control address, the
+    /// provider's routing headers and the shim's bearer go on a request. `None` when the sandbox
+    /// has no control address.
+    fn request(&self, path: &str, timeout: Duration) -> Option<reqwest::RequestBuilder> {
+        let url = control_url(&self.ws_url, path)?;
+        let mut request = self.http.post(url).timeout(timeout);
+        for (name, value) in upgrade_headers(&self.routing, &self.bearer) {
+            request = request.header(name, value);
+        }
+        Some(request)
+    }
+
     /// The JSON the shim answered `POST /control/<path>` with, or `None`.
     async fn post(&self, path: &str, body: Value, timeout: Duration) -> Option<Value> {
         if !self.supported.load(Ordering::Relaxed) {
             return None;
         }
-        let url = control_url(&self.ws_url, path)?;
-        let mut request = self.http.post(url).timeout(timeout).json(&body);
-        for (name, value) in upgrade_headers(&self.routing, &self.bearer) {
-            request = request.header(name, value);
-        }
+        let request = self.request(path, timeout)?.json(&body);
         match request.send().await {
             Ok(resp) if resp.status() == reqwest::StatusCode::NOT_FOUND => {
                 tracing::debug!(path, "shim has no workspace reads; diffs stay as sent");
@@ -103,12 +117,10 @@ impl ShimFiles {
         body: Value,
         timeout: Duration,
     ) -> Result<Option<Value>, String> {
-        let url = control_url(&self.ws_url, path).ok_or("the sandbox has no control address")?;
-        let mut request = self.http.post(url).timeout(timeout).json(&body);
-        for (name, value) in upgrade_headers(&self.routing, &self.bearer) {
-            request = request.header(name, value);
-        }
-        let resp = request
+        let resp = self
+            .request(path, timeout)
+            .ok_or("the sandbox has no control address")?
+            .json(&body)
             .send()
             .await
             .map_err(|e| format!("the sandbox could not be reached: {e}"))?;
@@ -158,6 +170,7 @@ impl SessionCommands for ShimFiles {
                 "env": env,
                 "cwd": spec.cwd,
                 "output_byte_limit": spec.output_byte_limit,
+                "once_key": spec.once_key,
             });
             let answer = self
                 .command("terminal/create", body, COMMAND_TIMEOUT)
@@ -220,6 +233,20 @@ impl SessionCommands for ShimFiles {
             )
             .await
             .map(drop)
+        })
+    }
+
+    fn started_terminal<'a>(&'a self, once_key: &'a str) -> BoxFuture<'a, Option<String>> {
+        Box::pin(async move {
+            let body = json!({ "once_key": once_key });
+            let answer = self
+                .command("terminal/started", body, COMMAND_TIMEOUT)
+                .await
+                .ok()??;
+            answer
+                .get("terminal_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
         })
     }
 }
@@ -339,6 +366,53 @@ pub(crate) async fn attach_running(
     state: &AppState,
     row: &SessionRow,
 ) -> Result<ShimFiles, Unreachable> {
+    let shim = running_shim(state, row).await?;
+    let http = control_http(&state.http_client, shim.tls.as_ref())
+        .map_err(|e| Unreachable::Failed(e.to_string()))?;
+    Ok(ShimFiles::new(http, shim.ws_url, shim.routing, shim.bearer))
+}
+
+/// Where a running sandbox's shim is reached, and what a request to it carries: the provider's
+/// routing headers, its TLS material and the shim's bearer.
+pub(crate) struct ShimAddress {
+    ws_url: String,
+    routing: Vec<(String, String)>,
+    pub(crate) tls: Option<TransportTls>,
+    bearer: String,
+}
+
+impl ShimAddress {
+    /// The shim's URL for `path` (`control/ports`, `preview/5173/`) as a client sends it: dot
+    /// segments resolved. `None` when the sandbox has no control address.
+    pub(crate) fn url(&self, path: &str) -> Option<reqwest::Url> {
+        reqwest::Url::parse(&shim_url(&self.ws_url, path)?).ok()
+    }
+
+    /// `method` to `url`, sent by `http`, carrying `headers` and then the routing headers and the
+    /// bearer, which replace any header of the same name.
+    pub(crate) fn request(
+        &self,
+        http: &reqwest::Client,
+        method: reqwest::Method,
+        url: reqwest::Url,
+        mut headers: reqwest::header::HeaderMap,
+    ) -> reqwest::RequestBuilder {
+        let routed = upgrade_headers(&self.routing, &self.bearer);
+        for (name, _) in &routed {
+            headers.remove(name.as_str());
+        }
+        let request = http.request(method, url).headers(headers);
+        routed.into_iter().fold(request, |request, (name, value)| {
+            request.header(name, value)
+        })
+    }
+}
+
+/// The shim of `row`'s sandbox, when the sandbox is running. It never wakes one.
+pub(crate) async fn running_shim(
+    state: &AppState,
+    row: &SessionRow,
+) -> Result<ShimAddress, Unreachable> {
     if row.sandbox_ref.is_none() {
         return Err(Unreachable::NotRunning);
     }
@@ -353,19 +427,18 @@ pub(crate) async fn attach_running(
         SandboxState::Running => {}
         _ => return Err(Unreachable::NotRunning),
     }
-    let (url, headers, tls) = match state.sandbox.attach(&handle).await {
+    let (ws_url, headers, tls) = match state.sandbox.attach(&handle).await {
         Ok(SandboxTransport::WebSocket { url, headers, tls }) => (url, headers, tls),
         Ok(other) => return Err(Unreachable::Failed(format!("sandbox offered {other:?}"))),
         Err(e) => return Err(failed(&e)),
     };
-    let http = control_http(&state.http_client, tls.as_ref()).map_err(|e| failed(&e))?;
     let bearer = shim_token(&state.config.agent_jwt_secret, &handle.key).map_err(|e| failed(&e))?;
-    Ok(ShimFiles::new(
-        http,
-        url,
-        sanitize_routing(headers, &row.session_id),
+    Ok(ShimAddress {
+        ws_url,
+        routing: sanitize_routing(headers, &row.session_id),
+        tls,
         bearer,
-    ))
+    })
 }
 
 /// `/control/file`'s answer.

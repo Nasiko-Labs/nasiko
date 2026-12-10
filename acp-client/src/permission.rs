@@ -13,7 +13,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     PermissionOption, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome,
 };
@@ -137,7 +137,7 @@ fn selected_or_cancelled(option: Option<&PermissionOption>) -> RequestPermission
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{ToolCallUpdate, ToolCallUpdateFields};
+    use agent_client_protocol::v1::schema::{ToolCallUpdate, ToolCallUpdateFields};
 
     fn request(options: Vec<PermissionOption>) -> RequestPermissionRequest {
         // `ToolCallUpdateFields` is #[non_exhaustive]: build via Default + set.

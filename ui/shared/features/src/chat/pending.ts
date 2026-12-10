@@ -70,6 +70,30 @@ export function matchPending(
   return { chats, outside, dropped }
 }
 
+/**
+ * Pending requests per coding session, for Code's list status ("Needs approval"). A coding agent's approval names no
+ * chat: it is keyed by its session, its `context_id` (origin `coding_agent`, coding/questions.rs); otherwise the EN10
+ * index or `chat_session_id` places a request, as for Waiting. Only `sessions` count: the caller's own coding sessions
+ * (`GET /api/sessions` lists no one else's), so a superuser's view of other users' rows never lands on one.
+ */
+export function pendingBySession(
+  items: readonly HitlDto[],
+  sessions: ReadonlySet<string>,
+  index: ReadonlyMap<string, string>,
+): ReadonlyMap<string, number> {
+  const counts = new Map<string, number>()
+  for (const r of items) {
+    if (r.status !== 'pending') continue
+    const e = r.execution
+    const sessionId =
+      index.get(r.id) ??
+      (e.origin === 'coding_agent' ? (e.context_id ?? e.chat_session_id) : e.chat_session_id)
+    if (sessionId && sessions.has(sessionId))
+      counts.set(sessionId, (counts.get(sessionId) ?? 0) + 1)
+  }
+  return counts
+}
+
 /** A request's text as one plain line (a Waiting row's preview): no Markdown, no HTML, never rendered as either. */
 export function requestPreview(r: Pick<HitlDto, 'question'>, max = 120): string {
   const text = r.question?.message ?? ''

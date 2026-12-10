@@ -1419,8 +1419,8 @@ async fn a_turn_closes_only_its_own_unanswered_questions_and_only_once() {
         .await
         .unwrap();
     let turn = TurnQuestions::default();
-    turn.record(unanswered);
-    turn.record(answered);
+    turn.record(unanswered, "root");
+    turn.record(answered, "root");
 
     assert_eq!(turn.close_open(&server.db).await.unwrap(), 1);
     assert_eq!(turn.close_open(&server.db).await.unwrap(), 0, "idempotent");
@@ -1428,6 +1428,41 @@ async fn a_turn_closes_only_its_own_unanswered_questions_and_only_once() {
     assert_eq!(question_status(&server, unanswered).await, "expired");
     assert_eq!(question_status(&server, answered).await, "resolved");
     assert_eq!(question_status(&server, not_this_turns).await, "pending");
+    server.cleanup().await;
+}
+
+/// A turn whose subagents work on after its answer closes the questions of its own session and of
+/// the subagents that finished, and leaves those of the subagents still at work to its background
+/// phase, which closes them when it ends.
+#[tokio::test]
+#[serial]
+async fn a_turn_end_leaves_the_questions_of_subagents_still_at_work_open() {
+    let server = reaper_server().await;
+    let admin = init_admin(&server).await;
+    let (sid, _) = idle_running_session(&server, &admin).await;
+    let roots = insert_open_question(&server, &sid, "1 minute").await;
+    let finished_childs = insert_open_question(&server, &sid, "2 minutes").await;
+    let working_childs = insert_open_question(&server, &sid, "3 minutes").await;
+    let turn = TurnQuestions::default();
+    turn.record(roots, "root");
+    turn.record(finished_childs, "child-done");
+    turn.record(working_childs, "child-working");
+    let carried = std::collections::HashSet::from(["child-working".to_owned()]);
+
+    assert_eq!(
+        turn.close_open_except(&server.db, &carried).await.unwrap(),
+        2
+    );
+    assert_eq!(question_status(&server, roots).await, "expired");
+    assert_eq!(question_status(&server, finished_childs).await, "expired");
+    assert_eq!(question_status(&server, working_childs).await, "pending");
+
+    assert_eq!(
+        turn.close_open(&server.db).await.unwrap(),
+        1,
+        "the phase's end"
+    );
+    assert_eq!(question_status(&server, working_childs).await, "expired");
     server.cleanup().await;
 }
 
@@ -1471,8 +1506,8 @@ async fn a_turn_retires_the_mcp_approvals_it_handed_the_gateway_and_left_unused(
         }
     };
     let turn = TurnQuestions::default();
-    turn.record(grant("delete_row").await);
-    turn.record(grant("drop_table").await);
+    turn.record(grant("delete_row").await, "root");
+    turn.record(grant("drop_table").await, "root");
     // The gateway used one of them.
     nasiko_hitl::repo::claim_resolved_tool_approval(
         &server.db,

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use futures::{SinkExt, StreamExt};
 use nasiko_acp_client::sdk::schema::ProtocolVersion;
-use nasiko_acp_client::sdk::schema::v1::{
+use nasiko_acp_client::sdk::v1::schema::{
     ContentBlock, ContentChunk, InitializeResponse, NewSessionResponse, PermissionOption,
     PermissionOptionKind, PromptResponse, RequestPermissionRequest, SessionId, SessionNotification,
     SessionUpdate, StopReason, TextContent, ToolCallUpdate, ToolCallUpdateFields,
@@ -181,7 +181,7 @@ async fn turn_round_trips_and_sends_headers() {
 }
 
 #[tokio::test]
-async fn unsolicited_frame_before_first_request_is_consumed_by_the_client() {
+async fn unsolicited_frame_before_first_request_reaches_the_first_turn() {
     let (url, _, _) = spawn_shim(Script::UnsolicitedUpdate).await;
     let conn = connect(&url).await;
     let sid = conn
@@ -201,10 +201,10 @@ async fn unsolicited_frame_before_first_request_is_consumed_by_the_client() {
             other => panic!("unexpected end: {other:?}"),
         }
     }
-    // The frame replayed before the first request crossed the transport and was
-    // consumed by the client, which by design drops updates buffered before a turn
-    // starts (`run_turn` drains stragglers). Only the in-turn update is delivered.
-    assert_eq!(updates, 1);
+    // The frame the shim replayed before the first request crossed the transport and waited
+    // unread; nothing the agent sends is dropped, so it reaches the first reader, this turn,
+    // ahead of the turn's own update.
+    assert_eq!(updates, 2);
 }
 
 #[tokio::test]

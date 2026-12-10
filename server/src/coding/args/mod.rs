@@ -11,8 +11,10 @@
 //! 5. the command, path and fetch views, by the call's kind and keys,
 //! 6. the raw input, secrets masked.
 //!
-//! No adapter Nasiko pins sends source 2 (Codex `codex-acp` 0.16.0 sends a `changes` map, read by
-//! source 3); it is for a newer adapter's `patch` text, and costs nothing while none does.
+//! No adapter Nasiko pins sends source 2; it is for a newer adapter's `patch` text, and costs nothing
+//! while none does. Codex (`@agentclientprotocol/codex-acp` 2.13) sends a patch as ACP diffs with
+//! its own kind of each in the diff's `_meta` ([`DeclaredChange`]), and the files it starts from
+//! only in its permission request, which the client folds into the call's `locations`.
 //!
 //! The person approves what the view shows, so a diff view is never built for a call that names a
 //! file the diff leaves out (two path keys that differ, or a path beside a patch for another
@@ -82,6 +84,8 @@ pub struct CallInput<'a> {
     pub raw_input: Option<&'a Value>,
     /// The diffs the agent sent as ACP content.
     pub diffs: &'a [AcpDiff],
+    /// What the agent declares each of those diffs is, where it does.
+    pub declared: &'a [DeclaredChange],
     /// The call's ACP `_meta`.
     pub meta: Option<&'a Value>,
     pub locations: &'a [Location],
@@ -104,6 +108,31 @@ pub struct AcpDiff {
     pub path: String,
     pub old_text: Option<String>,
     pub new_text: String,
+}
+
+/// What an agent declares one of its ACP diffs is, beside the diff: Codex puts `add`, `delete` or
+/// `update` in the diff's `_meta.kind`. Without it a delete reads as an edit that empties the file,
+/// and an update that moves the file names only where it ends up.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclaredChange {
+    pub path: String,
+    pub op: FileOp,
+}
+
+impl DeclaredChange {
+    /// What the `_meta` of a diff at `path` declares, if it declares a kind this knows.
+    pub fn of(path: &str, meta: Option<&serde_json::Map<String, Value>>) -> Option<Self> {
+        let op = match meta?.get("kind")?.as_str()? {
+            "add" => FileOp::Add,
+            "delete" => FileOp::Delete,
+            "update" => FileOp::Modify,
+            _ => return None,
+        };
+        Some(Self {
+            path: path.to_owned(),
+            op,
+        })
+    }
 }
 
 /// A rendered call: its view, and Nasiko's kind for it when that differs from what the agent said.
@@ -377,7 +406,7 @@ pub fn render_args(call: &CallInput<'_>) -> Option<Rendered> {
         if let Some(files) = call.raw_input.and_then(parsers::codex_changes) {
             return Some(diff_view(call, DiffSource::AgentParser, files));
         }
-        let files = acp_files(call.diffs, call.kind);
+        let files = diff::from_declared_diffs(call.diffs, call.kind, call.declared, call.locations);
         return Some(diff_view(call, DiffSource::AcpDiff, files));
     }
     let input = call.raw_input?;
@@ -615,7 +644,7 @@ pub(crate) fn cut_long_strings(value: &mut Value) {
 }
 
 /// `text` cut to at most `max` bytes on a character boundary, with an ellipsis when cut.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     if text.len() <= max {
         return text.to_owned();
     }

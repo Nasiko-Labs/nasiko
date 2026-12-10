@@ -354,7 +354,7 @@ export type OpenSessionFailureKey =
   | 'modeUnknown'
   | 'modeAboveCeiling'
   | 'modeUnsupported'
-  | 'modeNotSelectable'
+  | 'modeNotOffered'
   | 'unknownHarness'
   | 'sessionsDisabled'
   | 'notReady'
@@ -436,10 +436,8 @@ export function openSessionFailure(err: unknown, harness: HarnessName): OpenSess
       return out('modeAboveCeiling', t.modeAboveCeiling, { field: 'mode' })
     case '400 mode_unsupported_harness':
       return out('modeUnsupported', t.modeUnsupported(harness.name), { field: 'mode' })
-    case '409 agent_modes_unknown':
-    case '400 agent_mode_not_selectable':
     case '400 unknown_agent_mode':
-      return out('modeNotSelectable', t.modeNotSelectable, { field: 'mode' })
+      return out('modeNotOffered', t.modeNotOffered(harness.name), { field: 'mode' })
     case '400 unknown_harness':
       return out('unknownHarness', t.unknownHarness(harness.name), { refetchHarnesses: true })
     case '403 harness_sessions_disabled':

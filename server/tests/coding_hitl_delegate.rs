@@ -12,7 +12,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use common::TestServer;
-use nasiko_acp_client::sdk::schema::v1::{ToolCallUpdate, ToolCallUpdateFields};
+use nasiko_acp_client::sdk::v1::schema::{ToolCallUpdate, ToolCallUpdateFields};
 use nasiko_acp_client::{
     PermissionDelegate, PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
     RequestPermissionRequest,

@@ -6,8 +6,11 @@
 //! 1. starts answering `/ready` with 503, so the load balancer stops sending it requests;
 //! 2. keeps serving for `SERVER_DRAIN_DELAY_SECS`, while that takes effect;
 //! 3. stops accepting connections and signals its background workers to stop claiming work
-//!    ([`ShutdownSignal::cancelled`]);
-//! 4. gives requests already in flight `SERVER_SHUTDOWN_GRACE_SECS` to finish, then exits.
+//!    ([`ShutdownSignal::cancelled`]); a harness session's background phase gives its session up
+//!    for another replica to take it up again (`sessions::background::release`);
+//! 4. gives requests already in flight `SERVER_SHUTDOWN_GRACE_SECS` to finish, waits (briefly,
+//!    and only within what is left of that grace, [`ShutdownSignal::grace_left`]) for the
+//!    background phases to have let go, then exits.
 //!
 //! The binary runs as PID 1 in its container, where the kernel ignores any signal the process has
 //! no handler for: without this, SIGTERM did nothing and every stop was a SIGKILL at the end of the
@@ -29,6 +32,8 @@ pub struct ShutdownSignal {
 struct Inner {
     draining: AtomicBool,
     stop: CancellationToken,
+    /// When [`ShutdownSignal::stop`] was first called.
+    stopped_at: std::sync::OnceLock<tokio::time::Instant>,
 }
 
 impl ShutdownSignal {
@@ -55,8 +60,21 @@ impl ShutdownSignal {
         self.inner.draining.store(true, Ordering::Relaxed);
     }
 
-    pub(crate) fn stop(&self) {
+    /// Stop accepting work now, without the drain [`drain_on_terminate`] runs first: what a caller
+    /// with a drain of its own, or a test of what stops with the server, signals.
+    pub fn stop(&self) {
+        let _ = self.inner.stopped_at.set(tokio::time::Instant::now());
         self.inner.stop.cancel();
+    }
+
+    /// What is left now of a `grace` counted from the stop: all of it before the stop. What the
+    /// work that began winding down at the stop (open connections, background phases letting
+    /// their sessions go) still has, within the pod's termination grace period.
+    pub fn grace_left(&self, grace: Duration) -> Duration {
+        self.inner
+            .stopped_at
+            .get()
+            .map_or(grace, |at| grace.saturating_sub(at.elapsed()))
     }
 }
 
@@ -115,5 +133,22 @@ mod tests {
         signal.stop();
         signal.cancelled().await;
         assert!(signal.clone().is_cancelled());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_grace_is_counted_from_the_stop() {
+        let signal = ShutdownSignal::new();
+        let grace = Duration::from_secs(60);
+        assert_eq!(signal.grace_left(grace), grace, "not stopped yet");
+        signal.stop();
+        tokio::time::advance(Duration::from_secs(50)).await;
+        assert_eq!(signal.grace_left(grace), Duration::from_secs(10));
+        signal.stop();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        assert_eq!(
+            signal.grace_left(grace),
+            Duration::ZERO,
+            "counted from the first stop, and never below none"
+        );
     }
 }

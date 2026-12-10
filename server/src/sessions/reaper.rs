@@ -1,7 +1,8 @@
 //! The idle reaper: suspends harness sandboxes that are doing nothing.
 //!
-//! A session is a candidate once its last turn ended more than `coding_agent_idle_ttl_secs`
-//! ago with no live turn (none, or one whose lease lapsed: a crashed turn). A candidate is
+//! A session is a candidate once its last turn ended, and its workspace was last used from the
+//! Files panel (`last_activity_at`), more than `coding_agent_idle_ttl_secs` ago, with no live turn
+//! (none, or one whose lease lapsed: a crashed turn). A candidate is
 //! suspended only when the sandbox is also quiet by its own account: CPU at or below the
 //! quiescent threshold for a full grace window, and no outbound model call since the last
 //! turn. (A sandbox its backend is evicting is suspended on any sample, quiet or not, but only
@@ -17,6 +18,8 @@
 //! and the row is settled as parked under the claim's fence. [`recover_stuck`] re-drives
 //! `stopping` rows whose deadline has passed, so a crash mid-suspend never strands a session.
 //! It runs even when idle suspension is off, because a claim someone already made must finish.
+//! So does the step that takes up again, or records ended, a background phase whose replica
+//! stopped or died ([`super::reattach`]), first in each pass.
 //!
 //! The same loop parks idle agents' workloads ([`workloads`]), under a switch of its own:
 //! `AGENT_PARK_IDLE_SECS` (`0` = off), independent of `CODING_AGENT_IDLE_TTL_SECS`, which governs
@@ -280,6 +283,8 @@ async fn sweep_sandboxes(
         skipped: 0,
     };
     if sessions_up {
+        // First, so a phase taken up again holds its session before the idle pass looks at it.
+        super::reattach::recover_phases(state).await;
         outcome = recover_stuck(state, memory).await?;
         if matches!(outcome, SweepOutcome::Unsupported(_)) {
             return Ok(outcome);

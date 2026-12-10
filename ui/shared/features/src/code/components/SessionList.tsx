@@ -3,42 +3,62 @@
  * title (the way into its workspace), harness, repository as `org/repo`, state, last activity and its ⋯ menu (Suspend
  * while it runs, Rename, Delete: `SessionActions`). Only the latest `LATEST` show, the launcher being the page's job; with
  * more, View all opens the newest session, whose rail lists every one (with its own Load more). Read again on window focus and after every turn
- * (`invalidateChat`). Titles are the owner's text, shown as text. Rows sit in one card, split by hairlines.
+ * (`invalidateChat`). Titles are the owner's text, shown as text. Rows sit in one card, split by hairlines. Each row's
+ * badge is the session's one status (`logic.ts` `sessionStatus`): Needs approval, Working, Failed or Finished (unread:
+ * its title stands out) before its sandbox's state.
  */
 import { Link } from '@tanstack/react-router'
 import { RotateCw } from 'lucide-react'
 import { useRef, useState } from 'react'
-import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
 import { StateCard } from '@nasiko/ui/composites/state-card'
 import { useFrozenNow } from '@nasiko/app-core/useReturnTick'
 import { relTime } from '@nasiko/features/agents/format'
+import { cn } from '@nasiko/ui/lib/utils'
 import {
   codingSessionRows,
   useCodingSessions,
   type CodingSession,
   type Harness,
 } from '@nasiko/features/chat/coding/api'
-import { SESSION_STATE_BADGE, sessionStateLabel } from '@nasiko/features/chat/coding/session'
+import { useCodingSignals } from '@nasiko/features/chat/coding/signals'
 import { copy } from '../copy'
-import { harnessLabel, lastActivity, runningCount, shortRepo, storedState } from '../logic'
+import {
+  harnessLabel,
+  isUnread,
+  lastActivity,
+  runningCount,
+  sessionStatus,
+  shortRepo,
+  type SessionStatus,
+} from '../logic'
 import type { CodeSessionSearch } from '../search'
+import { useSeen } from '../seen'
 import { SessionActions } from './SessionActions'
+import { StatusBadge } from './SessionStatus'
 
 /** Rows shown until View all (user, 2026-12-07). */
 const LATEST = 5
 
 export function SessionList({
+  userId,
   catalog,
   carry,
 }: {
+  /** The viewer: whose approvals, turns and seen sessions the statuses read. */
+  userId: string
   /** The harness catalog, which names each session's harness ("OpenCode"). */
   catalog?: readonly Harness[]
   carry: CodeSessionSearch
 }) {
   const list = useCodingSessions()
   const rows = codingSessionRows(list.data)
+  const signals = useCodingSignals(
+    userId,
+    rows.map((s) => s.session_id),
+  )
+  const seen = useSeen(userId)
   const now = useFrozenNow(list.dataUpdatedAt).getTime()
   const more = !!list.hasNextPage
   const newest = rows[0]
@@ -101,6 +121,12 @@ export function SessionList({
             <SessionRow
               key={s.session_id}
               session={s}
+              status={sessionStatus(s, {
+                approvals: signals.approvals.get(s.session_id) ?? 0,
+                live: signals.live.has(s.session_id),
+                open: false,
+                seen,
+              })}
               catalog={catalog}
               carry={carry}
               now={now}
@@ -133,18 +159,19 @@ export function SessionList({
 
 function SessionRow({
   session: s,
+  status,
   catalog,
   carry,
   now,
   onRemoved,
 }: {
   session: CodingSession
+  status: SessionStatus | null
   catalog?: readonly Harness[]
   carry: CodeSessionSearch
   now: number
   onRemoved(): void
 }) {
-  const state = storedState(s)
   const repo = shortRepo(s.workspace_repo)
   const harness = harnessLabel(s, catalog)
   const at = lastActivity(s)
@@ -162,7 +189,10 @@ function SessionRow({
           params={{ sessionId: s.session_id }}
           search={carry}
           title={s.title ?? undefined}
-          className="truncate rounded-sm text-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background pointer-coarse:min-h-11 pointer-coarse:leading-11"
+          className={cn(
+            'truncate rounded-sm text-sm font-medium underline-offset-4 outline-none hover:underline focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background pointer-coarse:min-h-11 pointer-coarse:leading-11',
+            isUnread(status) && 'font-semibold',
+          )}
         >
           {title}
         </Link>
@@ -180,12 +210,7 @@ function SessionRow({
           </span>
         </span>
       </div>
-      {state ? (
-        <Badge variant={SESSION_STATE_BADGE[state]} data-testid="session-state">
-          <span className="sr-only">{copy.list.state} </span>
-          {sessionStateLabel(state)}
-        </Badge>
-      ) : null}
+      <StatusBadge status={status} />
       {at ? (
         <span className="w-20 shrink-0 text-right text-xs text-muted-foreground tabular-nums">
           <span className="sr-only">{copy.list.lastActive} </span>

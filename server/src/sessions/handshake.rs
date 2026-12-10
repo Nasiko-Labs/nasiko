@@ -18,6 +18,8 @@ use sha2::{Digest, Sha256};
 
 use nasiko_runtime::TransportTls;
 
+use super::background::SandboxRestarts;
+use super::process::Reached;
 use super::profile::{FILES_ENV, ProfileFile};
 
 use crate::coding::turn::CodingTurnError;
@@ -169,10 +171,18 @@ pub(crate) struct ShimStatus {
     /// The directory the shim serves (absent on older shims).
     #[serde(default)]
     pub workspace: Option<String>,
+    /// Names this run of the shim, random per process start (absent on older shims): with
+    /// `child_generation`, which harness process a connection reaches (`sessions::process`).
+    #[serde(default)]
+    pub boot_id: Option<String>,
+    /// How many of the harness's notifications the shim has dropped, its buffer full while no
+    /// client read (absent on older shims).
+    #[serde(default)]
+    pub evicted_notifications: Option<u64>,
 }
 
 /// What a turn must do to the shim before connecting.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Action {
     /// Nothing: the shim already runs this session's configuration.
     Connect,
@@ -312,12 +322,19 @@ pub(crate) fn upgrade_headers(routing: &[(String, String)], bearer: &str) -> Vec
 /// A control URL from the WebSocket URL the sandbox attached us to
 /// (`ws://host:7000/acp` becomes `http://host:7000/control/<path>`).
 pub(crate) fn control_url(ws_url: &str, path: &str) -> Option<String> {
+    shim_url(ws_url, &format!("control/{path}"))
+}
+
+/// A URL on the sandbox's shim from the WebSocket URL the sandbox attached us to
+/// (`ws://host:7000/acp` becomes `http://host:7000/<path>`): the one place a shim's address is
+/// derived, for the control calls and the preview proxy alike.
+pub(crate) fn shim_url(ws_url: &str, path: &str) -> Option<String> {
     let (scheme, rest) = ws_url
         .strip_prefix("ws://")
         .map(|r| ("http://", r))
         .or_else(|| ws_url.strip_prefix("wss://").map(|r| ("https://", r)))?;
     let host = rest.split('/').next()?;
-    Some(format!("{scheme}{host}/control/{path}"))
+    Some(format!("{scheme}{host}/{path}"))
 }
 
 /// The HTTP client for one sandbox's control calls: the shared one, or, when the endpoint needs
@@ -326,9 +343,17 @@ pub(crate) fn control_http(
     shared: &reqwest::Client,
     tls: Option<&TransportTls>,
 ) -> Result<reqwest::Client, HandshakeError> {
-    let Some(tls) = tls else {
-        return Ok(shared.clone());
-    };
+    match tls {
+        None => Ok(shared.clone()),
+        Some(tls) => with_transport_tls(reqwest::Client::builder(), tls),
+    }
+}
+
+/// A client from `builder` that also trusts the endpoint's CA and presents its client identity.
+pub(crate) fn with_transport_tls(
+    builder: reqwest::ClientBuilder,
+    tls: &TransportTls,
+) -> Result<reqwest::Client, HandshakeError> {
     fn bad(e: &(dyn std::error::Error + 'static)) -> HandshakeError {
         HandshakeError::BadTls(chain(e))
     }
@@ -346,7 +371,7 @@ pub(crate) fn control_http(
     }
     // Pinned: with the workspace's features unified a native-tls backend can be the default, and
     // it rejects a PEM identity and a private CA.
-    let mut builder = reqwest::Client::builder().use_rustls_tls();
+    let mut builder = builder.use_rustls_tls();
     for cert in certs {
         builder = builder.add_root_certificate(cert);
     }
@@ -459,21 +484,42 @@ impl ControlClient<'_> {
     }
 }
 
+/// What a turn wants of the shim before it connects.
+pub(crate) struct Preparation<'a> {
+    /// The session's configuration.
+    pub body: &'a Configure,
+    /// Raised when the turn's lease is lost: nothing on the shim is changed then.
+    pub lease_lost: &'a AtomicBool,
+    /// Whether the running harness may be restarted to take a changed configuration.
+    pub restarts: SandboxRestarts,
+}
+
 /// What [`prepare`] learned about the shim.
 pub(crate) struct Prepared {
     /// The backend is draining this sandbox.
     pub evicting: bool,
     /// The directory the shim reported serving; `None` from a shim that does not say.
     pub workspace: Option<String>,
+    /// The harness process the connection reaches, when the shim names it and its child runs.
+    pub process: Option<Reached>,
+    /// Whether a changed configuration was left for later: the harness ran background agents, so
+    /// it was not restarted to take it.
+    pub restart_deferred: bool,
 }
 
 /// Bring the shim to this session's configuration, as its status calls for. The lease is checked
-/// before anything on the shim is changed.
+/// before anything on the shim is changed. While restarts are deferred (background work runs in
+/// the harness), a running harness is never restarted: a changed configuration waits for a turn
+/// that starts with none running, and the connection reaches the harness as it is.
 pub(crate) async fn prepare(
     client: &ControlClient<'_>,
-    body: &Configure,
-    lease_lost: &AtomicBool,
+    wanted: &Preparation<'_>,
 ) -> Result<Prepared, HandshakeError> {
+    let Preparation {
+        body,
+        lease_lost,
+        restarts,
+    } = *wanted;
     let status = match client.status().await {
         Ok(status) => status,
         Err(e) if e.is_status_not_found() => {
@@ -481,12 +527,16 @@ pub(crate) async fn prepare(
             return Ok(Prepared {
                 evicting: false,
                 workspace: None,
+                process: None,
+                restart_deferred: false,
             });
         }
         Err(e) => return Err(e),
     };
     let evicting = status.evicting;
-    let action = decide(&status, &body.env_hash);
+    let wanted_action = decide(&status, &body.env_hash);
+    let action = deferring(wanted_action, &status, restarts);
+    let restart_deferred = action != wanted_action;
     if action != Action::Connect && lease_lost.load(Ordering::SeqCst) {
         return Err(HandshakeError::Superseded);
     }
@@ -494,8 +544,8 @@ pub(crate) async fn prepare(
     let expect = status.child_generation.map(|g| g + 1);
     let first_start = status.child == "waiting";
     let first_start_budget = clone_wait(body) + START_WAIT;
-    match action {
-        Action::Connect => {}
+    let settled = match action {
+        Action::Connect => status,
         Action::Configure => {
             client.configure(body).await?;
             // The shim answers at once; its first start (clone, spawn) or respawn runs after.
@@ -504,7 +554,7 @@ pub(crate) async fn prepare(
             } else {
                 START_WAIT
             };
-            wait_for_child(client, &body.env_hash, expect, budget, lease_lost).await?;
+            wait_for_child(client, &body.env_hash, expect, budget, lease_lost).await?
         }
         Action::Wait => {
             wait_for_child(
@@ -514,18 +564,36 @@ pub(crate) async fn prepare(
                 first_start_budget,
                 lease_lost,
             )
-            .await?;
+            .await?
         }
         Action::ConfigureAndRestart => {
             client.configure(body).await?;
-            restart_and_wait(client, &body.env_hash, expect, lease_lost).await?;
+            restart_and_wait(client, &body.env_hash, expect, lease_lost).await?
         }
         Action::Restart => restart_and_wait(client, &body.env_hash, expect, lease_lost).await?,
-    }
+    };
     Ok(Prepared {
         evicting,
-        workspace: status.workspace,
+        process: Reached::of(&settled),
+        workspace: settled.workspace,
+        restart_deferred,
     })
+}
+
+/// `action` as it stands while `restarts` are deferred: what would replace a running harness (a
+/// restart, with or without a new configuration) connects to it as it is instead. A harness that
+/// is not running (it exited) has no background agent to lose, and is started again as ever.
+fn deferring(action: Action, status: &ShimStatus, restarts: SandboxRestarts) -> Action {
+    let replaces_a_running_harness =
+        matches!(action, Action::ConfigureAndRestart | Action::Restart)
+            && status.child == "running";
+    if replaces_a_running_harness && restarts == SandboxRestarts::Deferred {
+        tracing::info!(
+            "background agents are at work in the harness: its restart waits for a turn that starts with none"
+        );
+        return Action::Connect;
+    }
+    action
 }
 
 /// How long the shim may spend cloning the session's repository before it starts the harness.
@@ -538,14 +606,15 @@ fn clone_wait(body: &Configure) -> Duration {
     }
 }
 
-/// Restart, then wait for the child to run the wanted configuration. A restart that times out is
-/// not a failure: the shim may still be replacing the child, so the status poll decides.
+/// Restart, then wait for the child to run the wanted configuration; the status that showed it.
+/// A restart that times out is not a failure: the shim may still be replacing the child, so the
+/// status poll decides.
 async fn restart_and_wait(
     client: &ControlClient<'_>,
     want: &str,
     expect: Option<u64>,
     lease_lost: &AtomicBool,
-) -> Result<(), HandshakeError> {
+) -> Result<ShimStatus, HandshakeError> {
     // A restart that timed out may still complete: expect the generation after the one seen.
     let generation = match client.restart().await {
         Ok(generation) => generation.or(expect),
@@ -555,15 +624,16 @@ async fn restart_and_wait(
     wait_for_child(client, want, generation, START_WAIT, lease_lost).await
 }
 
-/// Poll status until the harness is running on `want`, or fail if it exited or `budget` passes.
-/// `generation` is the child generation the awaited child will have, when known.
+/// Poll status until the harness is running on `want`, or fail if it exited or `budget` passes;
+/// the status that showed it running. `generation` is the child generation the awaited child will
+/// have, when known.
 async fn wait_for_child(
     client: &ControlClient<'_>,
     want: &str,
     generation: Option<u64>,
     budget: Duration,
     lease_lost: &AtomicBool,
-) -> Result<(), HandshakeError> {
+) -> Result<ShimStatus, HandshakeError> {
     let deadline = Instant::now() + budget;
     loop {
         if lease_lost.load(Ordering::SeqCst) {
@@ -582,7 +652,7 @@ async fn wait_for_child(
             // An older shim reports neither field: a running child is all there is to see.
             let unreported = status.running_env_hash.is_none() && status.child_generation.is_none();
             if on_new_config || advanced || unreported {
-                return Ok(());
+                return Ok(status);
             }
         }
         if Instant::now() >= deadline {
@@ -614,6 +684,8 @@ mod tests {
             running_env_hash: None,
             child_generation: None,
             workspace: None,
+            boot_id: None,
+            evicted_notifications: None,
         }
     }
 
@@ -976,6 +1048,10 @@ mod tests {
             Some("https://shim.internal/control/status")
         );
         assert_eq!(control_url("http://x/acp", "status"), None);
+        assert_eq!(
+            shim_url("ws://10.0.0.5:7000/acp", "preview/5173/src/a.ts?x=1").as_deref(),
+            Some("http://10.0.0.5:7000/preview/5173/src/a.ts?x=1")
+        );
     }
 
     type Seen = Arc<Mutex<Vec<(String, String, Option<String>, Option<String>)>>>;
@@ -1057,6 +1133,16 @@ mod tests {
         body: &Configure,
         after_configure: &'static str,
     ) -> (Result<Prepared, HandshakeError>, Vec<String>, Duration) {
+        run_prepare_under(status, body, after_configure, SandboxRestarts::Allowed).await
+    }
+
+    /// [`run_prepare_with`] while restarts are `restarts`.
+    async fn run_prepare_under(
+        status: serde_json::Value,
+        body: &Configure,
+        after_configure: &'static str,
+        restarts: SandboxRestarts,
+    ) -> (Result<Prepared, HandshakeError>, Vec<String>, Duration) {
         let seen: Seen = Seen::default();
         let ws = serve(axum::Router::new().fallback(any(fake)).with_state(Fake {
             seen: seen.clone(),
@@ -1073,7 +1159,15 @@ mod tests {
             bearer: "tok",
         };
         let started = Instant::now();
-        let result = prepare(&client, body, &AtomicBool::new(false)).await;
+        let result = prepare(
+            &client,
+            &Preparation {
+                body,
+                lease_lost: &AtomicBool::new(false),
+                restarts,
+            },
+        )
+        .await;
         let elapsed = started.elapsed();
         let seen = seen.lock().unwrap();
         for (_, _, actor, auth) in seen.iter() {
@@ -1208,6 +1302,90 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
     }
 
+    /// While background agents are at work in the harness, a changed configuration does not
+    /// restart it: the turn connects to the harness as it runs, and says which process that is.
+    use crate::sessions::process::HarnessProcess;
+
+    #[tokio::test]
+    async fn while_restarts_are_deferred_a_changed_configuration_leaves_the_harness_running() {
+        let want = body().env_hash;
+        for status in [
+            shim_status("handshake", true, "old", "old", "running"),
+            shim_status("handshake", true, &want, "old", "running"),
+        ] {
+            let mut status = status;
+            status["boot_id"] = "boot-1".into();
+            let (prepared, calls, _) =
+                run_prepare_under(status, &body(), "running", SandboxRestarts::Deferred).await;
+            assert_eq!(calls, ["GET /control/status"]);
+            let prepared = prepared.unwrap();
+            assert!(prepared.restart_deferred);
+            assert_eq!(
+                prepared.process.map(|reached| reached.process),
+                Some(HarnessProcess {
+                    boot_id: "boot-1".into(),
+                    child_generation: 1
+                })
+            );
+        }
+        // A harness that exited has no background agent left: it is started again.
+        let want = body().env_hash;
+        let (prepared, calls, _) = run_prepare_under(
+            shim_status("handshake", true, &want, "", "exited"),
+            &body(),
+            "running",
+            SandboxRestarts::Deferred,
+        )
+        .await;
+        assert!(
+            calls.contains(&"POST /control/restart".to_owned()),
+            "{calls:?}"
+        );
+        if let Ok(prepared) = prepared {
+            assert!(!prepared.restart_deferred);
+        }
+        // A harness not running yet has no subagent to lose: it is started as ever.
+        let (_, calls, _) = run_prepare_under(
+            shim_status("handshake", false, "", "", "waiting"),
+            &body(),
+            "running",
+            SandboxRestarts::Deferred,
+        )
+        .await;
+        assert!(
+            calls.contains(&"POST /control/configure".to_owned()),
+            "{calls:?}"
+        );
+    }
+
+    /// The process a connection reaches is the one the last status showed running: after a
+    /// restart, the new child's generation.
+    #[tokio::test]
+    async fn prepare_names_the_process_it_leaves_running() {
+        let want = body().env_hash;
+        let mut status = shim_status("handshake", true, &want, "old", "running");
+        status["boot_id"] = "boot-1".into();
+        let (prepared, ..) = run_prepare_with(status, &body(), "running").await;
+        assert_eq!(
+            prepared.unwrap().process.map(|reached| reached.process),
+            Some(HarnessProcess {
+                boot_id: "boot-1".into(),
+                child_generation: 2
+            }),
+            "the restarted child"
+        );
+        let (prepared, ..) = run_prepare_with(
+            shim_status("env", false, "", "", "running"),
+            &body(),
+            "running",
+        )
+        .await;
+        assert!(
+            prepared.unwrap().process.is_none(),
+            "an older shim names none"
+        );
+    }
+
     #[tokio::test]
     async fn prepare_leaves_an_env_mode_shim_alone() {
         let (calls, _) = run_prepare(shim_status("env", false, "", "", "running"), &body()).await;
@@ -1224,10 +1402,18 @@ mod tests {
             routing: &[],
             bearer: "tok",
         };
-        let prepared = prepare(&client, &body(), &AtomicBool::new(false))
-            .await
-            .unwrap();
+        let prepared = prepare(
+            &client,
+            &Preparation {
+                body: &body(),
+                lease_lost: &AtomicBool::new(false),
+                restarts: SandboxRestarts::Allowed,
+            },
+        )
+        .await
+        .unwrap();
         assert!(prepared.workspace.is_none());
+        assert!(prepared.process.is_none(), "it names no process");
     }
 
     #[tokio::test]
@@ -1251,9 +1437,16 @@ mod tests {
             routing: &[],
             bearer: "tok",
         };
-        let err = prepare(&client, &body(), &AtomicBool::new(true))
-            .await
-            .err();
+        let err = prepare(
+            &client,
+            &Preparation {
+                body: &body(),
+                lease_lost: &AtomicBool::new(true),
+                restarts: SandboxRestarts::Allowed,
+            },
+        )
+        .await
+        .err();
         assert!(matches!(err, Some(HandshakeError::Superseded)));
     }
 

@@ -2,9 +2,16 @@
  * The message box (plan §6.5, §7.7; v1c §5.5): a card holding an auto-growing textarea, with the target
  * chip, the key hint and Send inside it. Locked means Send is disabled; the textarea stays editable and
  * Enter keeps the draft. IME composition Enter is ignored. While a turn streams, Stop receiving takes
- * Send's slot (direct chats only). While a request is pending, Go to request and Start a new chat show
+ * Send's slot (direct chats only; a turn that takes messages keeps Send beside it). While a request is pending, Go to request and Start a new chat show
  * inside the card. `/` focuses the box when nothing else takes typing. Where the browser can record, a mic beside Send
  * dictates into the box at the cursor (DictateButton).
+ *
+ * A coding session's composer (`commands`) opens the "/" menu while the draft starts with "/" and the caret is in its
+ * first word (`commands.ts`): ArrowUp/ArrowDown move, Enter or Tab puts "/name " in place of the typed word without
+ * sending, Esc closes the menu only. With the menu closed, Enter sends as ever, "/" or not. While its turn runs, Esc in
+ * the box is Stop (`mode.escape`), except while dictation records (Esc discards that) or a menu or dialog is open; Stop
+ * then reads "Stopping…", held until the turn ends (`mode.stopping`), and a second press inside STOP_DEBOUNCE_MS is the
+ * same press.
  */
 import { ArrowUp, Paperclip, Square } from 'lucide-react'
 import {
@@ -25,10 +32,13 @@ import { Textarea } from '@nasiko/ui/primitives/textarea'
 import { fmtBytes } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
 import type { PendingFile } from '../attachments'
+import type { AvailableCommand } from '../coding/types'
+import { commandName, insertCommand, matchCommands, slashQuery } from '../commands'
 import { copy, type ErrorKey } from '../copy'
 import { dictationErrorText, insertAt } from '../dictation'
 import { tuning } from '../tuning'
 import { AttachmentStrip } from './Attachments'
+import { CommandMenu, type CommandMenuIds } from './CommandMenu'
 import { DictateButton } from './DictateButton'
 import { CHAT_COLUMN } from './turnStyles'
 
@@ -39,8 +49,12 @@ export type ComposerMode =
    * of sending: the no-target new chat opens the TargetPicker (DS3), a stopped agent announces why (E16).
    */
   | { kind: 'locked'; reason?: string; newChat?: boolean; blocked?(): void }
-  /** `stopLabel`: what Stop says, "Stop receiving" unless set (a coding turn's Stop ends the turn itself). */
-  | { kind: 'streaming'; stopLabel?: string }
+  /**
+   * `stopLabel`: what Stop says, "Stop receiving" unless set (a coding turn's Stop ends the turn itself). `stopping`: Stop
+   * was pressed and the turn is winding down, so it reads "Stopping…" and is held. `escape`: Esc in the box is Stop.
+   * `steer`: Send stays beside Stop, for a message to the running turn.
+   */
+  | { kind: 'streaming'; stopLabel?: string; stopping?: boolean; escape?: boolean; steer?: boolean }
   | { kind: 'paused' }
 
 export interface ComposerHandle {
@@ -56,6 +70,12 @@ export interface ComposerAttachments {
   onAdd(files: readonly File[]): void
   onRemove(id: string): void
 }
+
+/** An open dialog, sheet, menu or list owns the keyboard (shadcn's, found by role). */
+const popupOpen = () =>
+  !!document.querySelector(
+    '[role=dialog][data-open], [role=alertdialog], [role=menu], [role=listbox]',
+  )
 
 const typingTarget = (el: Element | null) =>
   !!el &&
@@ -73,6 +93,7 @@ export function Composer({
   targetSlot,
   attachments,
   textareaClassName,
+  commands,
   value,
   onChange,
   onSend,
@@ -97,6 +118,8 @@ export function Composer({
   attachments?: ComposerAttachments
   /** The box's own size (Code's launcher is taller). */
   textareaClassName?: string
+  /** A coding session's slash commands, for the "/" menu; omitted, there is no menu. */
+  commands?: readonly AvailableCommand[]
   value: string
   onChange(v: string): void
   onSend(): void
@@ -106,6 +129,8 @@ export function Composer({
   mode: ComposerMode
 }) {
   const box = useRef<HTMLTextAreaElement>(null)
+  /** Where the caret goes once the parent has rendered a value set here (dictation, a picked command). */
+  const caret = useRef<number | null>(null)
   useImperativeHandle(ref, () => ({ focus: () => box.current?.focus() }), [])
 
   useEffect(() => {
@@ -131,14 +156,95 @@ export function Composer({
   const tooLong = value.length > tuning.MESSAGE_MAX_CHARS
   // Text is still required with an attachment: the server's dispatch refuses a message with no
   // text part, and on a routed chat that text is what the orchestrator routes on.
-  const canSend = mode.kind === 'ready' && !!value.trim() && !tooLong
+  const canSend =
+    (mode.kind === 'ready' || (mode.kind === 'streaming' && !!mode.steer)) &&
+    !!value.trim() &&
+    !tooLong
   const blocked = mode.kind === 'locked' ? mode.blocked : undefined
   const submit = () => {
     if (canSend) onSend()
     else if (blocked) blocked()
   }
+
+  // One press of Stop, however it came (a double click, Esc then a click). The monotonic clock: a wall clock can jump.
+  const lastStop = useRef(-Infinity)
+  const stop = () => {
+    const at = performance.now()
+    if (at - lastStop.current < tuning.STOP_DEBOUNCE_MS) return
+    lastStop.current = at
+    onStop()
+  }
+  const stopping = mode.kind === 'streaming' && !!mode.stopping
+  const [recording, setRecording] = useState(false)
+
+  // The "/" menu (a coding session's): open while the box has focus, the draft starts with "/" and the caret is in its
+  // first word, until Esc closes it for what is typed. The caret is kept with the text it was read from, so a draft set
+  // from outside (a send clearing it, Edit) counts its caret at the end.
+  const [focused, setFocused] = useState(false)
+  const [cursor, setCursor] = useState<{ value: string; at: number | null } | null>(null)
+  const caretAt = cursor && cursor.value === value ? cursor.at : null
+  const query = commands && focused ? slashQuery(value, caretAt) : null
+  const [dismissed, setDismissed] = useState<string | null>(null)
+  if (query === null && dismissed !== null) setDismissed(null)
+  const matches = commands && query !== null ? matchCommands(commands, query) : []
+  const menuOpen =
+    !!commands && query !== null && dismissed !== query && (!commands.length || !!matches.length)
+  const [selection, setSelection] = useState<{ query: string | null; index: number }>({
+    query: null,
+    index: 0,
+  })
+  const active =
+    selection.query === query ? Math.min(selection.index, Math.max(0, matches.length - 1)) : 0
+  const [menuIds, setMenuIds] = useState<CommandMenuIds | null>(null)
+  const onMenuIds = (ids: CommandMenuIds | null) =>
+    setMenuIds((prev) => (prev?.list === ids?.list && prev?.option === ids?.option ? prev : ids))
+  const pick = (command: AvailableCommand) => {
+    const next = insertCommand(value, commandName(command))
+    setCursor({ value: next.value, at: next.caret })
+    if (next.value === value) box.current?.setSelectionRange(next.caret, next.caret)
+    else {
+      caret.current = next.caret
+      onChange(next.value)
+    }
+  }
+
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (e.key !== 'Enter' || e.shiftKey || e.nativeEvent.isComposing || e.keyCode === 229) return
+    const composing = e.nativeEvent.isComposing || e.keyCode === 229
+    if (menuOpen && !composing) {
+      if (e.key === 'Escape') {
+        // The menu only: never Stop, never the dictation's discard.
+        e.preventDefault()
+        e.stopPropagation()
+        setDismissed(query)
+        return
+      }
+      const modified = e.altKey || e.ctrlKey || e.metaKey
+      if (matches.length && !modified && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        e.preventDefault()
+        const step = e.key === 'ArrowDown' ? 1 : -1
+        setSelection({ query, index: (active + step + matches.length) % matches.length })
+        return
+      }
+      const chosen = matches[active]
+      if (chosen && !modified && !e.shiftKey && (e.key === 'Enter' || e.key === 'Tab')) {
+        e.preventDefault()
+        pick(chosen)
+        return
+      }
+    }
+    if (
+      e.key === 'Escape' &&
+      mode.kind === 'streaming' &&
+      mode.escape &&
+      !stopping &&
+      !recording &&
+      !popupOpen()
+    ) {
+      e.preventDefault()
+      stop()
+      return
+    }
+    if (e.key !== 'Enter' || e.shiftKey || composing) return
     e.preventDefault()
     submit()
   }
@@ -171,10 +277,10 @@ export function Composer({
     take(files)
   }
 
-  // Dictation goes in at the cursor; the caret is placed once the parent has rendered the new value.
+  // Dictation (and a picked command) goes in at the cursor; the caret is placed once the parent has rendered the new
+  // value.
   const canDictate = typeof MediaRecorder !== 'undefined'
   const [dictationError, setDictationError] = useState<ErrorKey | null>(null)
-  const caret = useRef<number | null>(null)
   const dictated = (text: string) => {
     const el = box.current
     if (!el) return
@@ -226,15 +332,37 @@ export function Composer({
               {copy.attachDrop}
             </p>
           ) : null}
+          {menuOpen ? (
+            <CommandMenu
+              commands={matches}
+              active={active}
+              onActive={(index) => setSelection({ query, index })}
+              onPick={pick}
+              onIds={onMenuIds}
+            />
+          ) : null}
           <Textarea
             id="chat-composer"
             ref={box}
             value={value}
             placeholder={placeholder ?? label ?? copy.composerLabel(agentName)}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={(e) => {
+              if (commands) setCursor({ value: e.target.value, at: e.target.selectionStart })
+              onChange(e.target.value)
+            }}
+            onSelect={(e) => {
+              const el = e.currentTarget
+              if (commands) setCursor({ value: el.value, at: el.selectionStart })
+            }}
+            // Always kept: the box can take focus before the chat is known to be a coding session's.
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
             onKeyDown={onKeyDown}
             onPaste={onPaste}
             rows={1}
+            aria-autocomplete={commands ? 'list' : undefined}
+            aria-controls={menuOpen && menuIds ? menuIds.list : undefined}
+            aria-activedescendant={menuOpen && menuIds?.option ? menuIds.option : undefined}
             aria-describedby={
               reason ? 'chat-composer-hint chat-composer-keys' : 'chat-composer-keys'
             }
@@ -324,7 +452,11 @@ export function Composer({
             </span>
             {canDictate ? (
               <span className="ml-auto flex shrink-0 md:ml-0">
-                <DictateButton onText={dictated} onError={setDictationError} />
+                <DictateButton
+                  onText={dictated}
+                  onError={setDictationError}
+                  onRecording={setRecording}
+                />
               </span>
             ) : null}
             {mode.kind === 'streaming' ? (
@@ -332,12 +464,19 @@ export function Composer({
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={onStop}
+                onClick={stop}
+                // Held while the stop lands; still focusable, so focus stays where the person left it.
+                disabled={stopping}
+                focusableWhenDisabled
+                aria-keyshortcuts={mode.escape ? 'Escape' : undefined}
+                title={mode.escape && !stopping ? copy.stopTitle : undefined}
                 className={cn('shrink-0 pointer-coarse:min-h-11', !canDictate && 'ml-auto md:ml-0')}
               >
-                <Square aria-hidden /> {mode.stopLabel ?? copy.stopReceiving}
+                <Square aria-hidden />{' '}
+                {stopping ? copy.stoppingTurn : (mode.stopLabel ?? copy.stopReceiving)}
               </Button>
-            ) : (
+            ) : null}
+            {mode.kind !== 'streaming' || mode.steer ? (
               // Paused keeps Send in place, disabled (§7.7): sending is blocked, not gone.
               <Button
                 type="submit"
@@ -346,13 +485,13 @@ export function Composer({
                 aria-label={copy.send}
                 className={cn(
                   'size-8 shrink-0 rounded-lg p-0 pointer-coarse:size-11',
-                  !canDictate && 'ml-auto md:ml-0',
+                  !canDictate && mode.kind !== 'streaming' && 'ml-auto md:ml-0',
                   !canSend && blocked && 'opacity-50',
                 )}
               >
                 <ArrowUp aria-hidden />
               </Button>
-            )}
+            ) : null}
           </div>
         </div>
         {reason ? (

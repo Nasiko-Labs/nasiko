@@ -88,6 +88,13 @@ export function serverTurnResponse(
     onDone?(): void
     /** Once `signal` aborts, the frames left are dropped and `ending` is sent instead (a cancelled task's terminal). */
     interrupt?: { signal: AbortSignal; ending: readonly MockFrame[] }
+    /**
+     * A frame the turn waits on (a coding approval's `hitl`): the promise settles when it may go on, with the frames
+     * to send next (what the answer led to). The interrupt cuts the wait short.
+     */
+    holdAfter?(frame: MockFrame): Promise<readonly MockFrame[]> | undefined
+    /** Hands over a way to send a frame now, between the script's own (a message steered into the turn). */
+    inject?(push: (frame: MockFrame) => void): void
   },
 ): Response {
   let script = frames
@@ -115,6 +122,10 @@ export function serverTurnResponse(
           reading = false
         }
       }
+      opts.inject?.((f) => {
+        send(f)
+        opts.onFrame?.(f)
+      })
       void (async () => {
         for (let i = 0; i < script.length; i++) {
           const f = script[i]
@@ -127,6 +138,16 @@ export function serverTurnResponse(
           }
           send(f)
           opts.onFrame?.(f)
+          const hold = interrupted ? undefined : opts.holdAfter?.(f)
+          if (hold) {
+            const aborted = new Promise<readonly MockFrame[]>((resolve) => {
+              if (signal?.aborted) resolve([])
+              signal?.addEventListener('abort', () => resolve([]), { once: true })
+            })
+            const next = await Promise.race([hold, aborted])
+            if (next.length && !signal?.aborted)
+              script = [...script.slice(0, i + 1), ...next, ...script.slice(i + 1)]
+          }
         }
         opts.onDone?.()
         if (reading) controller.close()
@@ -143,11 +164,19 @@ export function serverTurnResponse(
  * A server turn's later readers (`tasks/resubscribe`, sessions/live.rs `sse`): each gets the frames the turn sends
  * after it subscribed, none from before, and its stream ends with the turn's.
  */
-export function turnSubscribers() {
+export function turnSubscribers(
+  /** Frames a new reader is sent first, the latest (a background phase's replay, sessions/background/live.rs). */
+  replay = 0,
+) {
   const readers = new Set<ReadableStreamDefaultController<Uint8Array>>()
+  const recent: MockFrame[] = []
   let ended = false
   return {
     push(f: MockFrame) {
+      if (replay) {
+        recent.push(f)
+        if (recent.length > replay) recent.shift()
+      }
       for (const reader of readers) {
         try {
           reader.enqueue(enc.encode(encodeFrame(f)))
@@ -173,6 +202,7 @@ export function turnSubscribers() {
         start(controller) {
           if (ended) controller.close()
           else {
+            for (const f of recent) controller.enqueue(enc.encode(encodeFrame(f)))
             own = controller
             readers.add(controller)
           }
@@ -234,12 +264,22 @@ export type ChatScenario =
 /**
  * A coding session's turn (oss/docs/HARNESS_SESSIONS.md §3), sent to the user's own harness agent: the default
  * (`coding-plain`, which the chat store opens with a `sandbox` frame while the session's sandbox isn't running), one
+ * whose agent hands work to a subagent that starts one of its own and asks for an approval (`coding-subagents`), one
+ * whose two subagents work on after its answer, in a background phase of their own (`coding-background`; with
+ * `coding-background-approval` one of them asks for an approval while the phase runs, with `coding-background-carried`
+ * the turn asked it and answered with it still pending), one whose turn carries on a subagent an earlier turn started
+ * (`coding-carried`: sent while `coding-background`'s writer works), one
  * that says part of its reply and then fails (`coding-fails-midway`, opened the same way), a turn that never starts
  * (`coding-session-limit`, `coding-start-failed`), and three refusals before any frame (`coding-busy` HTTP 409
  * `-32608`, `coding-sessions-off` HTTP 403 `-32610`, `coding-limit-refused` HTTP 409 `-32611`: every session busy).
  */
 export type CodingScenario =
   | 'coding-plain'
+  | 'coding-subagents'
+  | 'coding-background'
+  | 'coding-background-approval'
+  | 'coding-background-carried'
+  | 'coding-carried'
   | 'coding-fails-midway'
   | 'coding-session-limit'
   | 'coding-start-failed'
@@ -374,11 +414,16 @@ export const failedWith = (text: string): MockFrame[] => [
 
 // ── Coding sessions (nasiko-cloud-rs eadcdae1c oss/server/src/coding/sse.rs `frames`, coding/events.rs `Event`) ────
 
-/** Placeholders the chat store swaps for a coding turn's task id, its session, the harness id and the time. */
+/**
+ * Placeholders the chat store swaps for a coding turn's task id, its session, the harness id, the time (and a time
+ * `ms` after it, `codingTsAfter`) and the id of the approval a turn asks for.
+ */
 export const CODING_TASK = '@coding-task@'
 export const CODING_SESSION = '@coding-session@'
 export const CODING_HARNESS = '@coding-harness@'
 export const CODING_TS = '@coding-ts@'
+export const CODING_HITL = '@coding-hitl@'
+export const codingTsAfter = (ms: number) => `@coding-ts+${ms}@`
 
 /** `working_sse_tagged`: a WORKING status-update whose message carries `parts`, tagged `metadata.kind`. */
 const codingWorking = (kind: string, parts: unknown[]) => ({
@@ -438,6 +483,10 @@ const codingTerminal = (state: string, text?: string) => ({
 export const codingSandboxFrame: MockFrame = {
   data: codingWorking('sandbox', [dataPart({ event: 'starting' })]),
 }
+/** `steered`: a message sent while the turn works, as the agent took it (`seq` 0: outside the script's numbering). */
+export const codingSteeredFrame = (messageId: string, text: string): MockFrame => ({
+  data: codingEvent(0, { event: 'steered', message_id: messageId, text }),
+})
 /** A cancelled turn's last frame (`tasks/cancel`). */
 export const codingCanceledFrame: MockFrame = { data: codingTerminal('TASK_STATE_CANCELED') }
 /** How long the mock's sandbox takes to start, so "Starting Codex…" shows. */
@@ -519,6 +568,850 @@ const codingPlain: MockFrame[] = [
   },
   { data: codingTerminal('TASK_STATE_COMPLETED', CODING_REPLY), delayMs: 15 },
 ]
+
+// ── A turn with subagents (coding/events.rs, coding/subagents.rs `SubagentEvent`, subagent_stream_tests.rs) ─────────
+
+/** The subagent the turn's agent starts, and the one that subagent starts in turn: ACP session ids. */
+export const CODING_SCOUT = 'a0e85200ce4e5f5a3'
+export const CODING_DEPS = 'b7d1c96e04f2a8e10'
+export const CODING_SCOUT_TITLE = 'Scout the host'
+const subagentModel = { id: 'claude-haiku-4-5', name: 'Haiku 4.5' }
+const scoutPrompt =
+  'Find out which operating system and Node version the host runs, and whether the dependencies install cleanly. ' +
+  'Read package.json first. Do not change any file.\n\nReport the versions you find and anything that looks wrong.'
+const scoutReport = 'The host runs Linux x86_64 with Node 22.11. Every dependency resolves.'
+
+/** A `subagent` event: everything known of it each time, its task and report only when they change. */
+const subagentEvent = (seq: number, body: Record<string, unknown>) =>
+  codingEvent(seq, { event: 'subagent', started_at: CODING_TS, ...body })
+
+/** One of a subagent's own events: the envelope's `subagent` names it, and its calls' ids are `<subagent>:<id>`. */
+const childEvent = (
+  seq: number,
+  subagent: string,
+  body: { event: string } & Record<string, unknown>,
+  text?: string,
+) => codingEvent(seq, { subagent, ...body }, text)
+
+const scoutFacts = {
+  id: CODING_SCOUT,
+  parent_id: null,
+  parent_tool_id: 'toolu_launch',
+  title: CODING_SCOUT_TITLE,
+  role: 'general-purpose',
+  model: subagentModel,
+}
+const depsFacts = {
+  id: CODING_DEPS,
+  parent_id: CODING_SCOUT,
+  parent_tool_id: `${CODING_SCOUT}:toolu_deps`,
+  title: 'Check the dependencies',
+  role: 'Explore',
+  model: subagentModel,
+  started_at: codingTsAfter(2_000),
+}
+const unameCall = `${CODING_SCOUT}:call-2`
+const unameArgs = { view: 'command', cmd: 'uname -a', cwd: '/workspace' }
+const subagentAnswer = [
+  "I'll send a scout to look at the host before changing anything.",
+  'The scout found Linux with Node 22.11 and every dependency resolves, so nothing needs installing.',
+]
+/** The reply a `coding-subagents` turn saves: the agent's own text only (its subagents' is theirs), paragraphs apart. */
+export const CODING_SUBAGENTS_REPLY = subagentAnswer.join('\n\n')
+
+/**
+ * A turn whose agent hands the work to a subagent ("Scout the host"), which reads a file, starts a subagent of its own
+ * ("Check the dependencies", which runs a command and reports), then asks to run `uname -a`: the stream waits on the
+ * `hitl` frame until the request is answered (`codingSubagentApprovalSettled` goes on from there), then the scout
+ * reports and the agent answers. Each subagent's own events carry `subagent`; the frames from 15 to 18 are the answer's.
+ */
+const codingSubagents: MockFrame[] = [
+  {
+    data: codingWorking('mode', [
+      dataPart({
+        event: 'applied',
+        canonical: 'ask',
+        mode_id: 'default',
+        mode_name: 'Manual',
+        agent_mode_id: 'default',
+        by: 'nasiko',
+      }),
+    ]),
+  },
+  {
+    data: codingEvent(1, { event: 'message', text: subagentAnswer[0] }, subagentAnswer[0]),
+    delayMs: 60,
+  },
+  {
+    data: subagentEvent(2, { ...scoutFacts, state: 'running', tool_calls: 0, prompt: scoutPrompt }),
+    delayMs: 80,
+  },
+  {
+    data: childEvent(
+      3,
+      CODING_SCOUT,
+      { event: 'thought', text: 'package.json first, then the dependencies.' },
+      'package.json first, then the dependencies.',
+    ),
+    delayMs: 60,
+  },
+  {
+    data: childEvent(4, CODING_SCOUT, {
+      event: 'tool',
+      tool_id: `${CODING_SCOUT}:call-1`,
+      tool_kind: 'read',
+      title: 'Read package.json',
+      status: 'in_progress',
+      locations: [{ path: '/workspace/package.json' }],
+      args: { view: 'paths', op: 'read', paths: [{ path: '/workspace/package.json' }], count: 1 },
+    }),
+    delayMs: 60,
+  },
+  {
+    data: childEvent(5, CODING_SCOUT, {
+      event: 'tool',
+      tool_id: `${CODING_SCOUT}:call-1`,
+      status: 'completed',
+    }),
+    delayMs: 120,
+  },
+  { data: subagentEvent(6, { ...scoutFacts, state: 'running', tool_calls: 1 }) },
+  {
+    data: subagentEvent(7, {
+      ...depsFacts,
+      state: 'running',
+      tool_calls: 0,
+      prompt: 'Run npm ls and say whether every dependency resolves.',
+    }),
+    delayMs: 80,
+  },
+  {
+    data: childEvent(8, CODING_DEPS, {
+      event: 'tool',
+      tool_id: `${CODING_DEPS}:call-1`,
+      tool_kind: 'execute',
+      title: 'npm ls --depth=0',
+      status: 'in_progress',
+      args: { view: 'command', cmd: 'npm ls --depth=0', cwd: '/workspace' },
+    }),
+    delayMs: 60,
+  },
+  {
+    data: childEvent(9, CODING_DEPS, {
+      event: 'tool',
+      tool_id: `${CODING_DEPS}:call-1`,
+      status: 'completed',
+    }),
+    delayMs: 200,
+  },
+  {
+    data: childEvent(
+      10,
+      CODING_DEPS,
+      { event: 'message', text: 'Every dependency resolves.' },
+      'Every dependency resolves.',
+    ),
+    delayMs: 60,
+  },
+  {
+    data: subagentEvent(11, {
+      ...depsFacts,
+      state: 'idle',
+      stop_reason: 'end_turn',
+      ended_at: codingTsAfter(9_000),
+      tool_calls: 1,
+      report: 'Every dependency resolves.',
+    }),
+  },
+  {
+    data: childEvent(12, CODING_SCOUT, {
+      event: 'tool',
+      tool_id: unameCall,
+      tool_kind: 'execute',
+      title: 'uname -a',
+      status: 'awaiting_approval',
+      args: unameArgs,
+      risk: { severity: 'low', reasons: [] },
+    }),
+    delayMs: 80,
+  },
+  {
+    data: childEvent(13, CODING_SCOUT, {
+      event: 'approval',
+      hitl_id: CODING_HITL,
+      tool_id: unameCall,
+      status: 'pending',
+      options: [
+        { id: 'allow', name: 'Allow', kind: 'allow_once' },
+        { id: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+      scopes: ['once'],
+      asked_by: { id: CODING_SCOUT, title: CODING_SCOUT_TITLE },
+    }),
+  },
+  { data: subagentEvent(14, { ...scoutFacts, state: 'requires_action', tool_calls: 2 }) },
+  // coding/sse.rs `hitl_frame_sse`: an input-required status carrying the request; the stream waits here.
+  {
+    data: {
+      statusUpdate: {
+        taskId: CODING_TASK,
+        contextId: CODING_SESSION,
+        status: {
+          state: 'TASK_STATE_INPUT_REQUIRED',
+          message: {
+            contextId: CODING_SESSION,
+            taskId: CODING_TASK,
+            role: 'ROLE_AGENT',
+            parts: [
+              dataPart({
+                type: 'hitl',
+                id: CODING_HITL,
+                kind: 'tool_approval',
+                task_id: CODING_TASK,
+                context_id: CODING_SESSION,
+                question: {
+                  kind: 'acp_tool_permission',
+                  tool_name: 'uname -a',
+                  action: { type: 'command', command: 'uname -a' },
+                  subagent: { id: CODING_SCOUT, title: CODING_SCOUT_TITLE },
+                },
+              }),
+            ],
+          },
+          timestamp: CODING_TS,
+        },
+      },
+    },
+  },
+  {
+    data: childEvent(19, CODING_SCOUT, { event: 'message', text: scoutReport }, scoutReport),
+    delayMs: 80,
+  },
+  {
+    data: subagentEvent(20, {
+      ...scoutFacts,
+      state: 'idle',
+      stop_reason: 'end_turn',
+      ended_at: codingTsAfter(14_000),
+      tool_calls: 2,
+      report: scoutReport,
+    }),
+  },
+  {
+    data: codingEvent(21, { event: 'message', text: subagentAnswer[1] }, subagentAnswer[1]),
+    delayMs: 80,
+  },
+  {
+    data: codingEvent(22, { event: 'message', text: subagentAnswer[1], final: true }),
+  },
+  { data: codingTerminal('TASK_STATE_COMPLETED', CODING_SUBAGENTS_REPLY), delayMs: 15 },
+]
+
+// ── A turn whose subagents work on after its answer (sessions/background/, the "Wire contract for live delivery") ──
+
+/**
+ * Placeholder the chat store swaps for the background phase's own A2A task id, which the turn's terminal `completed`
+ * names in `metadata.background_task_id` (coding/sse.rs `completed_sse`).
+ */
+export const CODING_BG_TASK = '@coding-bg-task@'
+/** Codex-style subagent ids (`<root>:subagent:<thread>`): a `:` the routes' paths must encode. */
+export const CODING_BG_MAPPER = `${CODING_SESSION}:subagent:1`
+export const CODING_BG_WRITER = `${CODING_SESSION}:subagent:2`
+export const CODING_BG_MAPPER_TITLE = 'Map the API routes'
+export const CODING_BG_WRITER_TITLE = 'Write the migration'
+const bgModel = { id: 'claude-sonnet-4-5', name: 'Sonnet 4.5' }
+export const CODING_BG_MAPPER_TASK =
+  'List every HTTP route in src/server, with its method, path and handler. Read only; change nothing.'
+export const CODING_BG_WRITER_TASK =
+  'Write a migration that adds the `archived_at` column to `projects`, with its down step, and run the migration tests.'
+export const CODING_BG_MAPPER_REPORT =
+  'Found 14 routes in src/server/routes.ts: 9 under /api/projects and 5 under /api/users.'
+export const CODING_BG_WRITER_REPORT =
+  'Added migrations/0042_projects_archived_at.sql with its down step; the migration tests pass.'
+/** What the launching turn answers while its subagents work on. */
+export const CODING_BG_REPLY =
+  "I've started two agents in the background: one maps the API routes, the other writes the migration. I'll report back when they finish."
+/** The agent's own cycles, after each subagent ends (Claude Code's `task-notification`). */
+export const CODING_BG_CYCLES = [
+  'The route map is in: 14 routes, 9 of them under /api/projects. The migration is still being written.',
+  'Both agents are done. The migration adds archived_at with a down step, and its tests pass.',
+]
+
+const mapperFacts = {
+  id: CODING_BG_MAPPER,
+  parent_id: null,
+  parent_tool_id: 'toolu_bg_map',
+  title: CODING_BG_MAPPER_TITLE,
+  role: 'Explore',
+  model: bgModel,
+}
+const writerFacts = {
+  id: CODING_BG_WRITER,
+  parent_id: null,
+  parent_tool_id: 'toolu_bg_write',
+  title: CODING_BG_WRITER_TITLE,
+  role: 'general-purpose',
+  model: bgModel,
+}
+
+/**
+ * The turn's phase starting, said on the turn's own stream before it drains (contract revision 2, early naming): a
+ * `working` status naming `metadata.background_task_id`, so the page follows the phase at once.
+ */
+const backgroundNamed = (): MockFrame => ({
+  data: {
+    statusUpdate: {
+      taskId: CODING_TASK,
+      contextId: CODING_SESSION,
+      status: { state: 'TASK_STATE_WORKING', timestamp: CODING_TS },
+      metadata: { background_task_id: CODING_BG_TASK },
+    },
+  },
+  delayMs: 20,
+})
+
+/** A coding turn's terminal `completed` with its reply (and `metadata`, when it names a background phase). */
+const codingCompleted = (text: string, metadata?: Record<string, unknown>): MockFrame => ({
+  data: {
+    statusUpdate: {
+      taskId: CODING_TASK,
+      contextId: CODING_SESSION,
+      status: {
+        state: 'TASK_STATE_COMPLETED',
+        message: {
+          contextId: CODING_SESSION,
+          taskId: CODING_TASK,
+          role: 'ROLE_AGENT',
+          parts: [{ text }],
+        },
+        timestamp: CODING_TS,
+      },
+      ...(metadata ? { metadata } : {}),
+    },
+  },
+  delayMs: 15,
+})
+
+/**
+ * The launching turn: the agent starts two subagents (Claude Code runs them in the background by default) and answers
+ * at once; its stream names the background phase that follows them as it starts, and its terminal `completed` again.
+ */
+const codingBackground: MockFrame[] = [
+  {
+    data: codingWorking('mode', [
+      dataPart({
+        event: 'applied',
+        canonical: 'auto_edit',
+        mode_id: 'acceptEdits',
+        mode_name: 'Accept edits',
+        agent_mode_id: 'acceptEdits',
+        by: 'nasiko',
+      }),
+    ]),
+  },
+  {
+    data: subagentEvent(1, {
+      ...mapperFacts,
+      state: 'running',
+      tool_calls: 0,
+      prompt: CODING_BG_MAPPER_TASK,
+    }),
+    delayMs: 60,
+  },
+  {
+    data: subagentEvent(2, {
+      ...writerFacts,
+      state: 'running',
+      tool_calls: 0,
+      prompt: CODING_BG_WRITER_TASK,
+    }),
+    delayMs: 40,
+  },
+  {
+    data: childEvent(3, CODING_BG_MAPPER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_MAPPER}:call-1`,
+      tool_kind: 'search',
+      title: 'Search for router definitions',
+      status: 'completed',
+      args: { view: 'paths', op: 'search', paths: [], count: 0, query: 'router.' },
+    }),
+    delayMs: 40,
+  },
+  {
+    data: codingEvent(4, { event: 'message', text: CODING_BG_REPLY }, CODING_BG_REPLY),
+    delayMs: 60,
+  },
+  { data: codingEvent(5, { event: 'message', text: CODING_BG_REPLY, final: true }) },
+  backgroundNamed(),
+  codingCompleted(CODING_BG_REPLY, { background_task_id: CODING_BG_TASK }),
+]
+
+/** One of the background phase's frames: the same coding frames a turn sends, under the phase's own task. */
+const bgEvent = (body: { event: string } & Record<string, unknown>, text?: string) =>
+  codingEvent(0, body, text)
+
+/** `subagent` facts in the phase (its `seq` is the player's, `chatStore.ts` `playBackground`). */
+const bgSubagent = (body: Record<string, unknown>) =>
+  bgEvent({ event: 'subagent', started_at: CODING_TS, ...body })
+const bgChild = (
+  subagent: string,
+  body: { event: string } & Record<string, unknown>,
+  text?: string,
+) => bgEvent({ subagent, ...body }, text)
+
+/** A frame of the phase that belongs to one subagent: dropped when that subagent is stopped. */
+export interface BackgroundFrame extends MockFrame {
+  /** The subagent it is about; none for the root's own work. */
+  of?: string
+  /** The phase waits after it until its approval is answered (`codingBackgroundApprovalSettled` goes on from there). */
+  hold?: true
+  /** The request a `hold` frame waits on when the frame doesn't carry it (one its turn asked and the phase carried). */
+  awaits?: string
+}
+
+/**
+ * The background phase that follows `coding-background`'s turn (sessions/background/phase.rs, frames as coding/sse.rs
+ * maps a turn's): the mapper reads, reports and goes idle; the agent writes a cycle of its own about it; the writer
+ * edits, runs the tests, reports and goes idle (which closes the first cycle); a second cycle; then the terminal frame
+ * (`chatStore.ts` adds it with the phase's end reason). Each frame's `seq` is set as it goes out.
+ */
+export const CODING_BACKGROUND_PHASE: BackgroundFrame[] = [
+  {
+    of: CODING_BG_MAPPER,
+    data: bgChild(CODING_BG_MAPPER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_MAPPER}:call-2`,
+      tool_kind: 'read',
+      title: 'Read src/server/routes.ts',
+      status: 'in_progress',
+      locations: [{ path: '/workspace/src/server/routes.ts' }],
+      args: {
+        view: 'paths',
+        op: 'read',
+        paths: [{ path: '/workspace/src/server/routes.ts' }],
+        count: 1,
+      },
+    }),
+    delayMs: 300,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(CODING_BG_WRITER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_WRITER}:call-1`,
+      tool_kind: 'edit',
+      title: 'Write migrations/0042_projects_archived_at.sql',
+      status: 'in_progress',
+      locations: [{ path: '/workspace/migrations/0042_projects_archived_at.sql' }],
+    }),
+    delayMs: 120,
+  },
+  {
+    of: CODING_BG_MAPPER,
+    data: bgChild(CODING_BG_MAPPER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_MAPPER}:call-2`,
+      status: 'completed',
+    }),
+    delayMs: 160,
+  },
+  {
+    of: CODING_BG_MAPPER,
+    data: bgChild(
+      CODING_BG_MAPPER,
+      { event: 'message', text: CODING_BG_MAPPER_REPORT },
+      CODING_BG_MAPPER_REPORT,
+    ),
+    delayMs: 120,
+  },
+  {
+    of: CODING_BG_MAPPER,
+    data: bgSubagent({
+      ...mapperFacts,
+      state: 'idle',
+      stop_reason: 'end_turn',
+      ended_at: codingTsAfter(6_000),
+      tool_calls: 2,
+      report: CODING_BG_MAPPER_REPORT,
+    }),
+  },
+  {
+    data: bgEvent({ event: 'message', text: CODING_BG_CYCLES[0] }, CODING_BG_CYCLES[0]),
+    delayMs: 200,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(CODING_BG_WRITER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_WRITER}:call-1`,
+      status: 'completed',
+    }),
+    delayMs: 200,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(CODING_BG_WRITER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_WRITER}:call-2`,
+      tool_kind: 'execute',
+      title: 'npm run test:migrations',
+      status: 'in_progress',
+      args: { view: 'command', cmd: 'npm run test:migrations', cwd: '/workspace' },
+    }),
+    delayMs: 120,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(CODING_BG_WRITER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_WRITER}:call-2`,
+      status: 'completed',
+    }),
+    delayMs: 400,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(
+      CODING_BG_WRITER,
+      { event: 'message', text: CODING_BG_WRITER_REPORT },
+      CODING_BG_WRITER_REPORT,
+    ),
+    delayMs: 120,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgSubagent({
+      ...writerFacts,
+      state: 'idle',
+      stop_reason: 'end_turn',
+      ended_at: codingTsAfter(14_000),
+      tool_calls: 2,
+      report: CODING_BG_WRITER_REPORT,
+    }),
+  },
+  {
+    data: bgEvent({ event: 'message', text: CODING_BG_CYCLES[1] }, CODING_BG_CYCLES[1]),
+    delayMs: 200,
+  },
+]
+
+const writerBash = `${CODING_BG_WRITER}:call-2`
+const writerAsker = { id: CODING_BG_WRITER, title: CODING_BG_WRITER_TITLE }
+/** What the writer's Bash asks to run while the phase works on. */
+export const CODING_BG_APPROVAL_COMMAND = 'npm run test:migrations'
+
+/**
+ * `coding-background-approval`'s phase: as `CODING_BACKGROUND_PHASE`, but the writer's Bash (`npm run
+ * test:migrations`) asks for an approval while the phase runs (background.json: a child's `session/request_permission`
+ * on the child's session). The phase waits on the `hitl` frame until the request is answered, then
+ * `codingBackgroundApprovalSettled` says what followed, and the writer reports.
+ */
+export const CODING_BACKGROUND_APPROVAL_PHASE: BackgroundFrame[] = [
+  ...CODING_BACKGROUND_PHASE.slice(0, 7),
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(CODING_BG_WRITER, {
+      event: 'tool',
+      tool_id: writerBash,
+      tool_kind: 'execute',
+      title: CODING_BG_APPROVAL_COMMAND,
+      status: 'awaiting_approval',
+      args: { view: 'command', cmd: CODING_BG_APPROVAL_COMMAND, cwd: '/workspace' },
+      risk: { severity: 'low', reasons: [] },
+    }),
+    delayMs: 120,
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgChild(CODING_BG_WRITER, {
+      event: 'approval',
+      hitl_id: CODING_HITL,
+      tool_id: writerBash,
+      status: 'pending',
+      options: [
+        { id: 'allow', name: 'Allow', kind: 'allow_once' },
+        { id: 'reject', name: 'Reject', kind: 'reject_once' },
+      ],
+      scopes: ['once'],
+      asked_by: writerAsker,
+    }),
+  },
+  {
+    of: CODING_BG_WRITER,
+    data: bgSubagent({ ...writerFacts, state: 'requires_action', tool_calls: 2 }),
+  },
+  {
+    of: CODING_BG_WRITER,
+    hold: true,
+    // coding/sse.rs `hitl_frame_sse`, on the phase's own task: an input-required status carrying the request.
+    data: {
+      statusUpdate: {
+        taskId: CODING_TASK,
+        contextId: CODING_SESSION,
+        status: {
+          state: 'TASK_STATE_INPUT_REQUIRED',
+          message: {
+            contextId: CODING_SESSION,
+            taskId: CODING_TASK,
+            role: 'ROLE_AGENT',
+            parts: [
+              dataPart({
+                type: 'hitl',
+                id: CODING_HITL,
+                kind: 'tool_approval',
+                task_id: CODING_TASK,
+                context_id: CODING_SESSION,
+                question: {
+                  kind: 'acp_tool_permission',
+                  tool_name: CODING_BG_APPROVAL_COMMAND,
+                  action: { type: 'command', command: CODING_BG_APPROVAL_COMMAND },
+                  subagent: writerAsker,
+                },
+              }),
+            ],
+          },
+          timestamp: CODING_TS,
+        },
+      },
+    },
+  },
+  ...CODING_BACKGROUND_PHASE.slice(9),
+]
+
+const writerBashAsks = {
+  event: 'tool',
+  tool_id: writerBash,
+  tool_kind: 'execute',
+  title: CODING_BG_APPROVAL_COMMAND,
+  status: 'awaiting_approval',
+  args: { view: 'command', cmd: CODING_BG_APPROVAL_COMMAND, cwd: '/workspace' },
+  risk: { severity: 'low', reasons: [] },
+}
+const writerApproval = {
+  event: 'approval',
+  hitl_id: CODING_HITL,
+  tool_id: writerBash,
+  status: 'pending',
+  options: [
+    { id: 'allow', name: 'Allow', kind: 'allow_once' },
+    { id: 'reject', name: 'Reject', kind: 'reject_once' },
+  ],
+  scopes: ['once'],
+  asked_by: writerAsker,
+}
+
+/**
+ * `coding-background-carried`'s turn: as `coding-background`'s, but the writer asks to run its Bash while the turn
+ * still runs (the request is the turn's: `hitl_frame_sse` on the turn's task), and the agent answers with it still
+ * pending, so the phase carries it (contract revision 2: the phase is seeded with the owners of carried questions).
+ */
+export const codingBackgroundCarried: MockFrame[] = [
+  ...codingBackground.slice(0, 4),
+  { data: childEvent(4, CODING_BG_WRITER, writerBashAsks), delayMs: 40 },
+  { data: childEvent(5, CODING_BG_WRITER, writerApproval) },
+  {
+    data: subagentEvent(6, {
+      ...writerFacts,
+      state: 'requires_action',
+      tool_calls: 1,
+      prompt: CODING_BG_WRITER_TASK,
+    }),
+  },
+  {
+    data: {
+      statusUpdate: {
+        taskId: CODING_TASK,
+        contextId: CODING_SESSION,
+        status: {
+          state: 'TASK_STATE_INPUT_REQUIRED',
+          message: {
+            contextId: CODING_SESSION,
+            taskId: CODING_TASK,
+            role: 'ROLE_AGENT',
+            parts: [
+              dataPart({
+                type: 'hitl',
+                id: CODING_HITL,
+                kind: 'tool_approval',
+                task_id: CODING_TASK,
+                context_id: CODING_SESSION,
+                question: {
+                  kind: 'acp_tool_permission',
+                  tool_name: CODING_BG_APPROVAL_COMMAND,
+                  action: { type: 'command', command: CODING_BG_APPROVAL_COMMAND },
+                  subagent: writerAsker,
+                },
+              }),
+            ],
+          },
+          timestamp: CODING_TS,
+        },
+      },
+    },
+  },
+  {
+    data: codingEvent(7, { event: 'message', text: CODING_BG_REPLY }, CODING_BG_REPLY),
+    delayMs: 60,
+  },
+  { data: codingEvent(8, { event: 'message', text: CODING_BG_REPLY, final: true }) },
+  backgroundNamed(),
+  codingCompleted(CODING_BG_REPLY, { background_task_id: CODING_BG_TASK }),
+]
+
+/**
+ * `coding-background-carried`'s phase: the mapper's work and the agent's first cycle, then the writer waits on the
+ * question it carried from the turn. The phase never sends that request again (its card is the turn's, the request's
+ * `execution.task_id` null): it holds until it is answered, `codingBackgroundApprovalSettled` going on from there, and
+ * the writer reports.
+ */
+export const CODING_BACKGROUND_CARRIED_PHASE: BackgroundFrame[] = [
+  ...CODING_BACKGROUND_PHASE.slice(0, 7),
+  {
+    of: CODING_BG_WRITER,
+    hold: true,
+    awaits: CODING_HITL,
+    data: bgSubagent({ ...writerFacts, state: 'requires_action', tool_calls: 2 }),
+  },
+  ...CODING_BACKGROUND_PHASE.slice(9),
+]
+
+/** What `coding-carried`'s turn answers while the writer it carried on reports. */
+export const CODING_CARRIED_REPLY =
+  'The migration agent from before is still on it. It just reported: the migration and its tests are in.'
+
+/**
+ * `coding-carried`: a message sent while `coding-background`'s writer still works takes the session over; this turn
+ * carries the writer on (the same id, its facts again, `started_at` this turn's), which reads one more file, reports and
+ * ends, and the turn answers. Its saved reply lists the writer too: the page shows it under the turn that started it.
+ */
+const codingCarried: MockFrame[] = [
+  { data: subagentEvent(1, { ...writerFacts, state: 'running', tool_calls: 1 }), delayMs: 40 },
+  {
+    data: childEvent(2, CODING_BG_WRITER, {
+      event: 'tool',
+      tool_id: `${CODING_BG_WRITER}:call-3`,
+      tool_kind: 'read',
+      title: 'Read migrations/README.md',
+      status: 'completed',
+      locations: [{ path: '/workspace/migrations/README.md' }],
+    }),
+    delayMs: 60,
+  },
+  {
+    data: subagentEvent(3, {
+      ...writerFacts,
+      state: 'idle',
+      stop_reason: 'end_turn',
+      ended_at: codingTsAfter(9_000),
+      tool_calls: 3,
+      report: CODING_BG_WRITER_REPORT,
+    }),
+    delayMs: 60,
+  },
+  {
+    data: codingEvent(4, { event: 'message', text: CODING_CARRIED_REPLY }, CODING_CARRIED_REPLY),
+    delayMs: 40,
+  },
+  { data: codingEvent(5, { event: 'message', text: CODING_CARRIED_REPLY, final: true }) },
+  codingCompleted(CODING_CARRIED_REPLY),
+]
+
+/**
+ * What the approval phase sends once its request is answered (`status`, the request's): allowed, the Bash runs and the
+ * writer goes on; declined, the call is rejected and the writer goes on without it.
+ */
+export function codingBackgroundApprovalSettled(status: string): BackgroundFrame[] {
+  if (status !== 'resolved' && status !== 'rejected') return []
+  const allowed = status === 'resolved'
+  const call = (body: Record<string, unknown>) =>
+    bgChild(CODING_BG_WRITER, { event: 'tool', tool_id: writerBash, ...body })
+  return [
+    {
+      of: CODING_BG_WRITER,
+      data: bgChild(CODING_BG_WRITER, {
+        event: 'approval',
+        hitl_id: CODING_HITL,
+        tool_id: writerBash,
+        status: allowed ? 'approved' : 'rejected',
+        chosen: allowed ? 'allow' : 'reject',
+        asked_by: writerAsker,
+      }),
+      delayMs: 40,
+    },
+    { of: CODING_BG_WRITER, data: bgSubagent({ ...writerFacts, state: 'running', tool_calls: 2 }) },
+    ...(allowed
+      ? [
+          { of: CODING_BG_WRITER, data: call({ status: 'in_progress' }), delayMs: 40 },
+          { of: CODING_BG_WRITER, data: call({ status: 'completed' }), delayMs: 300 },
+        ]
+      : [{ of: CODING_BG_WRITER, data: call({ status: 'rejected' }), delayMs: 40 }]),
+  ]
+}
+
+/** A subagent stopped (`session/cancel` naming it): idle, `cancelled` (background_cancel.json). */
+export const codingBackgroundStopped = (id: string): MockFrame | null => {
+  const facts = id === CODING_BG_MAPPER ? mapperFacts : id === CODING_BG_WRITER ? writerFacts : null
+  return facts
+    ? {
+        data: bgSubagent({
+          ...facts,
+          state: 'idle',
+          stop_reason: 'cancelled',
+          ended_at: CODING_TS,
+        }),
+      }
+    : null
+}
+
+/** The agent's own cycle reporting what was stopped (Claude Code runs one after a cancelled subagent). */
+export const codingBackgroundStopNote = (titles: readonly string[]): MockFrame => {
+  const text = `Stopped ${titles.join(' and ')} as asked.`
+  return { data: bgEvent({ event: 'message', text }, text), delayMs: 60 }
+}
+
+/** The phase's terminal frame: `completed`, `metadata.background_ended.reason` saying why it ended. */
+export const codingBackgroundEnded = (reason: string): MockFrame => ({
+  data: {
+    statusUpdate: {
+      taskId: CODING_BG_TASK,
+      contextId: CODING_SESSION,
+      status: { state: 'TASK_STATE_COMPLETED', timestamp: CODING_TS },
+      metadata: { background_ended: { reason } },
+    },
+  },
+})
+
+/**
+ * What a `coding-subagents` turn sends once its approval is answered (`status`, the request's): allowed, the call runs
+ * and the scout goes on; declined, the call is rejected and the scout goes on without it. Frames 15 to 18.
+ */
+export function codingSubagentApprovalSettled(status: string): MockFrame[] {
+  if (status !== 'resolved' && status !== 'rejected') return []
+  const allowed = status === 'resolved'
+  const settled = (seq: number, body: Record<string, unknown>) =>
+    childEvent(seq, CODING_SCOUT, { event: 'tool', tool_id: unameCall, ...body })
+  return [
+    {
+      data: childEvent(15, CODING_SCOUT, {
+        event: 'approval',
+        hitl_id: CODING_HITL,
+        tool_id: unameCall,
+        status: allowed ? 'approved' : 'rejected',
+        chosen: allowed ? 'allow' : 'reject',
+        asked_by: { id: CODING_SCOUT, title: CODING_SCOUT_TITLE },
+      }),
+      delayMs: 40,
+    },
+    ...(allowed
+      ? [
+          { data: settled(16, { status: 'in_progress' }), delayMs: 40 },
+          { data: settled(17, { status: 'completed' }), delayMs: 150 },
+        ]
+      : [{ data: settled(16, { status: 'rejected' }), delayMs: 40 }]),
+    { data: subagentEvent(18, { ...scoutFacts, state: 'running', tool_calls: 2 }) },
+  ]
+}
 
 /** `AcpError::ConnectionClosed`'s words (acp-client error.rs), which events.rs `error_code` calls `connection_lost`. */
 export const CODING_CONNECTION_LOST_TEXT = 'acp connection closed'
@@ -847,6 +1740,12 @@ export const CHAT_SCENARIOS: Record<ChatScenario, MockFrame[]> = {
   // ── Coding sessions: the chat store fills the placeholders and opens `coding-plain` with the sandbox frame when the
   // session's sandbox isn't running. A turn that cannot start waits for its sandbox first, so it always does.
   'coding-plain': codingPlain,
+  'coding-subagents': codingSubagents,
+  'coding-background': codingBackground,
+  // The same turn; its phase is `CODING_BACKGROUND_APPROVAL_PHASE` (chatStore.ts picks it by scenario).
+  'coding-background-approval': codingBackground,
+  'coding-background-carried': codingBackgroundCarried,
+  'coding-carried': codingCarried,
   'coding-fails-midway': codingFailsMidway,
   'coding-session-limit': [
     codingSandboxFrame,

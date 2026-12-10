@@ -2,7 +2,8 @@
  * History pages + the live registry turn → the turns the transcript renders (plan §5, EN14).
  *
  *   pages (newest first, from useInfiniteQuery) ─► dedupe by id ─► sort by time ─► group
- *     each user row opens a turn; assistant rows attach to the turn before them;
+ *     each user row opens a turn (one sent while a turn worked, steered, joins that turn);
+ *     assistant rows attach to the turn before them;
  *     rows before the first user row (a page that starts mid-turn) form a boundary turn;
  *     requests attach to the turn whose user row is the latest one at or before them.
  *   live turn ─► attached to its user row once history has it (a resume: to the last turn from that row on,
@@ -10,6 +11,8 @@
  *     its saved reply (persisted wins; a routed or coding turn once the registry forgets it); otherwise appended as
  *     a pending turn.
  */
+import { cycleTag, type CycleTag } from './coding/background'
+import { codingAgentOf } from './recorded'
 import { tuning } from './tuning'
 import type { ChatMessage, HitlDto, MessagesPage } from './types'
 
@@ -37,6 +40,13 @@ export interface DisplayTurn<L extends LiveRef = LiveRef> {
   live?: L
   /** Orphan rows from before the oldest loaded user message ("Earlier messages"). */
   boundary?: true
+  /**
+   * A message a coding agent wrote on its own while its subagents worked (`coding/background.ts` `cycleTag`): a turn of
+   * its own, with no user row, whose one reply is that message. It is never another turn's reply.
+   */
+  cycle?: CycleTag
+  /** User rows sent while the turn worked (`metadata.coding_agent.steered`): part of it, never turns of their own. */
+  steered?: ChatMessage[]
 }
 
 /**
@@ -65,23 +75,38 @@ export function mergeTurns<L extends LiveRef>(
     .filter((m) => !requests.has(String(m.metadata?.hitl_request_id)))
     .sort(byTime)
   const turns: DisplayTurn<L>[] = []
+  /** The turn a reply joins: the latest one that isn't an agent's own message. */
+  let home: DisplayTurn<L> | undefined
   for (const m of rows) {
-    if (m.role === 'user') turns.push({ key: m.id, user: m, replies: [], requests: [] })
-    else if (turns.length) turns[turns.length - 1].replies.push(m)
-    else
-      turns.push({
-        key: `boundary-${m.id}`,
-        user: null,
-        replies: [m],
-        requests: [],
-        boundary: true,
-      })
+    const cycle = cycleTag(m)
+    if (cycle) {
+      turns.push({ key: `cycle-${m.id}`, user: null, replies: [m], requests: [], cycle })
+      continue
+    }
+    if (m.role === 'user' && codingAgentOf(m.metadata)?.steered) {
+      // Never a turn of its own: on a page that starts mid-turn, it joins the "Earlier messages" turn.
+      if (!home) {
+        home = { key: `boundary-${m.id}`, user: null, replies: [], requests: [], boundary: true }
+        turns.push(home)
+      }
+      ;(home.steered ??= []).push(m)
+      continue
+    }
+    if (m.role === 'user') {
+      home = { key: m.id, user: m, replies: [], requests: [] }
+      turns.push(home)
+    } else if (home) home.replies.push(m)
+    else {
+      home = { key: `boundary-${m.id}`, user: null, replies: [m], requests: [], boundary: true }
+      turns.push(home)
+    }
   }
   const reqs = [...requests.values()].sort((a, b) => at(a.created_at) - at(b.created_at))
   for (const r of reqs) {
     let target: DisplayTurn<L> | undefined
     for (const t of turns) if (t.user && at(t.user.timestamp) <= at(r.created_at)) target = t
-    ;(target ?? turns[turns.length - 1])?.requests.push(r)
+    // Never an agent's own message: its turn shows no requests.
+    ;(target ?? turns.findLast((t) => !t.cycle))?.requests.push(r)
   }
   if (!live) return turns
   const own = ownTurn(turns, live)
@@ -119,13 +144,14 @@ export const replySaved = (
  * saves each answer as a user row (router/hitl.rs resolve), which opens a turn, and what the continuation raises
  * or replies is saved after it (NAS-1540: on the row's own turn, a request it raised again showed twice).
  */
-export function ownTurn<T extends Pick<DisplayTurn, 'user'>>(
+export function ownTurn<T extends Pick<DisplayTurn, 'user' | 'cycle'>>(
   turns: readonly T[],
   live: LiveRef | undefined,
 ): T | undefined {
   const i = live?.userMessageId ? turns.findIndex((t) => t.user?.id === live.userMessageId) : -1
   if (i < 0) return undefined
-  return live?.resumedRequestId ? turns[turns.length - 1] : turns[i]
+  // A resume's is the person's newest turn: a message the agent wrote on its own after it is none of theirs.
+  return live?.resumedRequestId ? turns.findLast((t) => !t.cycle) : turns[i]
 }
 
 export type ReplyStatus = 'checking' | 'unconfirmed' | null
@@ -141,7 +167,8 @@ export function replyStatus(
   now: number,
   windowMs: number,
 ): ReplyStatus {
-  const last = turns[turns.length - 1]
+  // The person's newest turn: a message the agent wrote on its own after it is no reply to it.
+  const last = turns.findLast((t) => !t.cycle)
   if (!last?.user || last.live || last.replies.length) return null
   const { user } = last
   const after = last.requests.filter((r) => at(r.created_at) >= at(user.timestamp))

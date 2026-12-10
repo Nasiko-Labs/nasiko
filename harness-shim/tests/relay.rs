@@ -1,10 +1,12 @@
 //! In-process end-to-end tests of the shim against fake `sh` ACP children.
 
 use std::net::SocketAddr;
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use futures::{SinkExt, StreamExt};
 use harness_shim::server::{Config, run};
+use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
@@ -47,6 +49,7 @@ async fn start(script: &str, token: Option<&str>) -> Shim {
         argv: Some(vec!["sh".into(), "-c".into(), script.into()]),
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: "/workspace".into(),
+        reserved_ports: vec![],
         files: vec![],
         token: token.map(str::to_owned),
         workspace: None,
@@ -114,10 +117,12 @@ async fn health(addr: SocketAddr) -> serde_json::Value {
     health_on(TcpStream::connect(addr).await.unwrap()).await.1
 }
 
-async fn wait_for_buffered(addr: SocketAddr, want: u64) {
+/// Polls `/healthz` until its `field` is `want`.
+async fn wait_for_health(addr: SocketAddr, field: &str, want: impl Into<Value>) {
+    let want = want.into();
     let start = Instant::now();
-    while health(addr).await["buffered"] != want {
-        assert!(start.elapsed() < DEADLINE, "buffer never reached {want}");
+    while health(addr).await[field] != want {
+        assert!(start.elapsed() < DEADLINE, "{field} never reached {want}");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
@@ -125,7 +130,7 @@ async fn wait_for_buffered(addr: SocketAddr, want: u64) {
 #[tokio::test]
 async fn buffers_unsolicited_frames_in_order_and_relays_responses() {
     let shim = start(FAKE_ACP, None).await;
-    wait_for_buffered(shim.addr, 2).await;
+    wait_for_health(shim.addr, "buffered", 2).await;
     assert_eq!(health(shim.addr).await["attached"], false);
 
     let mut first = connect(shim.addr).await;
@@ -138,6 +143,8 @@ async fn buffers_unsolicited_frames_in_order_and_relays_responses() {
     let mut second = connect(shim.addr).await;
     assert_eq!(next_close(&mut first).await.code, CloseCode::Restart);
     send_text(&mut second, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#).await;
+    // `first` never answered the permission request, so `second` is given it again, first.
+    assert_eq!(next_text(&mut second).await, PERMISSION_REQUEST);
     assert!(next_text(&mut second).await.contains("\"seq\":2"));
     assert_eq!(health(shim.addr).await["attached"], true);
 }
@@ -270,6 +277,7 @@ async fn a_failed_workspace_clone_is_announced_in_the_first_turn_and_the_shim_st
         argv: Some(vec!["sh".into(), "-c".into(), FAKE_ACP.into()]),
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: "/workspace".into(),
+        reserved_ports: vec![],
         files: vec![],
         token: None,
         // `file` is not an allowed clone protocol outside the shim's own unit tests, so this
@@ -360,4 +368,195 @@ async fn a_restart_request_replaces_the_child_and_needs_the_bearer() {
     assert!(boot_b.contains("boot"), "{boot_b}");
     assert_ne!(boot_a, boot_b, "a new process");
     assert_eq!(health(shim.addr).await["child"], "running");
+}
+
+const READ_FILE_REQUEST: &str =
+    r#"{"jsonrpc":"2.0","id":2,"method":"fs/read_text_file","params":{"path":"/workspace/a"}}"#;
+const SECOND_PERMISSION_REQUEST: &str =
+    r#"{"jsonrpc":"2.0","id":"p3","method":"session/request_permission","params":{}}"#;
+/// What a scripted adapter prints once its trigger file exists.
+const LATE: &str = r#"{"jsonrpc":"2.0","method":"session/update","params":{"late":true}}"#;
+/// Reports every line the adapter reads as a `test/received` notification carrying that line.
+const ECHO_LOOP: &str = r#"
+while IFS= read -r line; do
+  printf '{"jsonrpc":"2.0","method":"test/received","params":%s}\n' "$line"
+done
+"#;
+
+/// A fake adapter that prints `frames` at start, then [`LATE`] once `trigger` exists (if it
+/// appears within 10 s), and never answers: what reaches its stdin comes back through
+/// [`ECHO_LOOP`].
+fn scripted_acp(frames: &[&str], trigger: Option<&Path>) -> String {
+    let mut script: String = frames
+        .iter()
+        .map(|frame| format!("echo '{frame}'\n"))
+        .collect();
+    if let Some(trigger) = trigger {
+        // Bounded, so a failed test does not leave the subshell polling forever; nothing is
+        // printed when the wait runs out, so a run that slow fails in `queue_late_frame`.
+        let trigger = trigger.display();
+        script.push_str(&format!(
+            "(n=0; while [ ! -e '{trigger}' ] && [ $n -lt 500 ]; do sleep 0.02; n=$((n+1)); done\n [ -e '{trigger}' ] && echo '{LATE}') &\n",
+        ));
+    }
+    script.push_str(ECHO_LOOP);
+    script
+}
+
+/// The line the adapter reports it read, when `frame` is such a report.
+fn received(frame: &str) -> Option<Value> {
+    let frame: Value = serde_json::from_str(frame).ok()?;
+    (frame["method"] == "test/received").then(|| frame["params"].clone())
+}
+
+async fn next_texts(client: &mut Client, count: usize) -> Vec<String> {
+    let mut texts = Vec::with_capacity(count);
+    for _ in 0..count {
+        texts.push(next_text(client).await);
+    }
+    texts
+}
+
+/// Sends `line` from `client` and waits for the adapter to report reading it.
+async fn send_and_await_receipt(client: &mut Client, line: &str) {
+    send_text(client, line).await;
+    let sent: Value = serde_json::from_str(line).unwrap();
+    let echoed = next_text(client).await;
+    assert_eq!(received(&echoed), Some(sent), "{echoed}");
+}
+
+/// Closes `client` and waits until the shim has let go of it.
+async fn detach(addr: SocketAddr, mut client: Client) {
+    client.close(None).await.unwrap();
+    drop(client);
+    wait_for_health(addr, "attached", false).await;
+}
+
+/// Has the scripted adapter print [`LATE`] while no client is attached, so it is buffered. Fails
+/// with "buffered never reached 1" when the adapter's 10 s wait for the trigger ran out first.
+async fn queue_late_frame(addr: SocketAddr, trigger: &Path) {
+    std::fs::write(trigger, b"").unwrap();
+    wait_for_health(addr, "buffered", 1).await;
+}
+
+fn answer(id: Value) -> String {
+    json!({"jsonrpc": "2.0", "id": id, "result": {"outcome": {"outcome": "selected", "optionId": "allow"}}})
+        .to_string()
+}
+
+#[tokio::test]
+async fn an_unanswered_request_goes_first_to_the_next_client_and_its_answer_reaches_the_adapter() {
+    let dir = tempfile::tempdir().unwrap();
+    let trigger = dir.path().join("late");
+    let script = scripted_acp(&[PERMISSION_REQUEST, NOTIFICATION], Some(&trigger));
+    let shim = start(&script, None).await;
+
+    let mut first = connect(shim.addr).await;
+    assert_eq!(
+        next_texts(&mut first, 2).await,
+        [PERMISSION_REQUEST, NOTIFICATION]
+    );
+    detach(shim.addr, first).await;
+    assert_eq!(health(shim.addr).await["unanswered"], 1);
+    queue_late_frame(shim.addr, &trigger).await;
+
+    let mut second = connect(shim.addr).await;
+    assert_eq!(
+        next_texts(&mut second, 2).await,
+        [PERMISSION_REQUEST, LATE],
+        "the request comes back ahead of the frame never delivered; the notification does not"
+    );
+    send_and_await_receipt(&mut second, &answer(json!("p1"))).await;
+    assert_eq!(health(shim.addr).await["unanswered"], 0);
+}
+
+#[tokio::test]
+async fn a_request_the_client_answered_is_not_given_to_the_next_one() {
+    let shim = start(&scripted_acp(&[PERMISSION_REQUEST], None), None).await;
+
+    let mut first = connect(shim.addr).await;
+    assert_eq!(next_text(&mut first).await, PERMISSION_REQUEST);
+    send_and_await_receipt(&mut first, &answer(json!("p1"))).await;
+    detach(shim.addr, first).await;
+    assert_eq!(health(shim.addr).await["unanswered"], 0);
+
+    let mut second = connect(shim.addr).await;
+    // The first frame the new client sees is the adapter reading its ping, not the request.
+    send_and_await_receipt(&mut second, r#"{"jsonrpc":"2.0","id":9,"method":"ping"}"#).await;
+}
+
+#[tokio::test]
+async fn unanswered_requests_are_given_again_in_their_original_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let trigger = dir.path().join("late");
+    let frames = [
+        PERMISSION_REQUEST,
+        NOTIFICATION,
+        READ_FILE_REQUEST,
+        NOTIFICATION,
+        SECOND_PERMISSION_REQUEST,
+    ];
+    let shim = start(&scripted_acp(&frames, Some(&trigger)), None).await;
+
+    let mut first = connect(shim.addr).await;
+    assert_eq!(next_texts(&mut first, frames.len()).await, frames);
+    detach(shim.addr, first).await;
+    assert_eq!(health(shim.addr).await["unanswered"], 3);
+    queue_late_frame(shim.addr, &trigger).await;
+
+    let mut second = connect(shim.addr).await;
+    assert_eq!(
+        next_texts(&mut second, 4).await,
+        [
+            PERMISSION_REQUEST,
+            READ_FILE_REQUEST,
+            SECOND_PERMISSION_REQUEST,
+            LATE
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_client_leaves_its_unanswered_requests_to_its_successor() {
+    let frames = [PERMISSION_REQUEST, NOTIFICATION, READ_FILE_REQUEST];
+    let shim = start(&scripted_acp(&frames, None), None).await;
+
+    let mut first = connect(shim.addr).await;
+    assert_eq!(next_texts(&mut first, frames.len()).await, frames);
+    let mut second = connect(shim.addr).await;
+    assert_eq!(next_close(&mut first).await.code, CloseCode::Restart);
+
+    assert_eq!(
+        next_texts(&mut second, 2).await,
+        [PERMISSION_REQUEST, READ_FILE_REQUEST]
+    );
+    // Nothing else was given again: the next frame is the adapter reading the answer.
+    send_and_await_receipt(&mut second, &answer(json!(2))).await;
+    assert_eq!(health(shim.addr).await["unanswered"], 1);
+}
+
+#[tokio::test]
+async fn string_and_numeric_ids_each_settle_their_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let trigger = dir.path().join("late");
+    let frames = [
+        PERMISSION_REQUEST,
+        READ_FILE_REQUEST,
+        SECOND_PERMISSION_REQUEST,
+    ];
+    let shim = start(&scripted_acp(&frames, Some(&trigger)), None).await;
+
+    let mut first = connect(shim.addr).await;
+    assert_eq!(next_texts(&mut first, frames.len()).await, frames);
+    send_and_await_receipt(&mut first, &answer(json!("p1"))).await;
+    send_and_await_receipt(&mut first, &answer(json!(2))).await;
+    detach(shim.addr, first).await;
+    assert_eq!(health(shim.addr).await["unanswered"], 1);
+    queue_late_frame(shim.addr, &trigger).await;
+
+    let mut second = connect(shim.addr).await;
+    assert_eq!(
+        next_texts(&mut second, 2).await,
+        [SECOND_PERMISSION_REQUEST, LATE]
+    );
 }

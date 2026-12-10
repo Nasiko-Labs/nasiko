@@ -5,11 +5,14 @@
 //! The session row is the `chat_sessions` row whose `session_id` is the A2A contextId; this
 //! module adds the harness read model ([`catalog`]), the row access the lifecycle needs
 //! ([`model`]), the credentials a sandbox carries ([`identity`]), the HTTP surface
-//! ([`routes`]), the start of a new session's sandbox ([`start`]) and the idle reaper
-//! ([`reaper`]). [`turn`] runs one turn on the sandbox, reusing the `coding` module's lease,
+//! ([`routes`]), the start of a new session's sandbox ([`start`]), the background phase a turn's
+//! subagents go on in after its answer ([`background`]) and its taking up again after its replica
+//! stopped or died ([`reattach`]), the idle reaper
+//! ([`reaper`]) and the app previews served on their own origins ([`preview`]). [`turn`] runs one turn on the sandbox, reusing the `coding` module's lease,
 //! permission and streaming pieces; this module also builds the sandbox spec and owns suspension.
 
 pub mod admission;
+pub mod background;
 pub mod catalog;
 pub mod delete;
 mod files;
@@ -23,9 +26,12 @@ pub mod model;
 pub mod modes;
 pub mod own_agent;
 pub mod pending;
+pub mod preview;
+pub(crate) mod process;
 pub mod profile;
 pub mod readiness;
 pub mod reaper;
+pub mod reattach;
 pub mod room;
 pub mod routes;
 pub mod scratch;
@@ -34,6 +40,7 @@ mod suspend;
 pub mod tasks;
 pub mod teardown;
 pub mod token;
+mod transcript;
 pub mod turn;
 
 pub use catalog::{Harness, HarnessCatalog, spec_for_session};

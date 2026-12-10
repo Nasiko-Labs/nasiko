@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::coding::proxy::CodingAgentKind;
+use crate::coding::proxy::{CodexPosture, CodingAgentKind};
 
 /// The env key that carries the profile's files to the shim (a JSON array of [`ProfileFile`]).
 /// The server's configure body moves it into the `files` block; an env-mode shim reads it from
@@ -265,7 +265,9 @@ fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
 }
 
 /// Codex: `~/.codex/config.toml` naming the router as a Responses-API provider authenticated
-/// from `OPENAI_API_KEY`. The HITL approval flags travel on the command line and win over it.
+/// from `OPENAI_API_KEY`, and, when the session asks before acting (`hitl`), Codex's web search off
+/// ([`CodexPosture`]). Codex's approvals are its mode, which the adapter switches per turn: Codex
+/// 0.172 refuses `approval_policy = "untrusted"` in a config file anyway.
 ///
 /// `CODEX_HOME` is deliberately not set: Codex defaults it to `$HOME/.codex`, and HOME is
 /// per-session in a harness agent, so the default is right wherever HOME points. The shim
@@ -283,6 +285,10 @@ fn codex(inputs: ProfileInputs<'_>) -> HarnessProfile {
     }
     if let Some(model) = model_for(&inputs) {
         content.push_str(&format!("model = {}\n", toml_string(&model)));
+    }
+    // Top-level, so before the provider's table.
+    if let Some(setting) = CodexPosture::for_session(inputs.hitl).config() {
+        content.push_str(setting);
     }
     if let Some(base_url) = base_url {
         content.push_str(&format!(
@@ -444,8 +450,26 @@ mod tests {
         assert_eq!(file.mode, None);
         assert_eq!(
             file.content,
-            "model_provider = \"nasiko\"\nmodel = \"gpt-5.4\"\n\n[model_providers.nasiko]\nname = \"Nasiko LLM router\"\nbase_url = \"https://cp.example/api/llm/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+            "model_provider = \"nasiko\"\nmodel = \"gpt-5.4\"\nweb_search = \"disabled\"\n\n[model_providers.nasiko]\nname = \"Nasiko LLM router\"\nbase_url = \"https://cp.example/api/llm/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
         );
+    }
+
+    #[test]
+    fn codex_searches_the_web_only_in_a_session_that_need_not_ask() {
+        let user = choice("openai", "gpt-5.4", ModelSource::Configured);
+        let content = |asks| {
+            render(inputs(CodingAgentKind::Codex, &user, &platform(), asks)).files[0]
+                .content
+                .clone()
+        };
+        // Top-level: before the provider's table, or TOML would read it as the provider's.
+        let asking = content(true);
+        let (top_level, _) = asking.split_once("[model_providers").unwrap();
+        assert!(
+            top_level.contains("\nweb_search = \"disabled\"\n"),
+            "{asking}"
+        );
+        assert!(!content(false).contains("web_search"));
     }
 
     #[test]
@@ -461,7 +485,10 @@ mod tests {
 
         inputs.kind = CodingAgentKind::Codex;
         let profile = render(inputs);
-        assert_eq!(profile.files[0].content, "model = \"gpt-4o\"\n");
+        assert_eq!(
+            profile.files[0].content,
+            "model = \"gpt-4o\"\nweb_search = \"disabled\"\n"
+        );
     }
 
     #[test]

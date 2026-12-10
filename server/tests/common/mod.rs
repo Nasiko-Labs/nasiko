@@ -28,14 +28,7 @@ fn s3_endpoint() -> String {
 
 /// Rate limits are counted in Redis, which every test server shares, so without this a test
 /// would start on whatever budget the tests before it spent (30 logins a minute, run-wide).
-///
-/// A test that points its server at another Redis (one that is down, to test that case) is left
-/// alone: its server does not count in the shared one, and there is nothing to connect to.
-async fn clear_rate_limits(state: &AppState) {
-    if state.config.redis_url != redis_url() {
-        return;
-    }
-    let redis = &state.redis;
+async fn clear_rate_limits(redis: &nasiko_redis::SharedRedis) {
     let mut connection = redis
         .connection()
         .await
@@ -804,7 +797,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state).await;
+        clear_rate_limits(&state.redis).await;
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -908,7 +901,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state).await;
+        clear_rate_limits(&state.redis).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
         }
@@ -1078,6 +1071,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
+        harness_runs: Default::default(),
         sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
         harness_sessions_enabled: true,
         build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
@@ -1134,6 +1128,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         ],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
+        preview_base_domain: None,
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,

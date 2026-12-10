@@ -10,9 +10,12 @@
 //! It runs **off** the ACP event loop — the connection spawns `decide` onto a
 //! task holding the responder (see `nasiko_acp_client`) — so the poll-until-
 //! resolved wait never stalls the turn's streamed updates, and the turn's lease
-//! heartbeat keeps the session alive meanwhile. The per-turn session token's TTL
-//! (an hour) bounds the wait: past it the agent's follow-up calls are refused
-//! anyway, so a still-pending request is auto-denied at [`MAX_WAIT`].
+//! heartbeat keeps the session alive meanwhile. A person gets at most [`MAX_WAIT`]
+//! to answer one request, within the turn's own deadline.
+//!
+//! A subagent's request (one on a subagent's session, ACP `subagents`) is asked about exactly as
+//! the turn's own is; its question names the subagent (`subagent: {id, title}`), and its call goes
+//! by the subagent's key (`subagents::tool_key`) on the stream and in the approval guard.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -30,15 +33,55 @@ use super::approval_guard::ApprovalGuard;
 use super::args;
 use super::events::{ApprovalSettled, ApprovalStatus, ApprovalWarning};
 use super::modes::gate::{AskPerson, AskReason};
+use super::subagents::{Asker, TurnSubagents, tool_key};
 use super::turn::CodingTurnEvent;
 
 /// How often a pending permission row is re-checked.
 const POLL_INTERVAL: Duration = Duration::from_secs(2);
-/// The longest one request waits before it is auto-denied — the per-turn session token's TTL
-/// (`sessions::identity::SESSION_TOKEN_TTL_SECS`, an hour). In practice the turn's own deadline
-/// (`AGENT_CALL_TIMEOUT_SECS`, 600 s by default) ends the turn, and the wait with it, long before
-/// this: a human has at most that long to answer. The cap bounds only a deadline set above it.
+/// The longest one request waits before it is auto-denied: an hour. An exec turn's own deadline
+/// (`AGENT_CALL_TIMEOUT_SECS`, 600 s by default) ends it, and the wait with it, sooner; a harness
+/// turn's (`HARNESS_TURN_TIMEOUT_SECS`) can run for hours, and its background phase has none, so
+/// this is what bounds a wait there. A request nobody answered in an hour is refused, and the
+/// agent may ask again.
 const MAX_WAIT: Duration = Duration::from_secs(3600);
+
+/// When the turn behind a permission wait ends, which ends the wait too: shown on each approval
+/// card as when it expires. Shared by the turn's delegate, which reads it, and the turn's driver,
+/// which marks the turn over when a background phase carries its connection on: a wait then has
+/// [`MAX_WAIT`] alone. Cloning shares it.
+#[derive(Clone, Debug)]
+pub struct TurnDeadline(Arc<std::sync::Mutex<Option<chrono::DateTime<chrono::Utc>>>>);
+
+impl TurnDeadline {
+    /// A turn that ends `timeout` from now.
+    pub fn after(timeout: Duration) -> Self {
+        let at = chrono::Utc::now()
+            + chrono::Duration::from_std(timeout).unwrap_or_else(|_| chrono::Duration::days(1));
+        Self(Arc::new(std::sync::Mutex::new(Some(at))))
+    }
+
+    /// The turn is over, and its connection goes on in a background phase.
+    pub fn turn_over(&self) {
+        *self.lock() = None;
+    }
+
+    /// When a wait that starts `now` ends unanswered: the turn's end, or [`MAX_WAIT`] from now
+    /// when that is sooner or the turn is over.
+    pub fn wait_ends_by(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        let cap = now
+            + chrono::Duration::from_std(MAX_WAIT).unwrap_or_else(|_| chrono::Duration::hours(1));
+        self.lock().map_or(cap, |turn_ends| turn_ends.min(cap))
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<chrono::DateTime<chrono::Utc>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
 
 /// Where a turn records that it is blocked on a human, so a restart or a resume can see the
 /// wait (`chat_sessions.pending_permission`). Implemented by the session layer, so this module
@@ -106,9 +149,33 @@ pub struct HitlPermissionDelegate {
     /// open when the turn ends.
     questions: Option<super::questions::TurnQuestions>,
     /// When the turn's own deadline ends a wait: shown on the approval card as its expiry.
-    turn_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    turn_deadline: Option<TurnDeadline>,
     /// What each card was shown with. A yes is held to it: see [`Self::approved`].
     approvals: Option<Arc<ApprovalGuard>>,
+    /// Which subagent a request came from, named on its question.
+    subagents: Option<TurnSubagents>,
+    /// Whether a request may be one an earlier connection already showed a card for, which is then
+    /// taken up again (`carried_cards`): a harness session's shim hands a request the agent still
+    /// waits on to the next connection.
+    takes_up_cards: bool,
+}
+
+/// A permission request, and the id its tool call goes by off the ACP wire: a subagent's is keyed
+/// with the subagent (`subagents::tool_key`), as the stream and the approval guard key it.
+struct Asked<'a> {
+    request: &'a RequestPermissionRequest,
+    tool_id: String,
+}
+
+impl<'a> Asked<'a> {
+    /// `request`, asked by `asker` (`None`: the turn's own session).
+    fn new(request: &'a RequestPermissionRequest, asker: Option<&Asker>) -> Self {
+        let tool_id = tool_key(
+            asker.map(|asker| asker.id.as_str()),
+            &request.tool_call.tool_call_id.0,
+        );
+        Self { request, tool_id }
+    }
 }
 
 impl HitlPermissionDelegate {
@@ -130,7 +197,22 @@ impl HitlPermissionDelegate {
             questions: None,
             turn_deadline: None,
             approvals: None,
+            subagents: None,
+            takes_up_cards: false,
         }
+    }
+
+    /// Take up again the card an earlier connection showed for a request the agent sends anew,
+    /// rather than ask a person twice (see `carried_cards`).
+    pub fn taking_up_earlier_cards(mut self) -> Self {
+        self.takes_up_cards = true;
+        self
+    }
+
+    /// Name the subagent behind a request on its question, as `subagents` knows it.
+    pub fn with_subagents(mut self, subagents: TurnSubagents) -> Self {
+        self.subagents = Some(subagents);
+        self
     }
 
     /// Hold each yes to the files its diff was shown for, as `approvals` knows them.
@@ -140,7 +222,7 @@ impl HitlPermissionDelegate {
     }
 
     /// Show `deadline`, the turn's end, as each approval's expiry.
-    pub fn with_turn_deadline(mut self, deadline: chrono::DateTime<chrono::Utc>) -> Self {
+    pub fn with_turn_deadline(mut self, deadline: TurnDeadline) -> Self {
         self.turn_deadline = Some(deadline);
         self
     }
@@ -171,20 +253,20 @@ impl HitlPermissionDelegate {
         request: &RequestPermissionRequest,
         why: Option<&AskReason>,
     ) -> Result<RequestPermissionResponse, HitlError> {
-        let question = permission_question(request, why);
-        let row = self
-            .store
-            .create(NewHitlRequest::coding_agent(
-                self.agent_id,
-                self.owner_user_id,
-                self.session_id.clone(),
-                tool_label(request),
-                question.clone(),
-            ))
-            .await?;
-        let id = row.id;
+        let asker = self
+            .subagents
+            .as_ref()
+            .and_then(|subagents| subagents.asker(&request.session_id));
+        let asked = Asked::new(request, asker.as_ref());
+        let (id, question) = match self.earlier_card(request, asker.as_ref()).await {
+            Some(card) => {
+                tracing::info!(hitl_id = %card.id, "coding HITL: a request asked on an earlier connection takes its card up again");
+                (card.id, card.question)
+            }
+            None => self.new_card(request, why, asker.as_ref()).await?,
+        };
         if let Some(questions) = &self.questions {
-            questions.record(id);
+            questions.record_wait(id, &request.session_id.0, &asked.tool_id);
         }
         tracing::info!(hitl_id = %id, agent_id = %self.agent_id, "coding HITL: awaiting human decision");
 
@@ -196,7 +278,7 @@ impl HitlPermissionDelegate {
             let _ = tx.send(CodingTurnEvent::AwaitingApproval {
                 hitl_id: id,
                 question: question.clone(),
-                expires_at: self.turn_deadline,
+                expires_at: self.wait_ends_by(),
             });
         }
 
@@ -211,7 +293,10 @@ impl HitlPermissionDelegate {
             sink.set_pending(id, &request.tool_call.tool_call_id.0)
                 .await;
         }
-        let decision = self.wait_for_decision(id, request).await;
+        let decision = self.wait_for_decision(id, &asked).await;
+        if let Some(questions) = &self.questions {
+            questions.wait_over(id);
+        }
         if let Some(guard) = guard {
             guard.finish().await;
         }
@@ -219,7 +304,7 @@ impl HitlPermissionDelegate {
         if let Some(tx) = &self.notice_tx {
             let _ = tx.send(CodingTurnEvent::ApprovalSettled(ApprovalSettled {
                 hitl_id: id,
-                tool_id: request.tool_call.tool_call_id.0.to_string(),
+                tool_id: asked.tool_id.clone(),
                 status: settled.status,
                 scope: settled.scope,
                 note: settled.note,
@@ -229,20 +314,71 @@ impl HitlPermissionDelegate {
         Ok(response)
     }
 
+    /// The card an earlier connection showed for `request`, taken up again, when this delegate
+    /// takes them up and there is one (`carried_cards`).
+    async fn earlier_card(
+        &self,
+        request: &RequestPermissionRequest,
+        asker: Option<&Asker>,
+    ) -> Option<nasiko_hitl::HitlRequest> {
+        if !self.takes_up_cards {
+            return None;
+        }
+        let card = super::carried_cards::find(
+            self.store.as_ref(),
+            &self.session_id,
+            self.owner_user_id,
+            asker.map(|asker| asker.id.as_str()),
+            &request.tool_call.tool_call_id.0,
+        )
+        .await?;
+        super::carried_cards::take_up(&card, self.approvals.as_deref());
+        Some(card)
+    }
+
+    /// A new card for `request`: its id and question.
+    async fn new_card(
+        &self,
+        request: &RequestPermissionRequest,
+        why: Option<&AskReason>,
+        asker: Option<&Asker>,
+    ) -> Result<(Uuid, serde_json::Value), HitlError> {
+        let mut question = permission_question(request, why);
+        name_asker(&mut question, asker);
+        let row = self
+            .store
+            .create(NewHitlRequest::coding_agent(
+                self.agent_id,
+                self.owner_user_id,
+                self.session_id.clone(),
+                tool_label(request),
+                question.clone(),
+            ))
+            .await?;
+        Ok((row.id, question))
+    }
+
+    /// When a wait that starts now ends unanswered, for its card.
+    fn wait_ends_by(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        let deadline = self.turn_deadline.as_ref()?;
+        Some(deadline.wait_ends_by(chrono::Utc::now()))
+    }
+
     /// Poll until the row leaves `pending`, or the cap elapses. The turn's lease heartbeat
     /// runs on its own task, so this wait never jeopardizes it.
     async fn wait_for_decision(
         &self,
         id: Uuid,
-        request: &RequestPermissionRequest,
+        asked: &Asked<'_>,
     ) -> Result<(RequestPermissionResponse, Settlement), HitlError> {
+        let request = asked.request;
         let deadline = tokio::time::Instant::now() + MAX_WAIT;
         loop {
             let row = self.store.get(id).await?;
             let answer = row.as_ref().and_then(|r| r.human_response.as_ref());
             match row.as_ref().map(|r| r.status) {
                 Some(HitlStatus::Resolved) => {
-                    return Ok(self.approved(request, answer).await);
+                    return Ok(self.approved(asked, answer).await);
                 }
                 // Any other terminal status (rejected/expired/canceled) is a denial.
                 Some(HitlStatus::Rejected) => {
@@ -292,14 +428,14 @@ impl HitlPermissionDelegate {
     /// A person said yes: see [`answer_yes`].
     async fn approved(
         &self,
-        request: &RequestPermissionRequest,
+        asked: &Asked<'_>,
         answer: Option<&serde_json::Value>,
     ) -> (RequestPermissionResponse, Settlement) {
-        let (response, settlement) = answer_yes(self.approvals.as_deref(), request, answer).await;
+        let (response, settlement) = answer_yes(self.approvals.as_deref(), asked, answer).await;
         if !settlement.warnings.is_empty() {
             tracing::warn!(
                 agent_id = %self.agent_id, session_id = %self.session_id,
-                tool_id = %request.tool_call.tool_call_id.0,
+                tool_id = %asked.tool_id,
                 "coding HITL: a file changed after its approval card was shown; the approval was not applied"
             );
         }
@@ -314,25 +450,24 @@ impl HitlPermissionDelegate {
 /// (see [`ApprovalGuard`]); without a guard nothing is held to anything.
 async fn answer_yes(
     approvals: Option<&ApprovalGuard>,
-    request: &RequestPermissionRequest,
+    asked: &Asked<'_>,
     answer: Option<&serde_json::Value>,
 ) -> (RequestPermissionResponse, Settlement) {
-    let tool_id = request.tool_call.tool_call_id.0.to_string();
     let changed = match approvals {
         Some(approvals) => {
-            let changed = approvals.changed_since_shown(&tool_id).await;
-            approvals.forget(&tool_id);
+            let changed = approvals.changed_since_shown(&asked.tool_id).await;
+            approvals.forget(&asked.tool_id);
             changed
         }
         None => Vec::new(),
     };
     if changed.is_empty() {
         return (
-            approve(request),
+            approve(asked.request),
             Settlement::answered(ApprovalStatus::Approved, answer),
         );
     }
-    (deny(request), Settlement::not_applied(&changed))
+    (deny(asked.request), Settlement::not_applied(&changed))
 }
 
 #[async_trait]
@@ -463,6 +598,14 @@ fn permission_question(
     question
 }
 
+/// Name `asker`, the subagent behind the request, on its question (`subagent: {id, title}`): the
+/// stored request, the card and the stream all read it from there.
+fn name_asker(question: &mut serde_json::Value, asker: Option<&Asker>) {
+    if let (Some(asker), Some(fields)) = (asker, question.as_object_mut()) {
+        fields.insert("subagent".to_owned(), serde_json::json!(asker));
+    }
+}
+
 /// Keys of the ACP tool call that identify and classify it; clients and the stream match on them,
 /// so they are never masked.
 const TOOL_CALL_IDENTITY: [&str; 3] = ["toolCallId", "kind", "status"];
@@ -577,7 +720,30 @@ fn deny(request: &RequestPermissionRequest) -> RequestPermissionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nasiko_acp_client::sdk::schema::v1::{ToolCallUpdate, ToolCallUpdateFields};
+
+    #[test]
+    fn a_card_expires_at_the_turns_end_or_the_waits_cap_and_after_the_turn_at_the_cap() {
+        let now = chrono::Utc::now();
+        let cap = now + chrono::Duration::hours(1);
+        let short = TurnDeadline::after(Duration::from_secs(600));
+        assert!(
+            short.wait_ends_by(now) < cap,
+            "an exec turn's end comes first"
+        );
+        let long = TurnDeadline::after(Duration::from_secs(8 * 3600));
+        assert_eq!(
+            long.wait_ends_by(now),
+            cap,
+            "a long harness turn: the wait's own cap"
+        );
+        short.turn_over();
+        assert_eq!(
+            short.wait_ends_by(now),
+            cap,
+            "in a background phase the turn's end bounds nothing"
+        );
+    }
+    use nasiko_acp_client::sdk::v1::schema::{ToolCallUpdate, ToolCallUpdateFields};
     use nasiko_acp_client::{PermissionOption, PermissionOptionKind, RequestPermissionOutcome};
 
     fn request(title: Option<&str>, options: Vec<PermissionOption>) -> RequestPermissionRequest {
@@ -760,7 +926,7 @@ mod tests {
 
     /// A request whose input, diff, output and title all carry secrets.
     fn secret_request(execute: bool) -> RequestPermissionRequest {
-        use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallContent, ToolCallStatus, ToolKind};
+        use nasiko_acp_client::sdk::v1::schema::{Diff, ToolCallContent, ToolCallStatus, ToolKind};
         let mut fields = ToolCallUpdateFields::default();
         fields.title = Some(CURL.to_owned());
         fields.kind = Some(if execute {
@@ -838,7 +1004,7 @@ mod tests {
 
     /// A write of `bytes` of text, that the agent also gave as its raw input.
     fn huge_write_request(bytes: usize) -> RequestPermissionRequest {
-        use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallContent, ToolKind};
+        use nasiko_acp_client::sdk::v1::schema::{Diff, ToolCallContent, ToolKind};
         let text = "w".repeat(bytes);
         let mut fields = ToolCallUpdateFields::default();
         fields.title = Some("Write /w/big.txt".to_owned());
@@ -914,7 +1080,8 @@ mod tests {
         async fn an_unchanged_file_lets_the_yes_through() {
             let files = Arc::new(Files::default());
             let guard = guard_over(&files);
-            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            let (response, settlement) =
+                answer_yes(Some(&guard), &Asked::new(&edit_request(), None), None).await;
             assert_eq!(chosen(response), "once");
             assert_eq!(settlement.status, ApprovalStatus::Approved);
             assert!(settlement.warnings.is_empty());
@@ -925,7 +1092,8 @@ mod tests {
             let files = Arc::new(Files::default());
             let guard = guard_over(&files);
             files.set("a.rs", FileRead::Text("two".into()));
-            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            let (response, settlement) =
+                answer_yes(Some(&guard), &Asked::new(&edit_request(), None), None).await;
             assert_eq!(chosen(response), "no", "the agent is told no");
             assert_eq!(settlement.status, ApprovalStatus::Rejected);
             assert_eq!(settlement.warnings.len(), 1);
@@ -939,7 +1107,8 @@ mod tests {
             let files = Arc::new(Files::default());
             let guard = guard_over(&files);
             files.set("a.rs", FileRead::Missing);
-            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            let (response, settlement) =
+                answer_yes(Some(&guard), &Asked::new(&edit_request(), None), None).await;
             assert_eq!(chosen(response), "no");
             assert_eq!(settlement.status, ApprovalStatus::Rejected);
         }
@@ -949,7 +1118,8 @@ mod tests {
             let files = Arc::new(Files::default());
             let guard = guard_over(&files);
             files.set("a.rs", FileRead::Unreadable);
-            let (response, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            let (response, settlement) =
+                answer_yes(Some(&guard), &Asked::new(&edit_request(), None), None).await;
             assert_eq!(
                 chosen(response),
                 "once",
@@ -961,7 +1131,8 @@ mod tests {
         #[tokio::test]
         async fn with_no_guard_the_yes_goes_through_as_it_always_did() {
             let answer = serde_json::json!({"scope": "once", "note": "ok"});
-            let (response, settlement) = answer_yes(None, &edit_request(), Some(&answer)).await;
+            let (response, settlement) =
+                answer_yes(None, &Asked::new(&edit_request(), None), Some(&answer)).await;
             assert_eq!(chosen(response), "once");
             assert_eq!(settlement.scope.as_deref(), Some("once"));
         }
@@ -971,7 +1142,8 @@ mod tests {
             let files = Arc::new(Files::default());
             let guard = guard_over(&files);
             files.set("a.rs", FileRead::Text("two".into()));
-            let (_, settlement) = answer_yes(Some(&guard), &edit_request(), None).await;
+            let (_, settlement) =
+                answer_yes(Some(&guard), &Asked::new(&edit_request(), None), None).await;
             let settled = ApprovalSettled {
                 hitl_id: Uuid::from_u128(5),
                 tool_id: "call_1".into(),
@@ -1042,7 +1214,7 @@ mod tests {
 
     #[test]
     fn a_question_with_nothing_secret_is_unchanged() {
-        use nasiko_acp_client::sdk::schema::v1::{Diff, ToolCallContent, ToolCallStatus, ToolKind};
+        use nasiko_acp_client::sdk::v1::schema::{Diff, ToolCallContent, ToolCallStatus, ToolKind};
         let mut fields = ToolCallUpdateFields::default();
         fields.title = Some("Edit /workspace/a.rs".to_owned());
         fields.kind = Some(ToolKind::Edit);
@@ -1068,6 +1240,51 @@ mod tests {
                 "options": req.options,
             })
         );
+    }
+
+    #[test]
+    fn a_subagents_request_is_named_on_its_question_and_keyed_with_it() {
+        let subagents = TurnSubagents::default();
+        subagents.set_root(&nasiko_acp_client::SessionId::new("root"));
+        let announced = serde_json::from_value(serde_json::json!({
+            "sessionId": "agent-1", "title": "Find the router"
+        }))
+        .unwrap();
+        subagents.learn(&announced);
+        let mut fields = ToolCallUpdateFields::default();
+        fields.title = Some("Edit a.rs".to_owned());
+        let from_child = RequestPermissionRequest::new(
+            "agent-1".to_owned(),
+            ToolCallUpdate::new("call_1".to_owned(), fields),
+            vec![opt("once", PermissionOptionKind::AllowOnce)],
+        );
+        let asker = subagents.asker(&from_child.session_id);
+        let mut question = permission_question(&from_child, None);
+        name_asker(&mut question, asker.as_ref());
+        assert_eq!(
+            question["subagent"],
+            serde_json::json!({ "id": "agent-1", "title": "Find the router" })
+        );
+        assert_eq!(
+            question["tool_call"]["toolCallId"], "call_1",
+            "the agent's own id"
+        );
+        assert_eq!(
+            Asked::new(&from_child, asker.as_ref()).tool_id,
+            "agent-1:call_1"
+        );
+        assert_eq!(
+            crate::coding::events::approval_tool_id(&question),
+            "agent-1:call_1",
+            "the stream keys the card's call as the delegate does"
+        );
+
+        let from_root = request(Some("Edit a.rs"), vec![]);
+        let root_asker = subagents.asker(&nasiko_acp_client::SessionId::new("root"));
+        let mut root_question = permission_question(&from_root, None);
+        name_asker(&mut root_question, root_asker.as_ref());
+        assert!(root_question.get("subagent").is_none());
+        assert_eq!(Asked::new(&from_root, None).tool_id, "call_1");
     }
 
     #[derive(Default)]

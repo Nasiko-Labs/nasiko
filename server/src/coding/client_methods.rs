@@ -13,14 +13,14 @@
 //! tool call that embeds the terminal; the decision that let a write or a command through goes on
 //! that tool call too, as `authorization` with `enforced: true`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use nasiko_acp_client::sdk::Error;
-use nasiko_acp_client::sdk::schema::v1::{
+use nasiko_acp_client::sdk::v1::schema::{
     CreateTerminalRequest, CreateTerminalResponse, KillTerminalRequest, KillTerminalResponse,
     ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
     TerminalExitStatus, TerminalOutputRequest, TerminalOutputResponse, WaitForTerminalExitRequest,
@@ -72,30 +72,73 @@ struct Judged {
 /// turn of the session from running a command.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The terminals a turn's agent has opened and not released. Shared by the turn's client methods,
-/// which record them, and its driver, which releases what is left when the turn ends: nothing
-/// answers the agent's requests after that, so no one else would.
+/// The terminals a turn's agent has opened and not released, each with the ACP session that opened
+/// it (the turn's own, or a subagent's). Shared by the turn's client methods, which record them,
+/// and its driver, which releases what is left when the turn ends: nothing answers the agent's
+/// requests after that, so no one else would. A subagent still at work after the turn's answer
+/// keeps its terminals until the turn's background phase ends.
 #[derive(Clone, Default)]
-pub struct TurnTerminals(Arc<Mutex<HashSet<String>>>);
+pub struct TurnTerminals(Arc<Mutex<HashMap<String, String>>>);
 
 impl TurnTerminals {
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, String>> {
         self.0.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn opened(&self, id: &str) {
-        self.lock().insert(id.to_owned());
+    fn opened(&self, id: &str, by_session: &str) {
+        self.lock().insert(id.to_owned(), by_session.to_owned());
+    }
+
+    /// Track a terminal `by_session` opened on an earlier connection (a background phase left it
+    /// to that subagent, still at work), as if it had been opened on this one: it is released with
+    /// the others, unless its subagent is still at work then.
+    pub fn adopt(&self, id: &str, by_session: &str) {
+        self.opened(id, by_session);
     }
 
     fn released(&self, id: &str) {
         self.lock().remove(id);
     }
 
+    /// The terminals still open, by id, each with the session that opened it: what a background
+    /// phase that ends with a subagent still at work records it kept, for the next connection to
+    /// take over.
+    pub fn open(&self) -> Vec<(String, String)> {
+        let mut open: Vec<(String, String)> = self
+            .lock()
+            .iter()
+            .map(|(id, session)| (id.clone(), session.clone()))
+            .collect();
+        open.sort();
+        open
+    }
+
     /// Release every terminal still open through `commands`, stopping any command still running,
     /// within [`RELEASE_TIMEOUT`]. Best effort: the turn is over either way. Returns how many were
     /// released.
     pub async fn release_all(&self, commands: &dyn SessionCommands) -> usize {
-        let open: Vec<String> = self.lock().drain().collect();
+        self.release_all_except(commands, &HashSet::new()).await
+    }
+
+    /// [`release_all`](Self::release_all) but the terminals the sessions in `carried` opened
+    /// (subagents still at work), which stay recorded.
+    pub async fn release_all_except(
+        &self,
+        commands: &dyn SessionCommands,
+        carried: &HashSet<String>,
+    ) -> usize {
+        let open: Vec<String> = {
+            let mut recorded = self.lock();
+            let settled: Vec<String> = recorded
+                .iter()
+                .filter(|(_, session)| !carried.contains(*session))
+                .map(|(id, _)| id.clone())
+                .collect();
+            for id in &settled {
+                recorded.remove(id);
+            }
+            settled
+        };
         if open.is_empty() {
             return 0;
         }
@@ -165,7 +208,8 @@ impl NasikoClientMethods {
         approved: impl FnOnce(&GateSpec) -> bool,
     ) -> Option<Judged> {
         let gate = self.gate.as_ref()?;
-        let (allowed, decided_by) = match decide(gate.mode, action, scope_of(paths, &gate.roots)) {
+        let mode = gate.mode.get();
+        let (allowed, decided_by) = match decide(mode, action, scope_of(paths, &gate.roots)) {
             Verdict::Allow => (true, "mode_gate"),
             Verdict::Deny => (false, "mode_gate"),
             Verdict::Ask => {
@@ -180,7 +224,7 @@ impl NasikoClientMethods {
             allowed,
             authorization: Authorization {
                 decision: if allowed { "allow" } else { "deny" },
-                mode: gate.mode.to_string(),
+                mode: mode.to_string(),
                 decided_by,
                 enforced: true,
             },
@@ -209,11 +253,11 @@ impl NasikoClientMethods {
         let Some(gate) = self.gate.as_ref() else {
             return Error::new(MODE_REFUSED, format!("{action} is not allowed"));
         };
-        let message = match decide(gate.mode, action, PathScope::NoPaths) {
-            Verdict::Deny => format!("{} mode does not allow {action}", gate.mode),
+        let mode = gate.mode.get();
+        let message = match decide(mode, action, PathScope::NoPaths) {
+            Verdict::Deny => format!("{mode} mode does not allow {action}"),
             _ => format!(
-                "{} mode needs a person's approval for {action}; ask for permission first",
-                gate.mode
+                "{mode} mode needs a person's approval for {action}; ask for permission first"
             ),
         };
         Error::new(MODE_REFUSED, message)
@@ -251,6 +295,61 @@ impl NasikoClientMethods {
     }
 }
 
+impl NasikoClientMethods {
+    /// Judge `req` by the session's mode and, allowed, start it, keyed on the agent's request
+    /// `once_key` when known.
+    async fn start_terminal(
+        &self,
+        req: CreateTerminalRequest,
+        once_key: Option<String>,
+    ) -> Result<CreateTerminalResponse, Error> {
+        let cwd: Vec<PathBuf> = req.cwd.iter().cloned().collect();
+        // The approved line is what the person saw: an agent's shell string as sent, or the
+        // command and its arguments quoted, so two different argument lists never compare equal.
+        let line = if req.args.is_empty() {
+            req.command.clone()
+        } else {
+            command_line(&req.command, &req.args)
+        };
+        let env: Vec<(String, String)> = req
+            .env
+            .iter()
+            .map(|v| (v.name.clone(), v.value.clone()))
+            .collect();
+        // An approval covers the command where and how the person was shown it would run, so the
+        // same line in another folder or with other variables is not approved by it.
+        let run = CommandRun {
+            line: &line,
+            cwd: req.cwd.as_deref(),
+            env: &env,
+        };
+        let judged = self.judge(Action::Execute, &cwd, |gate| {
+            gate.approvals.take_command(&run, &gate.roots)
+        });
+        if let Some(Judged { allowed: false, .. }) = judged {
+            return Err(self.refused(Action::Execute));
+        }
+        let spec = TerminalSpec {
+            command: req.command.clone(),
+            args: req.args.clone(),
+            env,
+            cwd: req.cwd.as_ref().map(|c| c.display().to_string()),
+            output_byte_limit: req.output_byte_limit,
+            once_key,
+        };
+        let terminal_id = self.commands.create_terminal(&spec).await.map_err(failed)?;
+        self.terminals.opened(&terminal_id, &req.session_id.0);
+        let mut block = TerminalBlock::new(terminal_id.clone());
+        block.command = Some(command_line(&spec.command, &spec.args));
+        block.cwd.clone_from(&spec.cwd);
+        self.report(CodingTurnEvent::Terminal {
+            block,
+            authorization: judged.map(|j| j.authorization),
+        });
+        Ok(CreateTerminalResponse::new(terminal_id))
+    }
+}
+
 #[async_trait]
 impl ClientMethods for NasikoClientMethods {
     async fn read_text_file(
@@ -262,7 +361,9 @@ impl ClientMethods for NasikoClientMethods {
             FileRead::Text(text) => {
                 Ok(ReadTextFileResponse::new(lines(&text, req.line, req.limit)))
             }
-            FileRead::Missing => Err(Error::resource_not_found(Some(path))),
+            FileRead::Missing => {
+                Err(agent_client_protocol::v1::schema::Error::resource_not_found(Some(path)).into())
+            }
             FileRead::Unreadable => Err(Error::new(
                 -32603,
                 format!("{path} can't be read (binary, too large or outside the workspace)"),
@@ -304,49 +405,22 @@ impl ClientMethods for NasikoClientMethods {
         &self,
         req: CreateTerminalRequest,
     ) -> Result<CreateTerminalResponse, Error> {
-        let cwd: Vec<PathBuf> = req.cwd.iter().cloned().collect();
-        // The approved line is what the person saw: an agent's shell string as sent, or the
-        // command and its arguments quoted, so two different argument lists never compare equal.
-        let line = if req.args.is_empty() {
-            req.command.clone()
-        } else {
-            command_line(&req.command, &req.args)
-        };
-        let env: Vec<(String, String)> = req
-            .env
-            .iter()
-            .map(|v| (v.name.clone(), v.value.clone()))
-            .collect();
-        // An approval covers the command where and how the person was shown it would run, so the
-        // same line in another folder or with other variables is not approved by it.
-        let run = CommandRun {
-            line: &line,
-            cwd: req.cwd.as_deref(),
-            env: &env,
-        };
-        let judged = self.judge(Action::Execute, &cwd, |gate| {
-            gate.approvals.take_command(&run, &gate.roots)
-        });
-        if let Some(Judged { allowed: false, .. }) = judged {
-            return Err(self.refused(Action::Execute));
+        self.start_terminal(req, None).await
+    }
+
+    /// The agent's request `request_id` may be one an earlier connection was given and never
+    /// answered (the shim hands it over again): the terminal it started then is the answer, judged
+    /// and run once.
+    async fn create_terminal_for(
+        &self,
+        req: CreateTerminalRequest,
+        request_id: String,
+    ) -> Result<CreateTerminalResponse, Error> {
+        if let Some(terminal_id) = self.commands.started_terminal(&request_id).await {
+            self.terminals.opened(&terminal_id, &req.session_id.0);
+            return Ok(CreateTerminalResponse::new(terminal_id));
         }
-        let spec = TerminalSpec {
-            command: req.command.clone(),
-            args: req.args.clone(),
-            env,
-            cwd: req.cwd.as_ref().map(|c| c.display().to_string()),
-            output_byte_limit: req.output_byte_limit,
-        };
-        let terminal_id = self.commands.create_terminal(&spec).await.map_err(failed)?;
-        self.terminals.opened(&terminal_id);
-        let mut block = TerminalBlock::new(terminal_id.clone());
-        block.command = Some(command_line(&spec.command, &spec.args));
-        block.cwd.clone_from(&spec.cwd);
-        self.report(CodingTurnEvent::Terminal {
-            block,
-            authorization: judged.map(|j| j.authorization),
-        });
-        Ok(CreateTerminalResponse::new(terminal_id))
+        self.start_terminal(req, Some(request_id)).await
     }
 
     async fn terminal_output(
@@ -430,7 +504,7 @@ mod tests {
     use crate::coding::files::GitDiff;
     use crate::coding::modes::scope::WorkspaceRoots;
     use futures::future::BoxFuture;
-    use nasiko_acp_client::sdk::schema::v1::{SessionId, TerminalId};
+    use nasiko_acp_client::sdk::v1::schema::{SessionId, TerminalId};
     use nasiko_types::session_mode::SessionMode;
     use std::sync::Mutex;
 
@@ -511,6 +585,14 @@ mod tests {
             self.released.lock().unwrap().push(id.to_owned());
             Box::pin(async { Ok(()) })
         }
+        fn started_terminal<'a>(&'a self, once_key: &'a str) -> BoxFuture<'a, Option<String>> {
+            let started = self.started.lock().unwrap();
+            let found = started
+                .iter()
+                .position(|spec| spec.once_key.as_deref() == Some(once_key))
+                .map(|at| format!("term_{}", at + 1));
+            Box::pin(async move { found })
+        }
     }
 
     /// The terminals the agent leaves open are released when the turn ends; one it released
@@ -540,6 +622,91 @@ mod tests {
         assert_eq!(terminals.release_all(sandbox.as_ref()).await, 0);
     }
 
+    /// A turn whose subagent works on after its answer releases its own terminals and keeps the
+    /// subagent's for its background phase, which releases them when it ends.
+    #[tokio::test]
+    async fn a_turn_end_keeps_the_terminals_of_a_subagent_still_at_work() {
+        let (m, sandbox, _rx) = methods(None);
+        let terminals = TurnTerminals::default();
+        let m = m.with_terminals(terminals.clone());
+        m.create_terminal(cargo_test()).await.unwrap();
+        let mut childs = cargo_test();
+        childs.session_id = SessionId::new("child");
+        m.create_terminal(childs).await.unwrap();
+
+        let carried = HashSet::from(["child".to_owned()]);
+        assert_eq!(
+            terminals
+                .release_all_except(sandbox.as_ref(), &carried)
+                .await,
+            1
+        );
+        assert_eq!(*sandbox.released.lock().unwrap(), ["term_1"]);
+        assert_eq!(
+            terminals.open(),
+            [("term_2".to_owned(), "child".to_owned())],
+            "the subagent's, kept"
+        );
+        assert_eq!(terminals.release_all(sandbox.as_ref()).await, 1);
+        assert_eq!(*sandbox.released.lock().unwrap(), ["term_1", "term_2"]);
+    }
+
+    /// A terminal an earlier connection's subagent opened, taken over, is released by the turn
+    /// once its subagent is no longer at work, and kept while it is; the subagent releasing it
+    /// itself on the new connection settles it.
+    #[tokio::test]
+    async fn a_terminal_taken_over_is_released_with_its_subagent() {
+        let (m, sandbox, _rx) = methods(None);
+        let terminals = TurnTerminals::default();
+        let m = m.with_terminals(terminals.clone());
+        terminals.adopt("term_9", "child");
+        terminals.adopt("term_8", "other");
+        let at_work = HashSet::from(["child".to_owned()]);
+        assert_eq!(
+            terminals
+                .release_all_except(sandbox.as_ref(), &at_work)
+                .await,
+            1
+        );
+        assert_eq!(*sandbox.released.lock().unwrap(), ["term_8"]);
+        m.release_terminal(ReleaseTerminalRequest::new(
+            SessionId::new("child"),
+            TerminalId::new("term_9"),
+        ))
+        .await
+        .unwrap();
+        assert!(terminals.open().is_empty(), "its subagent released it");
+    }
+
+    /// A request handed over again finds the terminal it started: no second judgement, no second
+    /// command, and the turn tracks it as the subagent's.
+    #[tokio::test]
+    async fn a_request_handed_over_again_gets_the_terminal_it_started() {
+        let (first, sandbox, _rx) = methods(None);
+        let mut childs = cargo_test();
+        childs.session_id = SessionId::new("child");
+        let started = first
+            .create_terminal_for(childs.clone(), "\"w-term\"".to_owned())
+            .await
+            .unwrap();
+        assert_eq!(started.terminal_id.0.as_ref(), "term_1");
+
+        // The next connection's methods are handed the same request: same terminal, one command.
+        let terminals = TurnTerminals::default();
+        let next =
+            methods_on(sandbox.clone(), Some(SessionMode::Plan)).with_terminals(terminals.clone());
+        let again = next
+            .create_terminal_for(childs, "\"w-term\"".to_owned())
+            .await
+            .expect("not judged again: plan would refuse a new command");
+        assert_eq!(again.terminal_id.0.as_ref(), "term_1");
+        assert_eq!(sandbox.started.lock().unwrap().len(), 1);
+        assert_eq!(
+            terminals.open(),
+            [("term_1".to_owned(), "child".to_owned())]
+        );
+    }
+
     /// A command the mode refused never started, so there is nothing to release for it.
     #[tokio::test]
     async fn a_refused_command_leaves_no_terminal_to_release() {
@@ -560,13 +727,26 @@ mod tests {
     ) {
         let sandbox = Arc::new(Sandbox::default());
         let (tx, rx) = mpsc::unbounded_channel();
+        let m = methods_with(sandbox.clone(), mode, tx);
+        (m, sandbox, rx)
+    }
+
+    /// Methods over an existing `sandbox`, as the next connection to it gets.
+    fn methods_on(sandbox: Arc<Sandbox>, mode: Option<SessionMode>) -> NasikoClientMethods {
+        methods_with(sandbox, mode, mpsc::unbounded_channel().0)
+    }
+
+    fn methods_with(
+        sandbox: Arc<Sandbox>,
+        mode: Option<SessionMode>,
+        events: mpsc::UnboundedSender<CodingTurnEvent>,
+    ) -> NasikoClientMethods {
         let gate = mode.map(|mode| {
             let roots = WorkspaceRoots::default();
             roots.set(vec![PathBuf::from("/workspace")]);
             GateSpec::new(mode, roots)
         });
-        let m = NasikoClientMethods::new(sandbox.clone(), sandbox.clone(), gate, tx);
-        (m, sandbox, rx)
+        NasikoClientMethods::new(sandbox.clone(), sandbox, gate, events)
     }
 
     /// Record that a person approved the request whose `rawInput` is `raw`, as the permission gate
@@ -698,7 +878,7 @@ mod tests {
     /// what they approved; run as shown (with the adapter's own marker), it is.
     #[tokio::test]
     async fn an_approved_command_runs_only_where_and_how_it_was_shown() {
-        use nasiko_acp_client::sdk::schema::v1::EnvVariable;
+        use nasiko_acp_client::sdk::v1::schema::EnvVariable;
         let (m, sandbox, _rx) = methods(Some(SessionMode::Ask));
         approve(&m, serde_json::json!({ "command": "make" }));
         let elsewhere = command("make").cwd(PathBuf::from("/workspace/project-b"));

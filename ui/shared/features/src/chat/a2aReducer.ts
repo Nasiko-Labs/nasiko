@@ -60,9 +60,28 @@ interface CallMeta {
   callId?: string
 }
 
+/**
+ * What a frame's `metadata` says of a background phase: the phase's own A2A task, on a harness turn's terminal
+ * `completed`; on the phase's own stream, a cycle of the agent's own starting (`background_cycle`, on its first frame) or
+ * saved as a message (`background_cycle_ended`), and why the phase ended, on its terminal `completed`.
+ */
+export interface BackgroundNote {
+  taskId?: string
+  ended?: { reason: string }
+  cycle?: { id: string; origin?: string; startedAt?: string }
+  cycleEnded?: { id: string; messageId?: string }
+}
+
 export type TypedEvent =
   /** `kind` is the frame's `metadata.kind` (a harness turn tags every frame); `taskId` its task. */
-  | { type: 'status'; state: TaskState; text: string; kind?: string; taskId?: string }
+  | {
+      type: 'status'
+      state: TaskState
+      text: string
+      kind?: string
+      taskId?: string
+      background?: BackgroundNote
+    }
   /** A harness turn waits for its session's sandbox to start (`metadata.kind = "sandbox"`, `{event: "starting"}`). */
   | { type: 'sandbox' }
   | { type: 'artifact'; artifactId: string; text: string; append: boolean; lastChunk: boolean }
@@ -126,6 +145,10 @@ export interface TurnState {
   taskId: string | null
   /** A harness turn is waiting for its session's sandbox: set by the `sandbox` frame, cleared by any later frame. */
   sandbox: 'starting' | null
+  /** The background phase a harness turn's subagents work on in after its answer (its terminal frame names it). */
+  backgroundTaskId: string | null
+  /** A background phase's own stream: why it ended, from its terminal frame. */
+  backgroundEnded: { reason: string } | null
 }
 
 export const emptyTurn = (): TurnState => ({
@@ -148,6 +171,8 @@ export const emptyTurn = (): TurnState => ({
   coding: emptyCoding(),
   taskId: null,
   sandbox: null,
+  backgroundTaskId: null,
+  backgroundEnded: null,
 })
 
 /**
@@ -368,7 +393,7 @@ function statusEvents(
   status: unknown,
   text: string,
   parts: Part[],
-  tag: { kind?: string; taskId?: string } = {},
+  tag: { kind?: string; taskId?: string; background?: BackgroundNote } = {},
 ): TypedEvent[] {
   const state = normalizeState(isObj(status) ? status.state : undefined)
   const events: TypedEvent[] = []
@@ -388,8 +413,39 @@ function statusEvents(
     text: carried ? '' : text || (failed ? failureText(parts) : ''),
     ...(tag.kind ? { kind: tag.kind } : {}),
     ...(tag.taskId ? { taskId: tag.taskId } : {}),
+    ...(tag.background ? { background: tag.background } : {}),
   })
   return events
+}
+
+/**
+ * A frame's word on a background phase: `background_task_id` on a turn's terminal frame (coding/sse.rs `completed_sse`);
+ * on the phase's own stream `background_cycle`, `background_cycle_ended` and, on its terminal frame, `background_ended`.
+ * Undefined when it says none of them.
+ */
+function backgroundNote(metadata: unknown): BackgroundNote | undefined {
+  if (!isObj(metadata)) return undefined
+  const taskId = str(metadata.background_task_id)?.trim() || undefined
+  const ended = isObj(metadata.background_ended)
+    ? { reason: str(metadata.background_ended.reason) ?? '' }
+    : undefined
+  const started = isObj(metadata.background_cycle) ? metadata.background_cycle : null
+  const startedId = started ? str(started.cycle_id) : undefined
+  const cycle =
+    started && startedId
+      ? { id: startedId, origin: str(started.origin), startedAt: str(started.started_at) }
+      : undefined
+  const saved = isObj(metadata.background_cycle_ended) ? metadata.background_cycle_ended : null
+  const savedId = saved ? str(saved.cycle_id) : undefined
+  const cycleEnded =
+    saved && savedId ? { id: savedId, messageId: str(saved.message_id) } : undefined
+  const note: BackgroundNote = {
+    ...(taskId ? { taskId } : {}),
+    ...(ended ? { ended } : {}),
+    ...(cycle ? { cycle } : {}),
+    ...(cycleEnded ? { cycleEnded } : {}),
+  }
+  return Object.keys(note).length ? note : undefined
 }
 
 function failureText(parts: Part[]): string {
@@ -405,7 +461,11 @@ function statusFrame(u: Json): TypedEvent[] {
   const msg = isObj(status) ? status.message : undefined
   const parts = isObj(msg) ? readParts(msg.parts) : []
   const kind = isObj(u.metadata) ? str(u.metadata.kind) : undefined
-  return statusEvents(status, textOf(parts), parts, { kind, taskId: str(u.taskId) || undefined })
+  return statusEvents(status, textOf(parts), parts, {
+    kind,
+    taskId: str(u.taskId) || undefined,
+    background: backgroundNote(u.metadata),
+  })
 }
 
 function artifactFrame(u: Json): TypedEvent[] {
@@ -504,7 +564,13 @@ export function applyEvent(prev: TurnState, e: TypedEvent): TurnState {
       return { ...s, artifacts }
     }
     case 'status': {
-      const next: TurnState = { ...s, taskState: e.state, taskId: s.taskId ?? e.taskId ?? null }
+      const next: TurnState = {
+        ...s,
+        taskState: e.state,
+        taskId: s.taskId ?? e.taskId ?? null,
+        backgroundTaskId: e.background?.taskId ?? s.backgroundTaskId,
+        backgroundEnded: e.background?.ended ?? s.backgroundEnded,
+      }
       if (e.state === 'working') {
         if (isTruncationMarker(e.text)) next.truncated = true
         else if (e.text.trim()) next.activity = [...s.activity, e.text].slice(-tuning.MAX_ACTIVITY)

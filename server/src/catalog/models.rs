@@ -189,9 +189,8 @@ pub struct UpdateAgent {
     /// becomes one that can be parked at its next deploy.
     pub parking_policy: Option<String>,
     /// The highest session mode a session on this agent may use: `plan`, `ask`, `auto_edit` or
-    /// `auto`. Omitted = leave as-is; `null` = clear the cap, so the default applies again (at most
-    /// `auto_edit`, and `ask` while the agent's HITL flag is on: `auto` is off by default,
-    /// `sessions::modes::DEFAULT_PICK_CEILING`). Superusers only, both
+    /// `auto`. Omitted = leave as-is; `null` = clear the cap, so the default applies again (`auto`,
+    /// and `ask` while the agent's HITL flag is on: `sessions::modes::ceiling_of`). Superusers only, both
     /// to set and to clear: a cap the agent's owner could lift would not be one.
     #[serde(default, deserialize_with = "present")]
     #[schema(value_type = Option<String>)]

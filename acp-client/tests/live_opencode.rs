@@ -55,6 +55,9 @@ async fn full_turn_against_opencode() {
                 eprintln!("update #{updates}: {update:?}");
             }
             TurnEvent::ModeChanged { mode_id } => eprintln!("agent switched to {mode_id}"),
+            TurnEvent::CommandsAvailable { commands } => {
+                eprintln!("agent accepts {} commands", commands.len())
+            }
             TurnEvent::Finished(reason) => {
                 stop = Some(reason);
                 break;

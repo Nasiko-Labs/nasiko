@@ -196,14 +196,29 @@ export function createTurnRegistry(deps: ChatDeps) {
       if (t.coding && t.agentId && deps.cancelTask) {
         // A cancel is already on its way.
         if (t.stopped) return
-        update(sessionId, { stopped: true })
+        update(sessionId, { stopped: true, stoppedAt: deps.now() })
         // A turn picked up running knows its task before any frame names it.
         const taskId = t.state.taskId ?? t.reattachTaskId
         if (taskId) cancelThenClose(deps.cancelTask, t.agentId, taskId, ctrl)
         else cancelOnceNamed(deps.cancelTask, sessionId, t.id, t.agentId, ctrl)
         return
       }
-      update(sessionId, { stopped: true })
+      update(sessionId, { stopped: true, stoppedAt: deps.now() })
+      ctrl.abort()
+    },
+
+    /**
+     * Force stop: a coding turn whose Stop hasn't landed stops being read here, now. Its cancel is already out and goes on
+     * (`cancelThenClose`, or `cancelOnceNamed`, which then cancels the session's running turn), but nothing here waits
+     * for it: the turn ends stopped and `forced`, since the agent may still be running on the server. A turn that was not
+     * stopped first, or already ended, is left alone. (Suspending the session can't end it sooner: the server refuses
+     * to suspend a session a turn holds, 409 `session_busy`.)
+     */
+    forceStop(sessionId: string) {
+      const t = turns.get(sessionId)
+      const ctrl = controllers.get(sessionId)
+      if (!t || !ctrl || !t.coding || !t.stopped || !isLivePhase(t.phase)) return
+      update(sessionId, { forced: true })
       ctrl.abort()
     },
 

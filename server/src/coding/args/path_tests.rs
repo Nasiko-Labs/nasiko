@@ -3,15 +3,15 @@
 //!
 //! The person approves what the card shows, and the gate decides on the paths it reads from the
 //! same call. These tests hold the two to the same keys and the same files. The inputs are shapes
-//! read from the adapters' sources at the versions Nasiko pins (`claude-code-acp` 0.16.2 with
-//! `@anthropic-ai/claude-agent-sdk` 0.2.44, OpenCode 1.19.5, `codex-acp` 0.16.0) and from the
+//! read from the adapters' sources at the versions Nasiko pins (`claude-agent-acp` 0.115.1 with
+//! `@anthropic-ai/claude-agent-sdk` 0.3.337, OpenCode 1.19.5, `codex-acp` 0.16.0) and from the
 //! TRD's list, each marked as which; none is a live capture. Captures are
 //! `tests/fixtures/adapter_captures` (see `tests/adapter_captures.rs`).
 
 use std::collections::BTreeSet;
 
 use nasiko_acp_client::RequestPermissionRequest;
-use nasiko_acp_client::sdk::schema::v1::{ToolCallUpdate, ToolCallUpdateFields, ToolKind};
+use nasiko_acp_client::sdk::v1::schema::{ToolCallUpdate, ToolCallUpdateFields, ToolKind};
 use serde_json::{Map, Value, json};
 
 use super::*;
@@ -28,6 +28,7 @@ fn call<'a>(kind: &'a str, input: &'a Value) -> CallInput<'a> {
         title: None,
         raw_input: Some(input),
         diffs: &[],
+        declared: &[],
         meta: None,
         locations: &[],
         mcp: None,
@@ -306,7 +307,7 @@ fn a_locations_file_and_a_key_naming_another_are_both_listed() {
 
 // --- Key names: what each adapter sends, and what the TRD lists --------------------------------
 //
-// Claude Code 0.16.2 / SDK 0.2.44 (`sdk-tools.d.ts`): `Write {file_path, content}`,
+// Claude Code (`claude-agent-acp` 0.115.1 / SDK 0.3.337, as recorded): `Write {file_path, content}`,
 // `Edit {file_path, old_string, new_string, replace_all?}`. OpenCode 1.19.5 (`tool/edit.ts`,
 // `tool/write.ts`): `edit {filePath, oldString, newString, replaceAll?}`, `write {filePath,
 // content}`; its development branch names the file `path`. No pinned adapter sends `file_text` or
@@ -414,7 +415,7 @@ fn claude_edit(replace_all: Option<bool>) -> Value {
 }
 
 fn as_the_adapter_sends_it() -> Vec<AcpDiff> {
-    // `claude-code-acp` 0.16.2, `toolInfoFromToolUse`: the edit's own texts as an ACP diff.
+    // `claude-agent-acp` 0.115.1 (recorded): the edit's own texts as an ACP diff.
     vec![AcpDiff {
         path: INSIDE.into(),
         old_text: Some("a".into()),

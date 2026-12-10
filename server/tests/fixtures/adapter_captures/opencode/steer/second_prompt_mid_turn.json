@@ -1,0 +1,439 @@
+{
+  "provenance": {
+    "adapter": "opencode",
+    "adapter_package": "opencode-ai@1.19.5",
+    "agent_info": {
+      "name": "OpenCode",
+      "version": "1.19.5"
+    },
+    "image": "nasiko/harness-opencode:0.1.0",
+    "image_id": "sha256:870792a1e8bca2e0c30ae804cc520855feefb7434e02e1f747c7a329a7d8f8e9",
+    "host_install": null,
+    "recorded": "2026-12-10",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_OPENCODE_IMAGE=nasiko/harness-opencode:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 --exact opencode_steer_second_prompt",
+    "model": "scripted"
+  },
+  "scenario": "steer/second_prompt_mid_turn",
+  "setup": {
+    "subagents_offered": true,
+    "first_prompt": "STEER-ONE: read the three notes, one at a time, then summarize them.",
+    "first_prompt_sent": "by the client as a turn (AcpConnection::prompt)",
+    "model": "the turn's conversation reads 3 notes in /tmp/steer (its read tool, which its default permissions allow), one tool call per request, then answers a summary that says whether the request carried STEER-TWO; the scripted model answers each request of the turn's conversation after 4 s",
+    "sent_mid_turn": "a second session/prompt (id steer-2) on the turn's session",
+    "second_text": "STEER-TWO: also add a README line saying STEERED.",
+    "sent_when": "once the turn's second model request (one tool result in its conversation) had come and was not answered, written to the adapter's stdin beside the client's own messages",
+    "permissions": "every request approved once through Nasiko's ask gate",
+    "read_until": "the first prompt and the request sent beside it were answered and the wire was quiet for 10 s, at most 300 s"
+  },
+  "initialize": {
+    "agentCapabilities": {
+      "loadSession": true,
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true
+      },
+      "promptCapabilities": {
+        "embeddedContext": true,
+        "image": true
+      },
+      "sessionCapabilities": {
+        "close": {},
+        "fork": {},
+        "list": {},
+        "resume": {}
+      }
+    },
+    "_meta": null
+  },
+  "root_session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+  "frames": [
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_note_1",
+        "title": "read",
+        "kind": "read",
+        "status": "pending",
+        "locations": [],
+        "rawInput": {}
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_note_1",
+        "status": "in_progress",
+        "kind": "read",
+        "title": "read",
+        "locations": [
+          {
+            "path": "/tmp/steer/note1.txt"
+          }
+        ],
+        "rawInput": {
+          "filePath": "/tmp/steer/note1.txt"
+        }
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_note_1",
+        "status": "completed",
+        "title": "tmp/steer/note1.txt",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "note 1: alpha"
+            }
+          }
+        ],
+        "rawOutput": {
+          "output": "<path>/tmp/steer/note1.txt</path>\n<type>file</type>\n<content>\n1: note 1: alpha\n\n(End of file - total 1 lines)\n</content>",
+          "metadata": {
+            "preview": "note 1: alpha",
+            "truncated": false,
+            "loaded": [],
+            "display": {
+              "type": "file",
+              "path": "/tmp/steer/note1.txt",
+              "text": "note 1: alpha",
+              "lineStart": 1,
+              "lineEnd": 1,
+              "totalLines": 1,
+              "truncated": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_note_2",
+        "title": "read",
+        "kind": "read",
+        "status": "pending",
+        "locations": [],
+        "rawInput": {}
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_note_2",
+        "status": "in_progress",
+        "kind": "read",
+        "title": "read",
+        "locations": [
+          {
+            "path": "/tmp/steer/note2.txt"
+          }
+        ],
+        "rawInput": {
+          "filePath": "/tmp/steer/note2.txt"
+        }
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_note_2",
+        "status": "completed",
+        "title": "tmp/steer/note2.txt",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "note 2: beta"
+            }
+          }
+        ],
+        "rawOutput": {
+          "output": "<path>/tmp/steer/note2.txt</path>\n<type>file</type>\n<content>\n1: note 2: beta\n\n(End of file - total 1 lines)\n</content>",
+          "metadata": {
+            "preview": "note 2: beta",
+            "truncated": false,
+            "loaded": [],
+            "display": {
+              "type": "file",
+              "path": "/tmp/steer/note2.txt",
+              "text": "note 2: beta",
+              "lineStart": 1,
+              "lineEnd": 1,
+              "totalLines": 1,
+              "truncated": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call",
+        "toolCallId": "call_note_3",
+        "title": "read",
+        "kind": "read",
+        "status": "pending",
+        "locations": [],
+        "rawInput": {}
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_note_3",
+        "status": "in_progress",
+        "kind": "read",
+        "title": "read",
+        "locations": [
+          {
+            "path": "/tmp/steer/note3.txt"
+          }
+        ],
+        "rawInput": {
+          "filePath": "/tmp/steer/note3.txt"
+        }
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "tool_call_update",
+        "toolCallId": "call_note_3",
+        "status": "completed",
+        "title": "tmp/steer/note3.txt",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "note 3: gamma"
+            }
+          }
+        ],
+        "rawOutput": {
+          "output": "<path>/tmp/steer/note3.txt</path>\n<type>file</type>\n<content>\n1: note 3: gamma\n\n(End of file - total 1 lines)\n</content>",
+          "metadata": {
+            "preview": "note 3: gamma",
+            "truncated": false,
+            "loaded": [],
+            "display": {
+              "type": "file",
+              "path": "/tmp/steer/note3.txt",
+              "text": "note 3: gamma",
+              "lineStart": 1,
+              "lineEnd": 1,
+              "totalLines": 1,
+              "truncated": false
+            }
+          }
+        }
+      }
+    },
+    {
+      "session_id": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "messageId": "msg_25e7c1fa30013jcH45PZSL8E8F",
+        "content": {
+          "type": "text",
+          "text": "SUMMARY: the three notes are read; STEER-TWO seen."
+        }
+      }
+    },
+    {
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "43e140c6-3fe2-41eb-b47f-b0a42ad5ded6",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "_meta": {}
+        }
+      }
+    },
+    {
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "steer-2",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 0,
+            "outputTokens": 0,
+            "totalTokens": 0
+          },
+          "_meta": {}
+        }
+      }
+    }
+  ],
+  "model_requests": [
+    {
+      "conversation": "aside",
+      "tools_offered": 0,
+      "tool_results": 0,
+      "steer_texts": [
+        {
+          "message_index": 2,
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        }
+      ],
+      "layout": [
+        "system: \"You are a title generator. You output ONLY a thr\"…",
+        "user: \"Generate a title for this conversation:\"",
+        "user: \"STEER-ONE: read the three notes, one at a time, \"…"
+      ],
+      "answer": "text: ok",
+      "asked_ms": 0,
+      "answered_ms": 0,
+      "answered": true,
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 10,
+      "tool_results": 0,
+      "steer_texts": [
+        {
+          "message_index": 1,
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        }
+      ],
+      "layout": [
+        "system: \"You are opencode, an interactive CLI tool that h\"…",
+        "user: \"STEER-ONE: read the three notes, one at a time, \"…"
+      ],
+      "answer": "tool call: read note 1",
+      "asked_ms": 184,
+      "answered_ms": 4187,
+      "answered": true,
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 10,
+      "tool_results": 1,
+      "steer_texts": [
+        {
+          "message_index": 1,
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        }
+      ],
+      "layout": [
+        "system: \"You are opencode, an interactive CLI tool that h\"…",
+        "user: \"STEER-ONE: read the three notes, one at a time, \"…",
+        "assistant: \"\", tool_calls",
+        "tool: \"<path>/tmp/steer/note1.txt</path> <type>file</ty\"…"
+      ],
+      "answer": "tool call: read note 2",
+      "asked_ms": 4224,
+      "answered_ms": 8226,
+      "answered": true,
+      "frames_before": 3
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 10,
+      "tool_results": 2,
+      "steer_texts": [
+        {
+          "message_index": 1,
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        },
+        {
+          "message_index": 6,
+          "tool_results_before": 2,
+          "text": "STEER-TWO: also add a README line saying STEERED."
+        }
+      ],
+      "layout": [
+        "system: \"You are opencode, an interactive CLI tool that h\"…",
+        "user: \"STEER-ONE: read the three notes, one at a time, \"…",
+        "assistant: \"\", tool_calls",
+        "tool: \"<path>/tmp/steer/note1.txt</path> <type>file</ty\"…",
+        "assistant: \"\", tool_calls",
+        "tool: \"<path>/tmp/steer/note2.txt</path> <type>file</ty\"…",
+        "user: \"STEER-TWO: also add a README line saying STEERED\"…"
+      ],
+      "answer": "tool call: read note 3",
+      "asked_ms": 8252,
+      "answered_ms": 12255,
+      "answered": true,
+      "frames_before": 6
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 10,
+      "tool_results": 3,
+      "steer_texts": [
+        {
+          "message_index": 1,
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        },
+        {
+          "message_index": 6,
+          "tool_results_before": 2,
+          "text": "STEER-TWO: also add a README line saying STEERED."
+        }
+      ],
+      "layout": [
+        "system: \"You are opencode, an interactive CLI tool that h\"…",
+        "user: \"STEER-ONE: read the three notes, one at a time, \"…",
+        "assistant: \"\", tool_calls",
+        "tool: \"<path>/tmp/steer/note1.txt</path> <type>file</ty\"…",
+        "assistant: \"\", tool_calls",
+        "tool: \"<path>/tmp/steer/note2.txt</path> <type>file</ty\"…",
+        "user: \"STEER-TWO: also add a README line saying STEERED\"…",
+        "assistant: \"\", tool_calls",
+        "tool: \"<path>/tmp/steer/note3.txt</path> <type>file</ty\"…"
+      ],
+      "answer": "text: SUMMARY: the three notes are read; STEER-TWO seen.",
+      "asked_ms": 12284,
+      "answered_ms": 16288,
+      "answered": true,
+      "frames_before": 9
+    }
+  ],
+  "client_sent": [
+    {
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "steer-2",
+        "method": "session/prompt",
+        "params": {
+          "sessionId": "ses_da1841079ffeMJ5gXCGjkyiGnI",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "STEER-TWO: also add a README line saying STEERED."
+            }
+          ]
+        }
+      },
+      "frames_before": 3
+    }
+  ]
+}

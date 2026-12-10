@@ -2,7 +2,7 @@
 //! a guess from the input's shape, and the command, fetch, path and form views.
 //!
 //! Agents are told apart by their key names, not by which agent sent the call: Claude Code
-//! (`claude-code-acp` 0.16.2) uses `file_path`/`old_string`/`replace_all`, OpenCode 1.19.5
+//! (`claude-agent-acp` 0.115.1) uses `file_path`/`old_string`/`replace_all`, OpenCode 1.19.5
 //! `filePath`/`oldString`/`replaceAll`, Codex (`codex-acp` 0.16.0) a `changes` map. OpenCode's
 //! development branch names the file `path`; the gate reads that key too (see [`PATH_KEYS`]).
 

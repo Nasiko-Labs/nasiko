@@ -35,11 +35,14 @@ const hint = copy.dictationHint(IS_MAC ? '⌥R' : 'Alt+R')
 export function DictateButton({
   onText,
   onError,
+  onRecording,
 }: {
   /** The transcript, trimmed and never empty. */
   onText(text: string): void
   /** A failure to show under the composer, or null to clear it. */
   onError(key: ErrorKey | null): void
+  /** Whether it is recording now: while it is, Esc discards the recording and means nothing else to the composer. */
+  onRecording?(recording: boolean): void
 }) {
   const transcription = useTranscribe()
   const [phase, setPhase] = useState<Phase>('idle')
@@ -48,10 +51,14 @@ export function DictateButton({
   const take = useRef<Take | null>(null)
   const alive = useRef(false)
   // The recorder's callbacks outlive the render that started it: they read the composer's latest handlers.
-  const latest = useRef({ onText, onError })
+  const latest = useRef({ onText, onError, onRecording })
   useEffect(() => {
-    latest.current = { onText, onError }
+    latest.current = { onText, onError, onRecording }
   })
+  const recording = phase === 'recording'
+  useEffect(() => {
+    latest.current.onRecording?.(recording)
+  }, [recording])
 
   const fail = (key: ErrorKey) => {
     latest.current.onError(key)

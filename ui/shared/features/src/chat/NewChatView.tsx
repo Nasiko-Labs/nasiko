@@ -94,8 +94,8 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
   const [sendError, setSendError] = useState<unknown>(null)
   const [replaceWith, setReplaceWith] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
-  // A harness agent's session mode, picked before the first message (null: the server's default). The view remounts
-  // per target, so a pick never carries over to another agent.
+  // A harness agent's session mode as `agent:<id>`, picked before the first message (null: the harness's default).
+  // The view remounts per target, so a pick never carries over to another agent.
   const [pickedMode, setPickedMode] = useState<string | null>(null)
   const titlePrefix = useTitlePrefix()
   // A target choice that displaced a saved draft offers Undo here (DS-T1, E15). This view remounts per

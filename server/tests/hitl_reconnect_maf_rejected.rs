@@ -126,3 +126,61 @@ async fn reconnect_with_a_maf_origin_id_fails_cleanly_instead_of_hanging() {
 
     server.cleanup().await;
 }
+
+/// A coding agent's approval is answered over the live connection of the turn or background phase
+/// that asked it, never resumed through a continuation buffer: a reconnect to it fails at once
+/// (`400`), answered or not, rather than watching a buffer nothing writes.
+#[tokio::test]
+#[serial]
+async fn reconnect_with_a_coding_agent_approval_fails_cleanly_instead_of_hanging() {
+    let server = common::TestServer::start().await;
+    let user_id = Uuid::new_v4();
+    seed_user(&server, user_id).await;
+    let agent_id = seed_running_agent(&server, user_id).await;
+    let hitl_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO hitl_requests
+            (kind, origin, agent_id, owner_user_id, context_id, tool_name, question, status,
+             expires_at)
+         VALUES ('tool_approval', 'coding_agent', $1, $2, $3, 'execute', $4, 'resolved',
+                 now() + interval '1 day')
+         RETURNING id",
+    )
+    .bind(agent_id)
+    .bind(user_id)
+    .bind(Uuid::new_v4().to_string())
+    .bind(json!({"kind": "acp_tool_permission", "tool_name": "npm test"}))
+    .fetch_one(&server.db)
+    .await
+    .expect("seed a coding agent's approval");
+
+    let reconnect_body = json!({
+        "jsonrpc": "2.0", "id": Uuid::new_v4().to_string(), "method": "message/stream",
+        "params": {
+            "message": {"messageId": Uuid::new_v4().to_string(), "role": "ROLE_USER", "parts": []},
+            "metadata": {"reconnect_after_hitl_id": hitl_id.to_string()},
+        },
+    });
+    let res = tokio::time::timeout(
+        Duration::from_secs(5),
+        auth(
+            server
+                .client
+                .post(server.url("/api/orchestrator/a2a"))
+                .json(&reconnect_body),
+            user_id,
+        )
+        .send(),
+    )
+    .await
+    .expect("the request returns promptly, not hang")
+    .unwrap();
+    assert_eq!(res.status(), 400);
+    let body: serde_json::Value = res.json().await.unwrap();
+    assert!(
+        body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("coding agent")),
+        "{body}"
+    );
+    server.cleanup().await;
+}

@@ -5,8 +5,15 @@
 import { isSessionAgent } from '@nasiko/features/agents/status'
 import type { Agent } from '@nasiko/features/agents/types'
 import type { CodingSession, Harness } from '@nasiko/features/chat/coding/api'
-import { repoLink, sessionState, type RuntimeState } from '@nasiko/features/chat/coding/session'
+import {
+  repoLink,
+  sessionState,
+  sessionStateLabel,
+  type RuntimeState,
+} from '@nasiko/features/chat/coding/session'
 import { harnessName } from '@nasiko/features/chat/identity'
+import { copy } from './copy'
+import type { Seen } from './seen'
 
 /**
  * The launcher's harness: `asked` (`?harness=`) when the catalog lists it, else the one this person picked last, else
@@ -66,6 +73,64 @@ export const storedState = (s: Pick<CodingSession, 'runtime_state'>): RuntimeSta
 /** A session's harness as people read it: the catalog's name, else the id made readable. */
 export const harnessLabel = (s: Pick<CodingSession, 'harness'>, catalog?: readonly Harness[]) =>
   s.harness ? harnessName(s.harness, catalog) : null
+
+/**
+ * A session's one status in the list and the rail, first match wins: Needs approval (an approval of its waits), Working
+ * (a turn runs: the server's `running_turn_id`, or this tab's own turn), Failed (its last turn failed and the person
+ * hasn't opened it since), Finished (a turn ended since they last opened it: unread), then its sandbox's state as
+ * stored (Sleeping, Running…). Null when none applies (a state this client doesn't know).
+ */
+export type SessionStatus =
+  { kind: 'approval' | 'working' | 'failed' | 'finished' } | { kind: 'state'; state: RuntimeState }
+
+export function sessionStatus(
+  s: Pick<
+    CodingSession,
+    'session_id' | 'running_turn_id' | 'last_turn_at' | 'last_turn_state' | 'runtime_state'
+  >,
+  at: {
+    /** Its pending approvals. */
+    approvals: number
+    /** This tab runs a turn on it. */
+    live: boolean
+    /** It is open now (the workspace's own): nothing in it is unseen. */
+    open: boolean
+    /** What the person has seen of their sessions (`seen.ts`). */
+    seen: Seen
+  },
+): SessionStatus | null {
+  if (at.approvals > 0) return { kind: 'approval' }
+  if (s.running_turn_id || at.live) return { kind: 'working' }
+  const seenAt = Object.hasOwn(at.seen.seen, s.session_id) ? at.seen.seen[s.session_id] : undefined
+  if (!at.open && turnUnseen(s.last_turn_at, seenAt, at.seen.since))
+    return { kind: s.last_turn_state === 'failed' ? 'failed' : 'finished' }
+  const state = storedState(s)
+  return state ? { kind: 'state', state } : null
+}
+
+/** A status in words ("Needs approval", "Sleeping"). */
+export const statusLabel = (status: SessionStatus) =>
+  status.kind === 'state' ? sessionStateLabel(status.state) : copy.status[status.kind]
+
+/** A status worth opening the session for: Finished and Failed are unread, and their titles stand out. */
+export const isUnread = (status: SessionStatus | null) =>
+  status?.kind === 'finished' || status?.kind === 'failed'
+
+/**
+ * Whether a turn ended after the person last looked: its `last_turn_at` is newer than the one they saw (compared as
+ * instants; the server stamps both), or, with no record of the session, newer than when records began.
+ */
+export function turnUnseen(
+  lastTurnAt: string | null | undefined,
+  seenAt: string | undefined,
+  since: number,
+): boolean {
+  const ended = lastTurnAt ? Date.parse(lastTurnAt) : NaN
+  if (Number.isNaN(ended)) return false
+  if (seenAt === undefined) return ended > since
+  const seen = Date.parse(seenAt)
+  return Number.isNaN(seen) || ended > seen
+}
 
 /** Running sessions among `sessions` (the count line). */
 export const runningCount = (sessions: readonly CodingSession[]) =>

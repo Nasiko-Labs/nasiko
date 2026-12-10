@@ -5,7 +5,7 @@
 //! These tests drive [`EventStream`]'s public API the way a turn does, with the calls as the
 //! harnesses name them.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use nasiko_types::mcp_class::{McpClass, ToolHints};

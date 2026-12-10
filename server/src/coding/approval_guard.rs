@@ -151,6 +151,45 @@ impl ApprovalGuard {
         self.lock().remove(tool_id);
     }
 
+    /// What is remembered of the call's files, as a card that outlives its connection keeps it:
+    /// each path with the hash a read found, or `null` for a file found missing. `None` when
+    /// nothing is remembered.
+    pub(super) fn kept(&self, tool_id: &str) -> Option<serde_json::Value> {
+        let seen = self.lock();
+        let call = seen.get(tool_id).filter(|call| !call.is_empty())?;
+        let kept: serde_json::Map<String, serde_json::Value> = call
+            .iter()
+            .map(|(path, seen)| {
+                let value = match seen {
+                    Seen::Hash(hash) => hash.clone().into(),
+                    Seen::Missing => serde_json::Value::Null,
+                };
+                (path.clone(), value)
+            })
+            .collect();
+        Some(serde_json::Value::Object(kept))
+    }
+
+    /// Remember of the call what [`kept`](Self::kept) recorded on its card, as a new connection
+    /// takes the card over: its answer is held to the same files.
+    pub(super) fn restore(&self, tool_id: &str, kept: &serde_json::Value) {
+        let Some(paths) = kept.as_object() else {
+            return;
+        };
+        let restored: HashMap<String, Seen> = paths
+            .iter()
+            .filter_map(|(path, value)| {
+                let seen = match value {
+                    serde_json::Value::String(hash) => Seen::Hash(hash.clone()),
+                    serde_json::Value::Null => Seen::Missing,
+                    _ => return None,
+                };
+                Some((path.clone(), seen))
+            })
+            .collect();
+        self.lock().insert(tool_id.to_owned(), restored);
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, HashMap<String, Seen>>> {
         self.seen
             .lock()
@@ -208,6 +247,27 @@ mod tests {
 
     fn reads(path: &str, read: FileRead) -> HashMap<String, FileRead> {
         HashMap::from([(path.to_owned(), read)])
+    }
+
+    /// What a card keeps of its call's files comes back as it was: an answer on the next
+    /// connection is held to the same files.
+    #[tokio::test]
+    async fn what_a_card_keeps_is_restored_on_the_next_connection() {
+        let files = Arc::new(Files::default());
+        files.set("a.rs", text("one"));
+        let first = guard(
+            &files,
+            &[("a.rs", text("one")), ("gone.rs", FileRead::Missing)],
+        );
+        let kept = first.kept("tool").expect("something is remembered");
+        assert!(ApprovalGuard::new().kept("tool").is_none());
+
+        let next = ApprovalGuard::new();
+        next.bind(files.clone());
+        next.restore("tool", &kept);
+        assert!(next.changed_since_shown("tool").await.is_empty());
+        files.set("a.rs", text("two"));
+        assert_eq!(next.changed_since_shown("tool").await, ["a.rs"]);
     }
 
     /// A guard over `files`, with what a diff of `tool` was made from remembered.

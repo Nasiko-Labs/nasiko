@@ -7,7 +7,7 @@
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouterState } from '@tanstack/react-router'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, memo, useEffect, useMemo, useRef, useState } from 'react'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -26,14 +26,19 @@ import {
   useResolveRequest,
 } from './api'
 import { useDeleteCodingSession, useSuspendCodingSession } from './coding/actions'
-import { useCodingSession, useHarnesses } from './coding/api'
+import { useCodingSession, useHarnesses, useSteerTurn } from './coding/api'
+import { agentTuning } from './coding/agentTuning'
 import { sessionState } from './coding/session'
+import { sessionCommands } from './coding/types'
+import { AgentMap } from './components/AgentMap'
 import { Composer, type ComposerHandle, type ComposerMode } from './components/Composer'
+import { CycleMessage, SavedCycleMessage } from './components/CycleMessage'
 import { StatusAnnouncer } from './components/StatusAnnouncer'
 import { SessionModeSlot } from './components/SessionModeSlot'
+import { StopProgress } from './components/StopProgress'
 import { Transcript } from './components/Transcript'
 import { TraceSheet, type TraceTarget } from './components/TraceSheet'
-import { TurnView, type TurnHandlers } from './components/TurnView'
+import { TurnView, type Steer, type TurnHandlers } from './components/TurnView'
 import { copy } from './copy'
 import { readDraft } from './drafts'
 import { announce } from './announce'
@@ -53,10 +58,18 @@ import { CHAT_COLUMN, TOUCH } from './components/turnStyles'
 import { chatIdentity, harnessName, targetIdentity } from './identity'
 import { indexRequests } from './pending'
 import { isMetadataOnly } from './recorded'
-import { CODING_TRANSCRIPT } from './serverContract'
+import { CODING_TRANSCRIPT, isCodingApproval } from './serverContract'
 import { isCodingChat, resolveChatTarget, stoppedByOwner, type Target } from './target'
 import { answeredResume, firstSeenAnswer, mergeTurns, ownTurn, replyStatus } from './turnModel'
-import { endOf, isLivePhase, sawTerminal, stepsOf, type SendInput } from './turnRegistry'
+import {
+  codingStopping,
+  endOf,
+  isLivePhase,
+  sawTerminal,
+  stepsOf,
+  type LiveTurn,
+  type SendInput,
+} from './turnRegistry'
 import { tuning } from './tuning'
 import type { HitlDto } from './types'
 import { useAttachments, useDraft, useNow } from './hooks'
@@ -74,6 +87,10 @@ import {
 import { DebugFrames, RoutedMetricLine } from './components/DebugPanels'
 import { SessionHeader } from './components/SessionHeader'
 import { useReconcile } from './useReconcile'
+import { subagentAsked, useAgentMap, useSessionBackground } from './useBackground'
+
+/** A new turn the session refused as busy: its last turn still held it (a2a_dispatch.rs `SessionBusy`, `session_busy`). */
+const BUSY: ReadonlySet<string> = new Set(['codingTurnRunning', 'codingSessionBusy'])
 
 /** Rail pages searched for an existing chat's row; after that the chat reads as "agent removed" (§6.11). */
 // quirk: §10.7 — no GET /chat/sessions/{id}: an old chat's agent is found by paging the list.
@@ -121,6 +138,7 @@ function SessionView({
   const history = useChatHistory(sessionId)
   const pages = historyPages(history.data)
   const requests = useMemo(() => pages.flatMap((p) => p.hitl), [pages])
+  const heldRequests = useMemo(() => new Set(requests.map((r) => r.id)), [requests])
   // The Waiting queue places tool requests only through this chat's history (EN10, v1c §5.9).
   const requestIds = requests.map((r) => r.id).join('|')
   useEffect(() => {
@@ -250,7 +268,6 @@ function SessionView({
   const knownEmpty = !live && !!lastUserId && endFor(lastUserId)?.kind === 'empty'
   const status = live || knownEmpty ? null : replyStatus(turns, now, tuning.LOST_REPLY_AFTER_MS)
   const pending = requests.filter((r) => r.status === 'pending')
-  const paused = pending.length > 0 || live?.phase === 'paused'
   // The agent a resumed routed request came from: a chained pause's card and announcement name it.
   const resumedExec =
     routed && live?.resumedRequestId
@@ -260,7 +277,8 @@ function SessionView({
   const resumedAsker = resumedAgent ? agentLabel(resumedAgent) : undefined
   // An answered routed request with no reply saved after it (ship review D3): Refresh status only,
   // never Run again (it would repeat the approved step), and the composer waits while one can land.
-  const lastTurn = turns[turns.length - 1]
+  // The person's latest turn: a message the agent wrote on its own after it is no reply to it.
+  const lastTurn = turns.findLast((t) => !t.cycle)
   // This tab saw the attempt finish (its stream's terminal, with or without text): nothing more is
   // coming for it, so a reply history never shows won't hold the composer. Not an "empty" end on
   // its own: a resume cut right after the sub-agent's COMPLETED also reads as one.
@@ -369,6 +387,28 @@ function SessionView({
   // turn here; the registry also skips a turn this tab just ran, and reads each task once.
   const runningTurn = codingChat ? (codingSession.data?.running_turn_id ?? null) : null
   const sessionAgent = codingSession.data?.agent_id ?? agent?.id ?? null
+  // Subagents that work on after a turn's answer (its background phase): followed while this page is open, laid over
+  // the turn that launched them, and listed in the agent map beside the composer.
+  const background = useSessionBackground({
+    sessionId,
+    enabled: codingChat,
+    agentId: sessionAgent,
+    running: codingSession.data?.background,
+    turns,
+    historyUpdatedAt: history.dataUpdatedAt,
+  })
+  const agentEntries = useAgentMap(turns, background.news, codingChat)
+  // A subagent's question while its background phase works is answered where it shows (its row, the agent map): it
+  // holds neither the turn nor the composer. A message sent meanwhile hands the session over; the new turn asks again.
+  const paused =
+    pending.some(
+      (r) =>
+        !(
+          codingChat &&
+          subagentAsked(r.question) &&
+          (background.working || background.ownsRequest(r))
+        ),
+    ) || live?.phase === 'paused'
   const awaiting =
     !lastTurn?.live && lastTurn?.user && lastTurn.replies.length === 0 ? lastTurn.user : null
   const awaitingId = awaiting?.id
@@ -413,8 +453,73 @@ function SessionView({
     }
   }
   const onSend = () => {
-    if (registry.isExecutionUnknown(sessionId) || status === 'unconfirmed') setConfirm('send')
+    if (mode.kind === 'streaming' && mode.steer && live) void doSteer(live.id)
+    else if (registry.isExecutionUnknown(sessionId) || status === 'unconfirmed') setConfirm('send')
     else void doSend()
+  }
+
+  // Steering ("Steering a running turn"): Claude Code and Codex take a message while their turn runs, into that turn.
+  const steer = useSteerTurn(sessionId)
+  /** This tab's messages to a running turn (by its id): taken (202), or queued till it ends (409 turn_not_running). */
+  const [steers, setSteers] = useState<readonly Steer[]>([])
+  /** `409 steering_unsupported`: the composer locks while a turn runs, as for every other harness. */
+  const [steerOff, setSteerOff] = useState(false)
+  const steerable = !steerOff && (harnessId === 'claude-code' || harnessId === 'codex')
+  const doSteer = async (turn: string) => {
+    const text = draft.trim()
+    setDraft('')
+    setSendError(null)
+    try {
+      const { message_id: id } = await steer.mutateAsync(text)
+      setSteers((s) => [...s, { id, text, turn }])
+    } catch (err) {
+      const code = err instanceof ApiError && err.status === 409 ? err.code : null
+      if (code === 'turn_not_running')
+        return sendAfterTurn({ id: `queued:${turn}:${steers.length}`, text, turn, queued: true })
+      setDraft(text)
+      if (code === 'steering_unsupported') setSteerOff(true)
+      else setSendError(err)
+    }
+  }
+  /** `fn` once this chat's turn isn't running here: now, or as it ends. */
+  const whenSettled = (fn: (t: LiveTurn | undefined) => void) => {
+    const running = () => isLivePhase(registry.get(sessionId)?.phase ?? 'done')
+    if (!running()) return fn(registry.get(sessionId))
+    const stop = registry.subscribe(() => {
+      if (running()) return
+      stop()
+      fn(registry.get(sessionId))
+    })
+  }
+  // The turn was ending (409 turn_not_running): the message shows as queued, then is a new turn once this tab's has
+  // ended and let go of its lock (as a queued resume waits, `turnCore.ts` `run`). The server lets go of the session a
+  // moment later, so a refusal as busy is tried once more.
+  const sendAfterTurn = (queued: Steer) => {
+    if (!agent) return
+    const input = directInput(agent.id, queued.text)
+    setSteers((s) => [...s, queued])
+    const failed = (err: unknown) => setSendError(err)
+    whenSettled(() =>
+      setTimeout(() => {
+        setSteers((s) => s.filter((x) => x !== queued))
+        void registry.send(input).then(
+          (sent) =>
+            whenSettled((t) => {
+              if (t?.id === sent.id && t.phase === 'error' && BUSY.has(t.error?.key ?? ''))
+                setTimeout(
+                  () => void registry.runAgain(sessionId).catch(failed),
+                  agentTuning.STEER_BUSY_RETRY_MS,
+                )
+            }),
+          (err: unknown) => {
+            // Nothing was sent: the message goes back to the box, before anything typed since.
+            const typed = readDraft(userId, sessionId).trim()
+            setDraft(typed ? `${queued.text}\n\n${typed}` : queued.text)
+            failed(err)
+          },
+        )
+      }, 0),
+    )
   }
   const doRunAgain = () => {
     // Never re-send a routed message whose request was answered: that repeats the approved step (D3).
@@ -471,6 +576,19 @@ function SessionView({
           req.already_resolved ||
           req.already_canceled ||
           (req.status !== 'resolved' && req.status !== 'rejected')
+        ) {
+          refresh()
+          requestAnimationFrame(() => focusIfIdle(composer.current))
+          return
+        }
+        // A coding agent's approval is never resumed (the server refuses a reconnect for one): its answer reaches the
+        // agent where it waits, and the turn's or the background phase's own stream shows what follows (a turn whose
+        // stream this tab lost is picked up by `reattach`). Its `execution.task_id` is null, so this goes by its origin
+        // and question, and by the session being a coding one, never only by `ownsRequest`.
+        if (
+          codingChat ||
+          isCodingApproval(req.execution?.origin, req.question) ||
+          background.ownsRequest(req)
         ) {
           refresh()
           requestAnimationFrame(() => focusIfIdle(composer.current))
@@ -606,6 +724,8 @@ function SessionView({
   }
 
   const readOnly = target.kind === 'readonly'
+  // A coding turn whose Stop was pressed and hasn't landed (`codingStopping`): Stop reads "Stopping…" and a line counts.
+  const stopping = codingChat && codingStopping(live)
   // A parked agent takes messages: the message wakes it (`acceptsMessages` in ./target). Inline, not that
   // call: a call here makes the React Compiler re-render every turn on each tick (ChatPage.tick.test).
   const takesMessages = agent?.status === 'running' || agent?.status === 'parked'
@@ -618,8 +738,18 @@ function SessionView({
       (live.phase === 'waiting' || live.phase === 'streaming') &&
       live.operation !== 'resume' &&
       live.chatMode === 'direct'
-        ? // A coding turn's Stop cancels the turn itself, not only the reading.
-          { kind: 'streaming', stopLabel: codingChat ? copy.stopTurn : undefined }
+        ? // A coding turn's Stop cancels the turn itself, not only the reading; Esc in the box stops it too, and once
+          // pressed it reads "Stopping…" until the turn ends.
+          codingChat
+          ? {
+              kind: 'streaming',
+              stopLabel: copy.stopTurn,
+              stopping,
+              escape: true,
+              // Only once the turn streams: not while it is dispatched or its sandbox starts.
+              steer: steerable && !stopping && live.phase === 'streaming' && !live.state.sandbox,
+            }
+          : { kind: 'streaming' }
         : { kind: 'locked' }
   else if (live?.phase === 'loading_saved')
     mode = { kind: 'locked', reason: copy.loadingSavedReply }
@@ -678,6 +808,7 @@ function SessionView({
                 repo: codingSession.data?.workspace_repo ?? null,
                 onSuspend: () => void onSuspend(),
                 suspending: codingSuspend.pendingId === sessionId,
+                agentsWorking: background.working,
               }
             : undefined
         }
@@ -739,29 +870,61 @@ function SessionView({
             </p>
           ) : null}
           {!turns.length && isMetadataOnly(row) ? <MetadataOnly /> : null}
-          {turns.map((t, i) => (
-            <TurnView
-              key={t.key}
-              turn={t}
-              latest={i === turns.length - 1}
-              agentName={agentName}
-              agentId={agent?.id ?? null}
-              sessionId={sessionId}
-              status={i === turns.length - 1 ? status : null}
-              handlers={handlers}
-              focusRequestId={focusRequestId}
-              recorded={target.kind === 'readonly' && target.why === 'recorded'}
-              harness={harness}
-              routed={
-                routed
-                  ? {
-                      agents: dir.data,
-                      endFor,
-                      resume,
-                      resumedAsker,
-                    }
-                  : undefined
-              }
+          {turns.map((t) => (
+            <Fragment key={t.key}>
+              {t.cycle && t.replies[0] ? (
+                <SavedCycleMessage
+                  message={t.replies[0]}
+                  origin={t.cycle.origin}
+                  harness={harness ?? agentName}
+                />
+              ) : (
+                <TurnView
+                  turn={t}
+                  latest={t === lastTurn}
+                  agentName={agentName}
+                  agentId={agent?.id ?? null}
+                  sessionId={sessionId}
+                  status={t === lastTurn ? status : null}
+                  handlers={handlers}
+                  focusRequestId={focusRequestId}
+                  recorded={target.kind === 'readonly' && target.why === 'recorded'}
+                  harness={harness}
+                  background={background.news.get(t.key)}
+                  heldRequests={heldRequests}
+                  steers={steers}
+                  routed={
+                    routed
+                      ? {
+                          agents: dir.data,
+                          endFor,
+                          resume,
+                          resumedAsker,
+                        }
+                      : undefined
+                  }
+                />
+              )}
+              {background.cycles.get(t.key)?.map((c) => (
+                <CycleMessage
+                  key={c.key}
+                  coding={c.coding}
+                  text={c.coding.reply}
+                  running={c.running}
+                  harness={harness ?? agentName}
+                  origin={c.origin ?? ''}
+                />
+              ))}
+            </Fragment>
+          ))}
+          {background.cycles.get('end')?.map((c) => (
+            <CycleMessage
+              key={c.key}
+              coding={c.coding}
+              text={c.coding.reply}
+              running={c.running}
+              harness={harness ?? agentName}
+              origin={c.origin ?? ''}
             />
           ))}
           {shownState === 'parked' && !liveNow ? (
@@ -780,6 +943,17 @@ function SessionView({
           ends={[...ends.values()].filter((e) => e.sessionId === sessionId)}
         />
       ) : null}
+      {codingChat ? (
+        <StopProgress
+          live={live}
+          agentName={agentName}
+          // The turn's end says so (`announcement`: the agent may still be running).
+          onForceStop={() => {
+            registry.forceStop(sessionId)
+            composer.current?.focus()
+          }}
+        />
+      ) : null}
       <SendError error={sendError} />
       <AttachNotes notes={attachments.rejected} />
       {/* A recorded or removed-agent chat: the read-only notice takes the composer's place (v1c §5.5). */}
@@ -795,10 +969,38 @@ function SessionView({
           value={draft}
           // No attachments in a coding session's turns yet.
           attachments={codingChat ? undefined : attachments}
+          // A coding session's "/" menu: its harness's commands (none listed before its first turn).
+          commands={codingChat ? sessionCommands(codingSession.data) : undefined}
           onChange={setDraft}
           onSend={onSend}
-          onStop={() => registry.stop(sessionId)}
-          targetSlot={<SessionModeSlot agent={agent} sessionId={sessionId} />}
+          onStop={() => {
+            // Said once, as it's pressed; the turn's end says "This turn was stopped."
+            if (codingChat && live?.coding && !live.stopped) announce(copy.announceStopping)
+            registry.stop(sessionId)
+          }}
+          targetSlot={
+            <>
+              <SessionModeSlot
+                agent={agent}
+                sessionId={sessionId}
+                runningMode={
+                  live && isLivePhase(live.phase)
+                    ? (live.state.coding.mode?.canonical ?? null)
+                    : null
+                }
+              />
+              {codingChat ? (
+                <AgentMap
+                  sessionId={sessionId}
+                  entries={agentEntries}
+                  transcripts={harnessId !== 'opencode'}
+                  onStopAll={background.stopAll}
+                  stoppingAll={background.stoppingAll}
+                  ended={background.ended}
+                />
+              ) : null}
+            </>
+          }
           onGoToRequest={goToRequest}
           onNewChat={() =>
             void (codingChat

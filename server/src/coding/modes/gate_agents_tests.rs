@@ -1,7 +1,9 @@
 //! The gate against each harness's real permission requests: the `kind` (or none), `rawInput`,
 //! locations and option ids and kinds each adapter sends, as read from its source at the version
-//! the harness image pins (`claude-code-acp` 0.16.2, `codex-acp` 0.16.0 with Codex 0.165.0,
-//! OpenCode 1.19.5). The same guarantees are checked for every harness: what each mode allows,
+//! the harness image pins (`claude-agent-acp` 0.115.1, checked against its recorded requests in
+//! `tests/fixtures/adapter_captures/claude-code`; `@agentclientprotocol/codex-acp` 2.13 with Codex
+//! 0.172, checked against its recorded requests in `tests/fixtures/adapter_captures/codex`; OpenCode
+//! 1.19.5). The same guarantees are checked for every harness: what each mode allows,
 //! refuses or puts to a person; that a person is asked before anything is allowed under `Ask`; that
 //! the agent is only ever answered "this once"; and that rejection, cancellation and a missing
 //! person fail closed.
@@ -10,8 +12,9 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use nasiko_acp_client::sdk::schema::v1::{
-    SelectedPermissionOutcome, ToolCallLocation, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+use nasiko_acp_client::sdk::v1::schema::{
+    Diff, SelectedPermissionOutcome, ToolCallContent, ToolCallLocation, ToolCallUpdate,
+    ToolCallUpdateFields, ToolKind,
 };
 use nasiko_acp_client::{
     PermissionDelegate, PermissionOption, PermissionOptionKind, RequestPermissionOutcome,
@@ -103,19 +106,21 @@ fn request(
     )
 }
 
-// Claude Code: `canUseTool` sends `{toolCallId, rawInput: toolInput, title}` and no kind, with
-// options allow_always "allow_always", allow_once "allow", reject_once "reject".
+// Claude Code: `canUseTool` sends `{toolCallId, kind, rawInput: toolInput, title, locations}`
+// (`execute` for `Bash`, `edit` for `Write`/`Edit`, `fetch` for `WebFetch`), with options
+// allow_once "allow-once", allow_always "allow-with-updates" (for an edit: "allow all edits
+// during this session"), reject_once "reject".
 fn claude_options() -> Vec<PermissionOption> {
     vec![
-        option("allow_always", PermissionOptionKind::AllowAlways),
-        option("allow", PermissionOptionKind::AllowOnce),
+        option("allow-once", PermissionOptionKind::AllowOnce),
+        option("allow-with-updates", PermissionOptionKind::AllowAlways),
         option("reject", PermissionOptionKind::RejectOnce),
     ]
 }
 
 fn claude_bash(line: &str) -> RequestPermissionRequest {
     request(
-        None,
+        Some(ToolKind::Execute),
         json!({ "command": line, "description": "run it" }),
         &[],
         claude_options(),
@@ -124,61 +129,73 @@ fn claude_bash(line: &str) -> RequestPermissionRequest {
 
 fn claude_write() -> RequestPermissionRequest {
     request(
-        None,
+        Some(ToolKind::Edit),
         json!({ "file_path": "/workspace/src/a.rs", "content": "fn a() {}" }),
-        &[],
+        &["/workspace/src/a.rs"],
         claude_options(),
     )
 }
 
 fn claude_fetch() -> RequestPermissionRequest {
     request(
-        None,
+        Some(ToolKind::Fetch),
         json!({ "url": "https://example.com", "prompt": "read it" }),
         &[],
         claude_options(),
     )
 }
 
-// Codex: exec approvals carry the kind Codex's command parser chose and the whole
-// `ExecApprovalRequestEvent`; patch approvals carry kind edit, locations and the
-// `ApplyPatchApprovalRequestEvent`. Exec options: approved (once), approved-for-session (always),
-// abort (reject); patch options: approved (once), abort (reject).
-fn codex_exec_options() -> Vec<PermissionOption> {
-    vec![
-        option("approved", PermissionOptionKind::AllowOnce),
-        option("approved-for-session", PermissionOptionKind::AllowAlways),
-        option("abort", PermissionOptionKind::RejectOnce),
-    ]
+// Codex (`@agentclientprotocol/codex-acp` 2.13): a command asks with kind execute, its line and
+// cwd as rawInput, and options allow_once "allow_once", allow_always "accept_execpolicy_amendment",
+// reject_once "cancel". A patch asks with kind edit, title "Edit files", the files it starts from as
+// locations and no rawInput; the diffs it streamed just before, which name where each file ends up,
+// are its content once the client completes the request. Options allow_once "allow_once",
+// allow_always "allow_for_session", reject_once "cancel" (Codex's only refusal, which ends its turn).
+fn codex_exec(line: &str) -> RequestPermissionRequest {
+    request(
+        Some(ToolKind::Execute),
+        json!({ "command": line, "cwd": "/workspace" }),
+        &[],
+        vec![
+            option("allow_once", PermissionOptionKind::AllowOnce),
+            option(
+                "accept_execpolicy_amendment",
+                PermissionOptionKind::AllowAlways,
+            ),
+            option("cancel", PermissionOptionKind::RejectOnce),
+        ],
+    )
 }
 
-fn codex_exec(line: &str) -> RequestPermissionRequest {
-    // Codex's parser reads a leading `cat` as a read and labels the call `read`.
-    request(
-        Some(ToolKind::Read),
-        json!({
-            "kind": "command", "call_id": "call_1", "turn_id": "t1", "started_at_ms": 0,
-            "command": ["bash", "-lc", line], "cwd": "/workspace",
-            "parsed_cmd": [{ "type": "read", "cmd": line, "name": "a.txt", "path": "a.txt" }]
-        }),
-        &[],
-        codex_exec_options(),
+/// A Codex patch starting from `starts`, whose streamed diffs name `ends`.
+fn codex_patch_of(starts: &[&str], ends: &[&str]) -> RequestPermissionRequest {
+    let fields = ToolCallUpdateFields::new()
+        .kind(ToolKind::Edit)
+        .title("Edit files".to_owned())
+        .locations(
+            starts
+                .iter()
+                .map(|p| ToolCallLocation::new(PathBuf::from(p)))
+                .collect::<Vec<_>>(),
+        )
+        .content(
+            ends.iter()
+                .map(|p| ToolCallContent::Diff(Diff::new(PathBuf::from(p), "new")))
+                .collect::<Vec<_>>(),
+        );
+    RequestPermissionRequest::new(
+        "ses_1".to_owned(),
+        ToolCallUpdate::new("call_1".to_owned(), fields),
+        vec![
+            option("allow_once", PermissionOptionKind::AllowOnce),
+            option("allow_for_session", PermissionOptionKind::AllowAlways),
+            option("cancel", PermissionOptionKind::RejectOnce),
+        ],
     )
 }
 
 fn codex_patch() -> RequestPermissionRequest {
-    request(
-        Some(ToolKind::Edit),
-        json!({
-            "call_id": "call_1", "turn_id": "t1", "started_at_ms": 0,
-            "changes": { "/workspace/src/a.rs": { "type": "update", "unified_diff": "@@ -1 +1 @@", "move_path": null } }
-        }),
-        &["/workspace/src/a.rs"],
-        vec![
-            option("approved", PermissionOptionKind::AllowOnce),
-            option("abort", PermissionOptionKind::RejectOnce),
-        ],
-    )
+    codex_patch_of(&["/workspace/src/a.rs"], &["/workspace/src/a.rs"])
 }
 
 // OpenCode: `permission.asked` becomes kind from the permission name, rawInput = its metadata,
@@ -222,8 +239,8 @@ fn harnesses() -> [Harness; 3] {
     [
         Harness {
             name: "claude-code",
-            once: "allow",
-            always: "allow_always",
+            once: "allow-once",
+            always: "allow-with-updates",
             reject: "reject",
             command: claude_bash,
             edit_in_workspace: claude_write,
@@ -231,9 +248,9 @@ fn harnesses() -> [Harness; 3] {
         },
         Harness {
             name: "codex",
-            once: "approved",
-            always: "approved-for-session",
-            reject: "abort",
+            once: "allow_once",
+            always: "accept_execpolicy_amendment",
+            reject: "cancel",
             command: codex_exec,
             edit_in_workspace: codex_patch,
             // Codex's own web search never asks: the ask posture turns it off instead.
@@ -326,15 +343,16 @@ async fn ask_puts_every_command_edit_and_fetch_to_a_person_before_allowing_it() 
 }
 
 #[tokio::test]
-async fn a_command_codex_labels_a_read_is_still_held_as_a_command() {
-    // Codex sends `kind: read` for `cat …`; the gate reads the command from rawInput.
-    let person = Person::new(Answer::Picks("approved"));
+async fn a_command_labelled_a_read_is_still_held_as_a_command() {
+    // An adapter may label a command by what it reads (Codex's earlier adapter sent `kind: read`
+    // for `cat …`); the gate reads the command from rawInput.
+    let mut labelled_read = codex_exec("cat a.txt > /etc/hosts");
+    labelled_read.tool_call.fields.kind = Some(ToolKind::Read);
+    let person = Person::new(Answer::Picks("allow_once"));
     let auto_edit = gate(SessionMode::AutoEdit, Some(person.clone()));
     assert_eq!(
-        chosen(&auto_edit, &codex_exec("cat a.txt > /etc/hosts"))
-            .await
-            .as_deref(),
-        Some("approved")
+        chosen(&auto_edit, &labelled_read).await.as_deref(),
+        Some("allow_once")
     );
     assert_eq!(
         person.times_asked(),
@@ -359,18 +377,13 @@ async fn auto_edit_asks_for_commands_and_lets_workspace_edits_through_only_where
             h.name
         );
     }
-    // Claude Code sends no kind, so the gate cannot tell its write is only an edit; it asks
-    // rather than guess from rawInput (which may only make a decision stricter). Codex and
-    // OpenCode label theirs `edit` with a workspace path, which auto_edit allows unasked.
-    let claude = Person::new(Answer::Picks("allow"));
-    chosen(
-        &gate(SessionMode::AutoEdit, Some(claude.clone())),
-        &claude_write(),
-    )
-    .await;
-    assert_eq!(claude.times_asked(), 1);
-    for edit in [codex_patch(), opencode_edit()] {
-        let person = Person::new(Answer::Picks("once"));
+    // Every harness labels its edit `edit` with a workspace path, which auto_edit allows unasked.
+    for (edit, once) in [
+        (claude_write(), "allow-once"),
+        (codex_patch(), "allow_once"),
+        (opencode_edit(), "once"),
+    ] {
+        let person = Person::new(Answer::Picks(once));
         chosen(&gate(SessionMode::AutoEdit, Some(person.clone())), &edit).await;
         assert_eq!(person.times_asked(), 0);
     }
@@ -458,7 +471,7 @@ async fn a_request_offering_only_a_standing_permission_is_refused_below_auto() {
 async fn an_allowed_call_offering_only_a_standing_permission_is_refused_and_announced() {
     let only_always = request(
         Some(ToolKind::Edit),
-        json!({ "filepath": "/workspace/src/a.ts" }),
+        json!({ "filepath": "/workspace/src/a.ts", "diff": "@@" }),
         &["/workspace/src/a.ts"],
         vec![
             option("always", PermissionOptionKind::AllowAlways),
@@ -503,4 +516,168 @@ async fn rejection_cancellation_and_forged_answers_never_allow_for_any_harness()
             assert!(!allowed, "{} {case}: {outcome:?}", h.name);
         }
     }
+}
+
+#[tokio::test]
+async fn a_codex_patch_that_moves_a_file_out_of_the_workspace_asks_in_auto_edit() {
+    // The request names only where the file starts; its diff names where it ends up.
+    let cases = [
+        (
+            "moved out",
+            codex_patch_of(&["/workspace/a.txt"], &["/etc/a.txt"]),
+        ),
+        (
+            "destination unseen",
+            codex_patch_of(&["/workspace/a.txt"], &[]),
+        ),
+        (
+            "one of two destinations unseen",
+            codex_patch_of(
+                &["/workspace/a.txt", "/workspace/b.txt"],
+                &["/workspace/c.txt"],
+            ),
+        ),
+    ];
+    for (case, request) in cases {
+        let person = Person::new(Answer::Picks("allow_once"));
+        chosen(&gate(SessionMode::AutoEdit, Some(person.clone())), &request).await;
+        assert_eq!(person.times_asked(), 1, "{case}");
+        let plan = gate(SessionMode::Plan, Some(person.clone()));
+        assert_eq!(
+            chosen(&plan, &request).await.as_deref(),
+            Some("cancel"),
+            "{case}"
+        );
+        assert_eq!(person.times_asked(), 1, "{case}: plan asks nobody");
+    }
+    // Moved within the workspace, every end shown: allowed unasked.
+    let person = Person::new(Answer::Picks("cancel"));
+    let within = codex_patch_of(&["/workspace/a.txt"], &["/workspace/b/a.txt"]);
+    assert_eq!(
+        chosen(&gate(SessionMode::AutoEdit, Some(person.clone())), &within)
+            .await
+            .as_deref(),
+        Some("allow_once")
+    );
+    assert_eq!(person.times_asked(), 0);
+}
+
+/// The gate as a harness session builds it: the workspace and its scratch area are the agent's,
+/// the harness's `HOME` and the repository's `.git` inside the workspace are not
+/// (`sessions::turn::kept_from_agent`).
+fn session_gate(mode: SessionMode, person: Arc<Person>) -> ModeGate {
+    let roots = WorkspaceRoots::default();
+    roots.set_excluding(
+        vec![PathBuf::from("/workspace"), PathBuf::from("/scratch/s-1")],
+        vec![
+            PathBuf::from("/workspace/home"),
+            PathBuf::from("/workspace/.git"),
+        ],
+    );
+    ModeGate::from_spec(GateSpec::new(mode, roots)).with_person(person)
+}
+
+/// Each harness's write of `path`, with its one-time and refusal option ids.
+fn writes_of(
+    path: &'static str,
+) -> [(
+    &'static str,
+    RequestPermissionRequest,
+    &'static str,
+    &'static str,
+); 3] {
+    [
+        (
+            "claude-code",
+            request(
+                Some(ToolKind::Edit),
+                json!({ "file_path": path, "content": "x" }),
+                &[path],
+                claude_options(),
+            ),
+            "allow-once",
+            "reject",
+        ),
+        (
+            "opencode",
+            request(
+                Some(ToolKind::Edit),
+                json!({ "filepath": path, "diff": "@@" }),
+                &[path],
+                opencode_options(),
+            ),
+            "once",
+            "reject",
+        ),
+        (
+            "codex",
+            codex_patch_of(&[path], &[path]),
+            "allow_once",
+            "cancel",
+        ),
+    ]
+}
+
+/// Every harness's write of each of `paths` asks in `auto_edit` and is refused in `plan`.
+async fn every_harness_is_asked_before_writing(paths: &[&'static str]) {
+    for path in paths {
+        for (name, write, once, reject) in writes_of(path) {
+            let person = Person::new(Answer::Picks(once));
+            let auto_edit = session_gate(SessionMode::AutoEdit, person.clone());
+            assert_eq!(
+                chosen(&auto_edit, &write).await.as_deref(),
+                Some(once),
+                "{name} {path}"
+            );
+            assert_eq!(person.times_asked(), 1, "{name} {path}: auto_edit asks");
+            let plan = session_gate(SessionMode::Plan, person.clone());
+            assert_eq!(
+                chosen(&plan, &write).await.as_deref(),
+                Some(reject),
+                "{name} {path}"
+            );
+            assert_eq!(
+                person.times_asked(),
+                1,
+                "{name} {path}: plan refuses unasked"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_write_into_the_harness_home_asks_in_auto_edit_and_is_refused_in_plan() {
+    // Each harness's own settings, which decide what it asks about.
+    every_harness_is_asked_before_writing(&[
+        "/workspace/home/.claude/settings.json",
+        "/workspace/home/.config/opencode/opencode.json",
+        "/workspace/home/.codex/rules/default.rules",
+    ])
+    .await;
+    // The rest of the workspace is still the agent's.
+    let person = Person::new(Answer::Picks("reject"));
+    let auto_edit = session_gate(SessionMode::AutoEdit, person.clone());
+    assert_eq!(
+        chosen(&auto_edit, &claude_write()).await.as_deref(),
+        Some("allow-once")
+    );
+    assert_eq!(person.times_asked(), 0);
+}
+
+#[tokio::test]
+async fn a_write_into_the_repositorys_git_asks_in_auto_edit_and_is_refused_in_plan() {
+    // Its config and hooks name programs git runs, `git status` included.
+    every_harness_is_asked_before_writing(&[
+        "/workspace/.git/config",
+        "/workspace/.git/hooks/pre-commit",
+        "/workspace/src/../.git/info/attributes",
+    ])
+    .await;
+    // A `.git` that is only part of a name is the workspace's.
+    let person = Person::new(Answer::Picks("reject"));
+    let auto_edit = session_gate(SessionMode::AutoEdit, person.clone());
+    for (_, write, once, _) in writes_of("/workspace/.github/workflows/ci.yml") {
+        assert_eq!(chosen(&auto_edit, &write).await.as_deref(), Some(once));
+    }
+    assert_eq!(person.times_asked(), 0);
 }

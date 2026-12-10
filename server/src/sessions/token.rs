@@ -27,6 +27,7 @@ use nasiko_secrets::SecretsCrypto;
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use super::background::SandboxRestarts;
 use super::identity::SANDBOX_TOKEN_TTL_SECS;
 use super::keys::session_key;
 use super::model::SessionRow;
@@ -39,6 +40,11 @@ use crate::state::AppState;
 /// lands), so a sandbox never runs on a token about to lapse.
 pub const RENEW_WITHIN_SECS: u64 = 24 * 3600;
 const _: () = assert!(RENEW_WITHIN_SECS < SANDBOX_TOKEN_TTL_SECS);
+// A turn and its background phase run on the token their turn started with, which is renewed only
+// then: the config caps them together at what that token is sure to have left. A renewal that
+// waits for background agents (`ensure_sandbox_token`) starts the turn on less than that; the first
+// turn with none running renews it.
+const _: () = assert!(nasiko_config::HARNESS_RUN_MAX_SECS <= RENEW_WITHIN_SECS);
 
 /// Why the stored token could not be read or written.
 #[derive(Debug, thiserror::Error)]
@@ -232,6 +238,9 @@ pub struct TokenNeeds<'a> {
     pub agent_id: Uuid,
     pub user_id: Uuid,
     pub flow_id: &'a str,
+    /// Whether the sandbox may be stopped for a renewal that can wait: not while background agents
+    /// work in it.
+    pub(crate) restarts: SandboxRestarts,
 }
 
 fn setup(what: &str, error: impl std::fmt::Display) -> CodingTurnError {
@@ -242,6 +251,11 @@ fn setup(what: &str, error: impl std::fmt::Display) -> CodingTurnError {
 /// otherwise a new one. Replacing a token that a sandbox may be carrying stops that sandbox first
 /// ([`stop_for_new_env`], which keeps its files) so the next acquire brings it up on the new
 /// token, and revokes the old token. Why a token was replaced is logged.
+///
+/// A token that only nears its expiry still works, so while background agents work in the sandbox
+/// (`restarts` deferred) it is kept, and replaced by the first turn that starts with none: stopping
+/// the sandbox would stop them. One that cannot be used at all is replaced whatever runs, since a
+/// sandbox on it works no more.
 ///
 /// Stopping and revoking are destructive and happen on this turn's say-so, so when there is
 /// anything to destroy the lease is confirmed first, and the revoke acts only on the token this
@@ -259,6 +273,10 @@ pub async fn ensure_sandbox_token(needs: &TokenNeeds<'_>) -> Result<String, Codi
     let replace_because = match load_sandbox_token(&state.db, session_id, agent_id).await {
         Ok(Some(token)) => match token_use(state, &token).await? {
             TokenUse::Usable => return Ok(token),
+            TokenUse::NearExpiry if needs.restarts == SandboxRestarts::Deferred => {
+                tracing::info!(%session_id, "the sandbox token nears its expiry; its renewal waits while background agents work in the sandbox");
+                return Ok(token);
+            }
             other => format!("{other:?}"),
         },
         Ok(None) => "none stored".to_owned(),
@@ -414,6 +432,7 @@ mod tests {
             volume_ref: None,
             turn_owner: None,
             lease_expires_at: None,
+            lease_live: false,
             turn_fence: 1,
             last_turn_at: None,
             active_turn_id: None,
@@ -426,6 +445,8 @@ mod tests {
             available_modes: None,
             ask_posture: false,
             sandbox_posture: None,
+            available_commands: None,
+            last_turn_state: None,
             created_at: Utc::now(),
         }
     }

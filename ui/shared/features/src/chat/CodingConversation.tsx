@@ -16,6 +16,7 @@ export function CodingConversation({
   railButton,
   newSessionRef,
   stepper,
+  panelButton,
 }: {
   sessionId: string
   userId: string
@@ -28,6 +29,8 @@ export function CodingConversation({
   newSessionRef: RefObject<HTMLAnchorElement | null>
   /** Previous/Next through the workspace's rail. */
   stepper: ReactNode
+  /** Opens and closes the workspace's side panel (the session's files), at the end of the header's actions. */
+  panelButton?: ReactNode
 }) {
   const registry = useChatRegistry(userId)
   return (
@@ -40,7 +43,7 @@ export function CodingConversation({
       search={search}
       railButton={railButton}
       newChatRef={newSessionRef}
-      code={{ stepper }}
+      code={{ stepper, panelButton }}
     />
   )
 }

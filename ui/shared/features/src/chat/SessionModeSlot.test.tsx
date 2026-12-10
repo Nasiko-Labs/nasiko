@@ -54,11 +54,9 @@ async function requestedPaths(run: () => Promise<void> | void): Promise<string[]
 afterEach(() => act(() => announce('')))
 
 describe('the mode picker in a chat with a harness agent', () => {
-  it('shows the session’s mode, here the default for a session that never picked one', async () => {
+  it('shows the session’s mode, here its harness’s default for a session that never picked one', async () => {
     renderSlot(harnessAgent, SESSION_MODE_IDS.fresh)
-    expect(
-      await screen.findByRole('button', { name: 'Session mode: Ask (default)' }),
-    ).toBeInTheDocument()
+    expect(await screen.findByRole('button', { name: 'Session mode: Manual' })).toBeInTheDocument()
   })
 
   it('shows the mode a session already picked', async () => {
@@ -69,8 +67,8 @@ describe('the mode picker in a chat with a harness agent', () => {
   it('says a pick through the chat’s live region, not a second one', async () => {
     renderSlot(harnessAgent, SESSION_MODE_IDS.fresh)
     const user = userEvent.setup()
-    await user.click(await screen.findByRole('button', { name: 'Session mode: Ask (default)' }))
-    await user.click(await screen.findByTestId('mode-row-plan'))
+    await user.click(await screen.findByRole('button', { name: 'Session mode: Manual' }))
+    await user.click(await screen.findByTestId('mode-row-agent:plan'))
     await waitFor(() => expect(screen.getByRole('status')).toHaveTextContent(/plan/i))
     expect(screen.getAllByRole('status')).toHaveLength(1)
   })

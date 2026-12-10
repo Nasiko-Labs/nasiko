@@ -23,8 +23,10 @@ import {
   codingSessionKeys,
   readCodingSession,
   resubscribeCodingTask,
+  withSteered,
 } from './coding/api'
 import { clearCodingMemory } from './codingMemory'
+import { clearBackgroundFollows } from './coding/follow'
 import { copy } from './copy'
 import { createSignals, type Signals, type SignalsSnapshot } from './signals'
 import { unwrapMessagesPage } from './normalize'
@@ -100,6 +102,7 @@ function build(client: QueryClient, userId: string): { registry: TurnRegistry; s
     // A page that loads while its coding session runs a turn reads that turn from where it is.
     resubscribeTask: (agentId, taskId, signal) =>
       resubscribeCodingTask(agentId, taskId, uuid(), signal),
+    steered: withSteered,
   })
   const titleOf = (sessionId: string) =>
     sessionRows(client.getQueryData(chatKeys.list)).find((r) => r.session_id === sessionId)
@@ -132,7 +135,10 @@ function build(client: QueryClient, userId: string): { registry: TurnRegistry; s
  * different account, that tab reloads, since a user switch alone doesn't stop turns until a chat page mounts). */
 export function chatRegistry(client: QueryClient, userId: string): TurnRegistry {
   if (current?.userId !== userId) {
-    if (current) clearSessionLookup()
+    if (current) {
+      clearSessionLookup()
+      clearBackgroundFollows()
+    }
     current?.registry.clearAll()
     current?.unwatch()
     current?.signals.dispose()
@@ -144,6 +150,7 @@ export function chatRegistry(client: QueryClient, userId: string): TurnRegistry 
 
 export function clearChatRegistry() {
   clearCodingMemory()
+  clearBackgroundFollows()
   clearSessionLookup()
   clearHitlIndex()
   resetPendingBackoff()

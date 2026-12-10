@@ -6,8 +6,8 @@
 //!
 //! | Harness (adapter) | Request shape | `kind` |
 //! |---|---|---|
-//! | Claude Code (`claude-code-acp` 0.16.2) | `rawInput` = the tool input: `Bash {command}`, `Write {file_path, content}`, `Edit {file_path, old_string, new_string, replace_all?}`, `WebFetch {url}` | none |
-//! | Codex (`codex-acp` 0.16.0) | `rawInput` = Codex's event: exec `{command: [argv], cwd, parsed_cmd}`, patch `{changes: {path: {type: add/update/delete, move_path?}}}` | from Codex's command parser: a command it reads as `cat`/`ls`/`rg` is `read`/`search` |
+//! | Claude Code (`claude-agent-acp` 0.115.1) | `rawInput` = the tool input: `Bash {command}`, `Write {file_path, content}`, `Edit {file_path, old_string, new_string, replace_all?}`, `WebFetch {url}` | none |
+//! | Codex (`@agentclientprotocol/codex-acp` 2.13) | exec: `rawInput` = `{command: "<line>", cwd}`; patch: no `rawInput`, its files in `locations` and its diffs (where each ends up) as content (`action::hides_a_destination`) | `execute` for a command, `edit` for a patch |
 //! | OpenCode (1.19.5) | `rawInput` = the permission's metadata: bash `{command, cwd}`, edit/write `{filepath, diff}`, apply_patch `{files: [{filePath, type, movePath?}]}`, webfetch `{url}`, websearch `{query}` | from the permission name |
 //!
 //! [`Operation::action`] is what the operation amounts to for a mode. The gate takes the stricter of
@@ -250,7 +250,7 @@ mod tests {
         operation_of(&raw).unwrap_or_else(|| panic!("no operation in {raw}"))
     }
 
-    // Claude Code (`claude-code-acp` 0.16.2): rawInput is the tool input.
+    // Claude Code (`claude-agent-acp` 0.115.1): rawInput is the tool input.
 
     #[test]
     fn claude_bash_is_a_command_line() {
@@ -289,7 +289,8 @@ mod tests {
         assert_eq!(fetch.action(), Action::Fetch);
     }
 
-    // Codex (`codex-acp` 0.16.0): rawInput is Codex's approval event.
+    // Codex's own approval event, as its earlier adapter (`@zed-industries/codex-acp` 0.16) sent it
+    // as rawInput: still read, so a request in that shape is held to what it does.
 
     fn codex_exec(argv: Value, parsed: Value) -> Value {
         json!({

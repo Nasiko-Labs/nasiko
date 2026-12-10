@@ -45,18 +45,25 @@ function renderPicker(onPick?: (mode: string) => void) {
 const trigger = (name: string) => screen.findByRole('button', { name: `Session mode: ${name}` })
 
 describe('the session-mode picker on a new chat', () => {
-  it('shows the default, then the pick, without writing anything', async () => {
+  it("shows the harness's default, then the pick, without writing anything", async () => {
     const recorded = recordRequestBodies()
     const picks: string[] = []
     try {
       const user = renderPicker((mode) => picks.push(mode))
-      await user.click(await trigger('Ask (default)'))
-      // The agent's cap (none set: at most Auto-edit) holds Auto back, as on an open session.
-      expect(await screen.findByTestId('mode-row-auto')).toHaveAttribute('aria-disabled', 'true')
-      await user.click(await screen.findByTestId('mode-row-plan'))
+      await user.click(await trigger('Manual'))
+      expect(await screen.findByTestId('mode-row-agent:default')).toHaveAttribute(
+        'aria-checked',
+        'true',
+      )
+      // With no cap set and approvals off, the agent allows its loosest mode, as on an open session.
+      expect(await screen.findByTestId('mode-row-agent:bypassPermissions')).not.toHaveAttribute(
+        'aria-disabled',
+        'true',
+      )
+      await user.click(await screen.findByTestId('mode-row-agent:plan'))
 
       expect(await trigger('Plan')).toBeInTheDocument()
-      expect(picks).toEqual(['plan'])
+      expect(picks).toEqual(['agent:plan'])
       await recorded.flush()
       expect(recorded.requests.map((r) => `${r.method} ${r.url.pathname}`)).toEqual([
         `GET /api/harness-agents/${AGENT}/modes`,

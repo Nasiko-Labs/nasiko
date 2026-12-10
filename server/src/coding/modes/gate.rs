@@ -10,10 +10,10 @@
 //! This is a policy over what the agent says it is doing. An agent that never asks, or mislabels a
 //! tool, is held by the sandbox, not by this.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
-use nasiko_acp_client::sdk::schema::v1::SelectedPermissionOutcome;
+use nasiko_acp_client::sdk::v1::schema::SelectedPermissionOutcome;
 use nasiko_acp_client::{
     PermissionDelegate, PermissionOptionKind, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, select_allow_option, select_reject_option,
@@ -22,12 +22,13 @@ use nasiko_types::session_mode::{Action, PathScope, SessionMode, Verdict, decide
 use serde::Serialize;
 use tokio::sync::mpsc;
 
-use super::action::action_of;
+use super::action::{action_of, hides_a_destination};
 use super::approvals::Approvals;
 use super::event::ModeEvent;
 use super::mcp_call::{McpTool, McpTools, gateway_tool_name, read_only_tool, tool_arguments};
 use super::operation::{Operation, operation_of};
 use super::scope::{WorkspaceRoots, scope_of};
+use crate::coding::subagents::{TurnSubagents, tool_key};
 use crate::coding::turn::CodingTurnEvent;
 
 /// Why a person is being asked, shown on the approval card.
@@ -40,10 +41,10 @@ pub struct AskReason {
 
 /// What a turn needs to build a gate: the mode it enforces, the workspace its paths are judged
 /// against (filled in once the shim reports it), and the turn's approvals, which the permission
-/// gate records and the client methods spend. Cloning shares the roots and the approvals.
+/// gate records and the client methods spend. Cloning shares the mode, the roots and the approvals.
 #[derive(Debug, Clone)]
 pub struct GateSpec {
-    pub mode: SessionMode,
+    pub mode: ModeLevel,
     pub roots: WorkspaceRoots,
     pub approvals: Approvals,
 }
@@ -52,10 +53,33 @@ impl GateSpec {
     /// A spec for `mode` with no workspace known yet and nothing approved.
     pub fn new(mode: SessionMode, roots: WorkspaceRoots) -> Self {
         Self {
-            mode,
+            mode: ModeLevel::new(mode),
             roots,
             approvals: Approvals::default(),
         }
+    }
+}
+
+/// The level a session's mode holds its agent to, read at every decision and shared by everything
+/// that judges the agent's requests (the gate, the file and terminal methods, the MCP tools'
+/// classing), so a mode the person changes while the agent works on in the background applies to
+/// its next request (`sessions::background`). Cloning shares it.
+#[derive(Debug, Clone)]
+pub struct ModeLevel(Arc<Mutex<SessionMode>>);
+
+impl ModeLevel {
+    pub fn new(mode: SessionMode) -> Self {
+        Self(Arc::new(Mutex::new(mode)))
+    }
+
+    /// The level now.
+    pub fn get(&self) -> SessionMode {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Hold the agent to `mode` from its next request on.
+    pub fn set(&self, mode: SessionMode) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = mode;
     }
 }
 
@@ -72,13 +96,16 @@ pub trait AskPerson: Send + Sync {
 
 /// Answers permission requests by the session's mode.
 pub struct ModeGate {
-    mode: SessionMode,
+    mode: ModeLevel,
     roots: WorkspaceRoots,
     approvals: Approvals,
     person: Option<Arc<dyn AskPerson>>,
     notices: Option<mpsc::UnboundedSender<CodingTurnEvent>>,
     /// Classes the MCP gateway's tools and hands a person's approval of one on to the gateway.
     mcp: Option<Arc<dyn McpTools>>,
+    /// Which subagent a request came from, named on a refusal. A subagent's request is held to the
+    /// session's mode exactly as the turn's own is.
+    subagents: Option<TurnSubagents>,
 }
 
 impl ModeGate {
@@ -96,7 +123,19 @@ impl ModeGate {
             person: None,
             notices: None,
             mcp: None,
+            subagents: None,
         }
+    }
+
+    /// The level it holds the agent to now.
+    fn mode(&self) -> SessionMode {
+        self.mode.get()
+    }
+
+    /// Name the subagent behind a refused request, as `subagents` knows it.
+    pub fn with_subagents(mut self, subagents: TurnSubagents) -> Self {
+        self.subagents = Some(subagents);
+        self
     }
 
     /// Hold calls of the MCP gateway's tools to each tool's class, and let a person's approval of
@@ -134,11 +173,11 @@ impl ModeGate {
         action: Action,
     ) -> RequestPermissionResponse {
         let Some(person) = &self.person else {
-            tracing::warn!(mode = %self.mode, %action, "no one to ask; refusing the request");
+            tracing::warn!(mode = %self.mode(), %action, "no one to ask; refusing the request");
             return select_reject_option(request);
         };
         let why = AskReason {
-            mode: self.mode,
+            mode: self.mode(),
             action: action.as_str(),
         };
         person.ask(request, &why).await
@@ -147,7 +186,7 @@ impl ModeGate {
     fn announce_denied(&self, request: &RequestPermissionRequest, action: Action) {
         self.announce(
             request,
-            format!("{} mode does not allow {action}", self.mode),
+            format!("{} mode does not allow {action}", self.mode()),
         );
     }
 
@@ -156,11 +195,17 @@ impl ModeGate {
         let Some(notices) = &self.notices else {
             return;
         };
+        let subagent = self
+            .subagents
+            .as_ref()
+            .and_then(|subagents| subagents.asker(&request.session_id))
+            .map(|asker| asker.id);
         // Best effort: a closed receiver means no one is watching the stream.
         let _ = notices.send(CodingTurnEvent::Mode(ModeEvent::Denied {
-            tool_call_id: request.tool_call.tool_call_id.0.to_string(),
+            tool_call_id: tool_key(subagent.as_deref(), &request.tool_call.tool_call_id.0),
             tool_kind: tool_kind_name(request),
             reason,
+            subagent,
         }));
     }
 }
@@ -187,7 +232,9 @@ impl PermissionDelegate for ModeGate {
         if verdict == Verdict::Ask && approves(request, &answer) {
             match (&mcp, &self.mcp) {
                 (Some(tool), Some(tools)) => {
-                    tools.approve_once(tool, &tool_arguments(request)).await;
+                    tools
+                        .approve_once(tool, &tool_arguments(request), &request.session_id.0)
+                        .await;
                 }
                 (Some(_), None) => {}
                 (None, _) => {
@@ -207,27 +254,27 @@ impl ModeGate {
     /// decision stricter (a shell command Codex labels `read` is still a command) but never looser.
     fn judge(&self, request: &RequestPermissionRequest) -> (Verdict, Action) {
         let intent = action_of(request);
-        let by_kind = (
-            decide(
-                self.mode,
-                intent.action,
-                scope_of(&intent.paths, &self.roots),
-            ),
-            intent.action,
-        );
-        let Some(operation) = request
-            .tool_call
-            .fields
-            .raw_input
-            .as_ref()
-            .and_then(operation_of)
-        else {
+        let fields = &request.tool_call.fields;
+        let operation = fields.raw_input.as_ref().and_then(operation_of);
+        // With nothing in `rawInput` to read the call from, a file it changes must be shown ending
+        // up somewhere, or the call counts as reaching outside the workspace.
+        let scope = if operation.is_none() && hides_a_destination(fields) {
+            PathScope::Outside
+        } else {
+            scope_of(&intent.paths, &self.roots)
+        };
+        let by_kind = (decide(self.mode(), intent.action, scope), intent.action);
+        let Some(operation) = operation else {
             return by_kind;
         };
         let mut paths = intent.paths;
         paths.extend(operation.paths());
         let by_operation = (
-            decide(self.mode, operation.action(), scope_of(&paths, &self.roots)),
+            decide(
+                self.mode(),
+                operation.action(),
+                scope_of(&paths, &self.roots),
+            ),
             operation.action(),
         );
         stricter(by_kind, by_operation)
@@ -245,7 +292,7 @@ impl ModeGate {
     fn judge_mcp(&self, request: &RequestPermissionRequest, tool: &McpTool) -> (Verdict, Action) {
         let intent = action_of(request);
         let mut verdict = (
-            decide(self.mode, tool.action, PathScope::NoPaths),
+            decide(self.mode(), tool.action, PathScope::NoPaths),
             tool.action,
         );
         if names_a_side_effect(intent.action) {
@@ -253,7 +300,7 @@ impl ModeGate {
                 verdict,
                 (
                     decide(
-                        self.mode,
+                        self.mode(),
                         intent.action,
                         scope_of(&intent.paths, &self.roots),
                     ),
@@ -275,7 +322,11 @@ impl ModeGate {
             verdict = stricter(
                 verdict,
                 (
-                    decide(self.mode, operation.action(), scope_of(&paths, &self.roots)),
+                    decide(
+                        self.mode(),
+                        operation.action(),
+                        scope_of(&paths, &self.roots),
+                    ),
                     operation.action(),
                 ),
             );
@@ -285,7 +336,8 @@ impl ModeGate {
 
     /// An answer that lets the request run only this once. Every adapter offers a standing
     /// permission (`allow_always`: Claude Code's and OpenCode's "always", Codex's
-    /// "approved-for-session") that it would remember and act on without asking again, past later
+    /// `accept_execpolicy_amendment` and `allow_for_session`) that it would remember and act on
+    /// without asking again, past later
     /// mode changes and past Nasiko. Such an answer becomes the request's `allow_once` option; with
     /// none to give, it is refused below `auto` (at `auto` nothing is held back).
     ///
@@ -308,13 +360,13 @@ impl ModeGate {
             Some(once) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
                 SelectedPermissionOutcome::new(once.option_id.clone()),
             )),
-            None if self.mode < SessionMode::Auto => {
-                tracing::warn!(mode = %self.mode, "only a standing permission was offered; refusing");
+            None if self.mode() < SessionMode::Auto => {
+                tracing::warn!(mode = %self.mode(), "only a standing permission was offered; refusing");
                 self.announce(
                     request,
                     format!(
                         "the agent offered only a standing permission, which {} mode does not give",
-                        self.mode
+                        self.mode()
                     ),
                 );
                 select_reject_option(request)
@@ -385,7 +437,7 @@ fn tool_kind_name(request: &RequestPermissionRequest) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nasiko_acp_client::sdk::schema::v1::{
+    use nasiko_acp_client::sdk::v1::schema::{
         ToolCallLocation, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
     };
     use nasiko_acp_client::{PermissionOption, PermissionOptionKind, RequestPermissionOutcome};
@@ -507,7 +559,7 @@ mod tests {
             })
         }
 
-        async fn approve_once(&self, tool: &McpTool, arguments: &serde_json::Value) {
+        async fn approve_once(&self, tool: &McpTool, arguments: &serde_json::Value, _: &str) {
             self.approved
                 .lock()
                 .unwrap()
@@ -874,11 +926,15 @@ mod tests {
     async fn auto_edit_allows_changes_inside_the_workspace_and_asks_outside_it() {
         let person = Scripted::new(false);
         let auto_edit = gate(SessionMode::AutoEdit, &person);
-        let inside = answer(
-            &auto_edit,
-            &request(Some(ToolKind::Edit), &["/workspace/src/a.rs"]),
-        )
-        .await;
+        // With no rawInput, its diff shows where the change lands: a location is only where a
+        // file starts (`action::hides_a_destination`).
+        let mut inside = request(Some(ToolKind::Edit), &["/workspace/src/a.rs"]);
+        inside.tool_call.fields.content = Some(vec![
+            nasiko_acp_client::sdk::v1::schema::ToolCallContent::Diff(
+                nasiko_acp_client::sdk::v1::schema::Diff::new("/workspace/src/a.rs", "new"),
+            ),
+        ]);
+        let inside = answer(&auto_edit, &inside).await;
         assert_eq!(inside.as_deref(), Some("allow"));
         assert!(person.asked().is_empty());
 
@@ -972,10 +1028,12 @@ mod tests {
                 tool_call_id,
                 tool_kind,
                 reason,
+                subagent,
             })) => {
                 assert_eq!(tool_call_id, "call_1");
                 assert_eq!(tool_kind.as_deref(), Some("edit"));
                 assert_eq!(reason, "plan mode does not allow edit");
+                assert_eq!(subagent, None);
             }
             _ => panic!("expected a denied notice"),
         }
@@ -1077,7 +1135,7 @@ mod tests {
             (
                 "an option the agent never offered",
                 Some(Arc::new(Answers(RequestPermissionOutcome::Selected(
-                    nasiko_acp_client::sdk::schema::v1::SelectedPermissionOutcome::new(
+                    nasiko_acp_client::sdk::v1::schema::SelectedPermissionOutcome::new(
                         "allow_everything".to_owned(),
                     ),
                 )))),
@@ -1085,7 +1143,7 @@ mod tests {
             (
                 "a reject option",
                 Some(Arc::new(Answers(RequestPermissionOutcome::Selected(
-                    nasiko_acp_client::sdk::schema::v1::SelectedPermissionOutcome::new(
+                    nasiko_acp_client::sdk::v1::schema::SelectedPermissionOutcome::new(
                         "reject".to_owned(),
                     ),
                 )))),

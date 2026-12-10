@@ -67,6 +67,16 @@ fn resolve_listen(flag: Option<SocketAddr>, env: Option<&str>) -> Result<SocketA
         .map_err(|err| anyhow::anyhow!("invalid {LISTEN_ENV} `{raw}`: {err}"))
 }
 
+/// The supervisor's port, which a preview never reaches: `HARNESS_SUPERVISOR_LISTEN` (a session's
+/// shim inherits the supervisor's environment), else the supervisor's default. Outside a harness
+/// agent's pod nothing listens there, and the port is merely never previewed.
+fn supervisor_port(env: Option<&str>) -> Option<u16> {
+    let raw = env
+        .filter(|v| !v.is_empty())
+        .unwrap_or(harness_shim::supervisor::DEFAULT_LISTEN);
+    raw.parse::<SocketAddr>().ok().map(|addr| addr.port())
+}
+
 /// `--workspace`, else `HARNESS_WORKSPACE`, else `/workspace`. Must be absolute: the shim enters
 /// it at startup, so a relative path would resolve against itself.
 fn resolve_workspace(flag: Option<PathBuf>, env: Option<OsString>) -> Result<PathBuf> {
@@ -131,6 +141,13 @@ async fn main() -> Result<()> {
         workspace: harness_shim::workspace::CloneSpec::from_env(mount.clone()),
         workspace_mount: mount,
         files: harness_shim::files::from_env()?,
+        reserved_ports: supervisor_port(
+            std::env::var(harness_shim::supervisor::LISTEN_ENV)
+                .ok()
+                .as_deref(),
+        )
+        .into_iter()
+        .collect(),
     };
     let exit_code = run(config, None).await?;
     std::process::exit(exit_code);
@@ -182,6 +199,14 @@ mod tests {
             resolve_workspace(None, Some(OsString::new())).unwrap(),
             PathBuf::from("/workspace")
         );
+    }
+
+    #[test]
+    fn the_supervisor_port_is_its_listen_settings_or_its_default() {
+        assert_eq!(supervisor_port(None), Some(7001));
+        assert_eq!(supervisor_port(Some("")), Some(7001));
+        assert_eq!(supervisor_port(Some("0.0.0.0:9100")), Some(9100));
+        assert_eq!(supervisor_port(Some("nope")), None);
     }
 
     #[test]

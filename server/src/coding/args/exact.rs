@@ -73,8 +73,12 @@ pub fn upgrade(file: &FileDiff, read: &FileRead) -> FileDiff {
                 }
             }
         }
-        // A write over a file that exists: it replaces that file.
+        // A write over a file that exists: it replaces that file. A file that already holds the
+        // write's text was read after the write ran (an agent that doesn't wait for an approval
+        // writes before the read comes back): it says nothing of what was there before, so the
+        // write stays as the agent sent it.
         (FileOp::Add, Some(ExactReason::BaseUnread)) => match file.new_text.clone() {
+            Some(new) if new == *text => out,
             Some(new) => {
                 out.op = FileOp::Modify;
                 rebuilt(out, text, &new, "write")
@@ -205,6 +209,17 @@ mod tests {
         assert_eq!(out.exact_upgraded_from.as_deref(), Some("write"));
         assert_eq!((out.added, out.removed), (1, 1));
         assert_eq!(out.old_text.as_deref(), Some("fn old() {}\n"));
+    }
+
+    #[test]
+    fn a_write_read_after_it_ran_stays_the_write() {
+        let write = written("add.ts", "export const add = 1;\n");
+        let out = upgrade(
+            &write,
+            &FileRead::Text("export const add = 1;\n".to_owned()),
+        );
+        assert_eq!(out, write, "the read saw the write's result, not its base");
+        assert_eq!((out.op, out.added, out.removed), (FileOp::Add, 1, 0));
     }
 
     #[test]

@@ -5,7 +5,7 @@
 
 use async_trait::async_trait;
 use nasiko_mcp_gateway::tool_class::load_call_limits;
-use nasiko_types::session_mode::{Action, SessionMode};
+use nasiko_types::session_mode::Action;
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
@@ -18,8 +18,9 @@ pub(crate) struct GatewayMcpTools {
     pub db: PgPool,
     pub agent_id: Uuid,
     pub user_id: Uuid,
-    /// The mode the turn runs in, which the gateway holds its calls to as well.
-    pub mode: SessionMode,
+    /// The mode the session runs in, which the gateway holds its calls to as well; shared with the
+    /// turn's gate, so a mode changed during a background phase classes the next call by it.
+    pub mode: crate::coding::modes::gate::ModeLevel,
     /// The turn's flow: the gateway keys an approval by the session this flow belongs to.
     pub flow_id: String,
     pub ttl_days: i64,
@@ -40,7 +41,7 @@ impl McpTools for GatewayMcpTools {
         };
         let limits = match load_call_limits(
             &self.db,
-            self.mode,
+            self.mode.get(),
             &[connector_id],
             &[tool.to_owned()],
         )
@@ -59,7 +60,7 @@ impl McpTools for GatewayMcpTools {
         })
     }
 
-    async fn approve_once(&self, tool: &McpTool, arguments: &Value) {
+    async fn approve_once(&self, tool: &McpTool, arguments: &Value, asked_on: &str) {
         let Some(connector_id) = tool.connector_id else {
             return;
         };
@@ -87,7 +88,7 @@ impl McpTools for GatewayMcpTools {
         )
         .await
         {
-            Ok(id) => self.questions.record(id),
+            Ok(id) => self.questions.record(id, asked_on),
             Err(e) => {
                 tracing::warn!(error = %e, tool = %tool.tool, "could not hand the approval to the MCP gateway; it will ask again");
             }

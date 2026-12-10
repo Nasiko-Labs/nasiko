@@ -9,7 +9,7 @@
 //! each on its own task, so a long `terminal/wait_for_exit` never stalls the agent's updates.
 
 use agent_client_protocol::Error;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ClientCapabilities, CreateTerminalRequest, CreateTerminalResponse, FileSystemCapabilities,
     KillTerminalRequest, KillTerminalResponse, ReadTextFileRequest, ReadTextFileResponse,
     ReleaseTerminalRequest, ReleaseTerminalResponse, TerminalOutputRequest, TerminalOutputResponse,
@@ -65,6 +65,19 @@ pub trait ClientMethods: Send + Sync {
         &self,
         req: CreateTerminalRequest,
     ) -> Result<CreateTerminalResponse, Error>;
+    /// [`create_terminal`](Self::create_terminal) for the agent's request `request_id` (its
+    /// JSON-RPC id as it came on the wire, as JSON text). A relay can hand a client a request an
+    /// earlier client was given and never answered, so a client that can start each request's
+    /// command once keys the command on it. What the connection calls; by default
+    /// [`create_terminal`](Self::create_terminal).
+    async fn create_terminal_for(
+        &self,
+        req: CreateTerminalRequest,
+        request_id: String,
+    ) -> Result<CreateTerminalResponse, Error> {
+        let _ = request_id;
+        self.create_terminal(req).await
+    }
     async fn terminal_output(
         &self,
         req: TerminalOutputRequest,

@@ -380,24 +380,29 @@ describe('refusals before any frame, in a coding session’s words', () => {
 })
 
 describe('saved tool calls', () => {
-  it('a past reply shows the tool calls the server saved with it, above the reply', async () => {
+  it('a past reply’s calls, as the server saved them, fold under its turn’s timer row above the reply', async () => {
     await openSeeded()
-    const calls = await screen.findByTestId('recorded-calls')
-    expect(within(calls).getByText('Edit src/date.test.ts')).toBeInTheDocument()
-    expect(within(calls).getByText('Run npm test -- date')).toBeInTheDocument()
+    const timer = await screen.findByTestId('turn-timer')
+    expect(timer).toHaveTextContent('Worked')
+    expect(screen.queryByTestId('recorded-calls')).toBeNull()
     const reply = transcript().getByText(/three cases: UTC, a positive offset and a negative one/)
-    expect(calls.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(timer.compareDocumentPosition(reply) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    await userEvent.click(timer)
+    await userEvent.click(screen.getByRole('button', { name: 'Edited 1 file, ran 1 command' }))
+    const rows = screen.getAllByTestId('tool-call').map((row) => row.textContent)
+    expect(rows).toEqual(['Edited src/date.test.ts', 'Ran npm test -- date'])
   })
 
   it('a turn’s calls stay once the live turn hands over to the saved reply', async () => {
     await openSeeded()
     await send(QUESTION)
     await savedReplies(2)
-    // The turn this tab ran keeps its activity in memory (CodingActivity); only the seeded turn, never seen live,
-    // shows the calls the server saved with its reply. Each turn's calls show once.
-    await waitFor(() => expect(screen.getAllByTestId('recorded-calls')).toHaveLength(1))
-    expect(
-      within(screen.getByTestId('tool-calls')).getByText(/Read src\/date\.ts/),
-    ).toBeInTheDocument()
+    // Each turn has its timer row: the seeded one folds the calls its reply was saved with, the one this tab ran
+    // keeps its work log in memory (CodingActivity), folded once it ended.
+    const ran = () => screen.getAllByTestId('turn-timer')[1]!
+    await waitFor(() => expect(ran()).toHaveAttribute('aria-expanded', 'false'))
+    expect(screen.getAllByTestId('turn-timer')).toHaveLength(2)
+    await userEvent.click(ran())
+    expect(screen.getByText('Read src/date.ts')).toBeInTheDocument()
   })
 })

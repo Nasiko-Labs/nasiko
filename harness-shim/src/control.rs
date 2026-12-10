@@ -2,7 +2,10 @@
 //!
 //! `status` reports `env_hash` (the stored configuration), `running_env_hash` (what the live child
 //! was launched with; null while waiting or exited) and `child_generation` (spawn counter), so a
-//! caller can tell when a restart has applied a reconfigure.
+//! caller can tell when a restart has applied a reconfigure; `boot_id` (random per run of the
+//! shim), so with the generation a caller can tell it reaches the same harness process as before;
+//! and `evicted_notifications`, how many of its notifications the shim dropped while no client
+//! read, so a caller can tell it missed some.
 
 use std::sync::Arc;
 
@@ -107,6 +110,8 @@ async fn status(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response
             .then(|| handshake.running_env_hash())
             .flatten(),
         "child_generation": handshake.generation(),
+        "boot_id": relay.boot_id(),
+        "evicted_notifications": relay.evicted_notifications(),
         "child": child.as_str(),
         "evicting": handshake.is_evicting(),
         "workspace": handshake.mount().display().to_string(),

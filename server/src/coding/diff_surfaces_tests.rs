@@ -5,7 +5,7 @@
 //! Each test builds one surface through [`EventStream`]'s public API and measures what would be
 //! sent. A diff under the caps is covered in `args::bound`.
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     Diff, ToolCall, ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
 };
 use serde_json::Value;
@@ -124,7 +124,7 @@ fn an_applied_diff_block_is_bounded_and_linked() {
 
 /// A call that came without a diff, finished, with git's answer for its file.
 fn git_answer(s: &mut EventStream, diff: GitDiff) -> Vec<Event> {
-    use agent_client_protocol::schema::v1::ToolCallLocation;
+    use agent_client_protocol::v1::schema::ToolCallLocation;
     s.tool_call(
         &ToolCall::new("t_w", "Write handler.rs")
             .kind(ToolKind::Edit)

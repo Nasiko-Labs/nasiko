@@ -526,6 +526,13 @@ pub async fn agent_proxy(
                 tracing::info!(%agent_id, "harness turn refused: every running session is in use");
                 Ok(session_limit_answer(&e.to_string()))
             }
+            Err(
+                e @ (crate::coding::turn::CodingTurnError::BackgroundBusy
+                | crate::coding::turn::CodingTurnError::BackgroundRunning),
+            ) => {
+                tracing::info!(%agent_id, "harness turn refused: background agents still work");
+                Ok(busy_answer(&e.to_string()))
+            }
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
                 Err(match e {
@@ -673,11 +680,7 @@ pub async fn agent_proxy(
                     RelayStep::Inject(extra) => Some((Ok(extra), RelayStep::Done)),
                     RelayStep::Read(mut stream, mut tap, mut guard) => {
                         let Some(chunk_result) = stream.next().await else {
-                            guard.settle(if tap.collector.reported_failure() {
-                                RequestOutcome::Error
-                            } else {
-                                upstream_outcome
-                            });
+                            guard.settle(upstream_outcome);
                             return None;
                         };
                         match &chunk_result {
@@ -716,16 +719,9 @@ pub async fn agent_proxy(
         tracing::error!(error = %e, %agent_id, "agent proxy: failed to read agent response body");
         StatusCode::BAD_GATEWAY
     })?;
-    // Parsed once: the outcome, the open-task note and the pause check below all read it.
-    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
-
     // The agent's work is done once its reply is fully read; the pause check and persistence
-    // below are not load on the agent. A JSON-RPC error or a failed task in a 2xx reply is
-    // still the agent failing.
-    request_guard.set_outcome(match &parsed {
-        Some(reply) => RequestOutcome::from_reply(status.is_success(), reply),
-        None => upstream_outcome,
-    });
+    // below are not load on the agent.
+    request_guard.set_outcome(upstream_outcome);
     drop(request_guard);
 
     // A non-streaming reply can pause too — same check `agent_stream()`'s own non-streaming
@@ -739,6 +735,9 @@ pub async fn agent_proxy(
     // `completed` usually won since it's the shorter path — made a paused flow read as finished in
     // the UI, with the resumed hop unattributable to it.
     let mut is_paused = false;
+
+    // Parsed once: the open-task note and the pause check below both read it.
+    let parsed = serde_json::from_slice::<serde_json::Value>(&bytes).ok();
 
     // A task the agent answered with but did not finish keeps it awake: noted so the idle
     // reaper does not park it mid-task. A harness never reaches here (it is diverted above).
@@ -1050,6 +1049,20 @@ fn session_limit_answer(message: &str) -> Response {
     });
     axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
 }
+
+/// A harness turn refused because the session's last turn's subagents still work in its
+/// background phase: a `409` JSON-RPC error with the busy code dispatch answers, saying why.
+fn busy_answer(message: &str) -> Response {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": SESSION_BUSY_RPC_CODE, "message": message },
+    });
+    axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
+}
+
+/// The JSON-RPC code of a session another turn, or a background phase, holds (as dispatch answers).
+const SESSION_BUSY_RPC_CODE: i32 = -32608;
 
 /// What [`answer_harness_task`] or [`refuse_foreign_task`] decided.
 enum EarlyAnswer {
@@ -1741,9 +1754,6 @@ struct SseReplyText {
     /// The last task state any event reported; a terminal one closes the task, anything else
     /// leaves it open (see `open_tasks::note_observed`).
     last_task: Option<crate::agents::open_tasks::Observed>,
-    /// Set once any event reported a failure (an agent-side JSON-RPC error or a failed task): the
-    /// per-agent metrics count the request as an error even though the HTTP status was 2xx.
-    failed: bool,
 }
 
 impl SseReplyText {
@@ -1760,7 +1770,7 @@ impl SseReplyText {
                 continue;
             };
             if self.pause_data.is_none()
-                && nasiko_types::a2a::classify_disposition(&event)
+                && nasiko_types::a2a::classify_stream_disposition(data)
                     == nasiko_types::a2a::StreamDisposition::Paused
             {
                 self.pause_data = Some(data.to_string());
@@ -1768,7 +1778,6 @@ impl SseReplyText {
             if let Some(observed) = crate::agents::open_tasks::observe(&event) {
                 self.last_task = Some(observed);
             }
-            self.failed |= crate::telemetry::agent_request::reports_failure(&event);
             let result = event.get("result").unwrap_or(&event);
             if let Some(text) = artifact_chunk_text(result) {
                 self.artifact_text.push_str(&text);
@@ -1782,10 +1791,6 @@ impl SseReplyText {
 
     fn is_paused(&self) -> bool {
         self.pause_data.is_some()
-    }
-
-    fn reported_failure(&self) -> bool {
-        self.failed
     }
 
     fn finish(&mut self) -> Option<String> {
@@ -2280,22 +2285,6 @@ mod tests {
             resolve_forwarded_path("/.well-known/agent-card.json", Some("/a2a")),
             "/.well-known/agent-card.json"
         );
-    }
-
-    #[test]
-    fn a_stream_that_reports_a_failure_is_remembered_as_one() {
-        let mut ok = SseReplyText::default();
-        ok.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"status\":{\"state\":\"working\"}}}\n");
-        ok.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"final\":true,\"status\":{\"state\":\"completed\"}}}\n");
-        assert!(!ok.reported_failure());
-
-        let mut failed = SseReplyText::default();
-        failed.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"kind\":\"status-update\",\"final\":true,\"status\":{\"state\":\"failed\"}}}\n");
-        assert!(failed.reported_failure());
-
-        let mut rpc_error = SseReplyText::default();
-        rpc_error.feed(b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32603,\"message\":\"boom\"}}\n");
-        assert!(rpc_error.reported_failure());
     }
 
     #[test]

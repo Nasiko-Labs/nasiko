@@ -48,7 +48,9 @@ const COLUMNS: &str = "s.session_id, s.user_id, s.agent_id, s.acp_session_id, \
     s.runtime_handle, s.runtime_state, s.volume_ref, s.turn_owner, s.lease_expires_at, \
     s.turn_fence, s.last_turn_at, s.active_turn_id, s.sandbox_ref, s.suspended_at, \
     s.workspace_repo, s.pending_permission, s.desired_mode, s.current_agent_mode_id, \
-    s.available_modes, s.ask_posture, s.sandbox_posture, s.created_at";
+    s.available_modes, s.ask_posture, s.sandbox_posture, s.available_commands, \
+    s.last_turn_state, s.created_at, \
+    COALESCE(s.lease_expires_at > now(), false) AS lease_live";
 
 /// One `chat_sessions` row, with the harness-session columns.
 #[derive(Debug, Clone, FromRow)]
@@ -57,6 +59,9 @@ pub struct SessionRow {
     pub user_id: Uuid,
     pub agent_id: Option<Uuid>,
     pub acp_session_id: Option<String>,
+    /// The harness process that holds the ACP session, with its modes, as JSON
+    /// (`sessions::process`): what lets a turn on the same process skip `session/load`. `None`
+    /// until a turn connected to a shim that names its process.
     pub runtime_handle: Option<String>,
     pub runtime_state: String,
     pub volume_ref: Option<String>,
@@ -82,10 +87,26 @@ pub struct SessionRow {
     /// Which posture the session's sandbox was started with (`sessions::modes::posture_key`):
     /// `ask`, `codex:<sandbox>:<approval>`, or `None` when none is known.
     pub sandbox_posture: Option<String>,
+    /// The `/` commands the agent last listed, as JSON (`[{name, description, hint}]`,
+    /// `coding::commands`); `None` until it lists any.
+    pub available_commands: Option<serde_json::Value>,
+    /// How the session's last finished turn ended: `completed`, `failed` or `canceled`.
+    pub last_turn_state: Option<String>,
     pub created_at: DateTime<Utc>,
+    /// Whether `lease_expires_at` was still ahead when the row was read, by the database's clock:
+    /// the one clock every replica's lease writes are judged by ([`lease_is_live`]).
+    ///
+    /// [`lease_is_live`]: Self::lease_is_live
+    pub lease_live: bool,
 }
 
 impl SessionRow {
+    /// Whether the session's lease had not lapsed when the row was read, judged by the database's
+    /// clock as every lease write is (`coding::lifecycle`), never this replica's.
+    pub fn lease_is_live(&self) -> bool {
+        self.lease_live
+    }
+
     /// The UUID a sandbox is keyed by. `SandboxKey::Session` wants a UUID but a contextId may
     /// be client-minted text, so a UUID-shaped id is used as is and anything else is hashed
     /// deterministically (same id, same sandbox, across restarts).
@@ -521,13 +542,15 @@ impl SessionStore {
 
     /// Settle a claimed session as suspended: parked, with the moment it happened, and the
     /// claim's lease cleared. The `sandbox_ref` stays, because suspension keeps the sandbox and
-    /// `acquire` resumes it. Acts only on a `stopping` row with the claim's own fence.
+    /// `acquire` resumes it; the record of the harness process that held it goes, since the
+    /// process is stopped (`sessions::process`). Acts only on a `stopping` row with the claim's own
+    /// fence.
     pub async fn settle_suspended(&self, session_id: &str, claim_fence: i64) -> sqlx::Result<bool> {
         self.settle(
             "settle_suspended",
             "UPDATE chat_sessions \
              SET runtime_state = 'parked', suspended_at = now(), turn_owner = NULL, \
-                 lease_expires_at = NULL, active_turn_id = NULL \
+                 lease_expires_at = NULL, active_turn_id = NULL, runtime_handle = NULL \
              WHERE session_id = $1 AND turn_fence = $2 AND runtime_state = 'stopping' \
                AND deleted_at IS NULL",
             session_id,
@@ -537,14 +560,15 @@ impl SessionStore {
     }
 
     /// Settle a claimed session whose sandbox the provider no longer has: parked, with no
-    /// `sandbox_ref` and no suspension time, so the next turn creates a fresh sandbox. Acts
-    /// only on a `stopping` row with the claim's own fence.
+    /// `sandbox_ref`, no suspension time and no harness process recorded, so the next turn creates a
+    /// fresh sandbox. Acts only on a `stopping` row with the claim's own fence.
     pub async fn settle_cleared(&self, session_id: &str, claim_fence: i64) -> sqlx::Result<bool> {
         self.settle(
             "settle_cleared",
             "UPDATE chat_sessions \
              SET runtime_state = 'parked', sandbox_ref = NULL, suspended_at = NULL, \
-                 turn_owner = NULL, lease_expires_at = NULL, active_turn_id = NULL \
+                 turn_owner = NULL, lease_expires_at = NULL, active_turn_id = NULL, \
+                 runtime_handle = NULL \
              WHERE session_id = $1 AND turn_fence = $2 AND runtime_state = 'stopping' \
                AND deleted_at IS NULL",
             session_id,
@@ -632,6 +656,48 @@ impl SessionStore {
         .bind(&lease.session_id)
         .bind(current)
         .bind(available)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Write which harness process holds the session's ACP session (`sessions::process`), or
+    /// forget it with `None`, on behalf of the turn holding `lease`; fenced on the lease alone.
+    pub async fn set_harness_record_fenced(
+        &self,
+        lease: &TurnLease,
+        record: Option<&str>,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET runtime_handle = $2 \
+             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4",
+        )
+        .bind(&lease.session_id)
+        .bind(record)
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Replace the modes on the session's harness-process record (`sessions::process`), when it has
+    /// one, on behalf of the turn or background phase holding `lease`.
+    pub async fn set_harness_record_modes_fenced(
+        &self,
+        lease: &TurnLease,
+        modes: &serde_json::Value,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions \
+             SET runtime_handle = jsonb_set(runtime_handle::jsonb, '{modes}', $2)::text \
+             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
+               AND runtime_handle IS NOT NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(sqlx::types::Json(modes))
         .bind(lease.fence)
         .bind(&lease.owner)
         .execute(&self.db)
@@ -772,10 +838,32 @@ impl SessionStore {
         .await
     }
 
+    /// Record that a person used the session's workspace from the Files panel now
+    /// (`last_activity_at`), unless that was recorded less than `throttle_secs` ago. `true` when
+    /// it was written.
+    pub async fn stamp_file_activity(
+        &self,
+        session_id: &str,
+        throttle_secs: i64,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET last_activity_at = now() \
+             WHERE session_id = $1 AND deleted_at IS NULL \
+               AND (last_activity_at IS NULL \
+                    OR last_activity_at < now() - ($2::bigint * interval '1 second'))",
+        )
+        .bind(session_id)
+        .bind(throttle_secs)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
     /// Live sessions the idle sweep should look at: running or starting ones with a sandbox
-    /// whose idle time (see [`SessionRow::idle_since`]) is more than `idle_ttl_secs` ago (judged by
-    /// the database clock, which stamped it) and which no
-    /// live turn holds (no lease, or a lapsed one: a crashed turn).
+    /// whose idle time (see [`SessionRow::idle_since`]) and last file activity
+    /// (`last_activity_at`, the Files panel's) are both more than `idle_ttl_secs` ago (judged by
+    /// the database clock, which stamped them) and which no live turn holds (no lease, or a lapsed
+    /// one: a crashed turn).
     pub async fn list_idle(&self, idle_ttl_secs: i64) -> sqlx::Result<Vec<SessionRow>> {
         sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM {FROM} \
@@ -786,9 +874,29 @@ impl SessionStore {
                      CASE WHEN s.turn_owner IS NOT NULL \
                           THEN GREATEST(s.last_turn_at, s.lease_expires_at) \
                           ELSE s.last_turn_at END, \
-                     s.created_at) < now() - ($1::bigint * interval '1 second')"
+                     s.created_at) < now() - ($1::bigint * interval '1 second') \
+               AND (s.last_activity_at IS NULL \
+                    OR s.last_activity_at < now() - ($1::bigint * interval '1 second'))"
         ))
         .bind(idle_ttl_secs)
+        .fetch_all(&self.db)
+        .await
+    }
+
+    /// Sessions still named for a background phase that nobody holds: given up by a replica that
+    /// stopped (no holder), or lapsed when its replica died (`background::recovery`). At most
+    /// `limit`, those given up longest ago first.
+    pub async fn list_given_up_phases(&self, limit: i64) -> sqlx::Result<Vec<SessionRow>> {
+        sqlx::query_as(&format!(
+            "SELECT {COLUMNS} FROM {FROM} \
+             WHERE s.deleted_at IS NULL AND s.active_turn_id LIKE $1 \
+               AND (s.turn_owner IS NULL OR s.lease_expires_at < now()) \
+               AND s.runtime_state <> 'stopping' \
+             ORDER BY COALESCE(s.lease_expires_at, s.last_turn_at) NULLS FIRST \
+             LIMIT $2"
+        ))
+        .bind(super::background::recovery::named_phase_pattern())
+        .bind(limit)
         .fetch_all(&self.db)
         .await
     }
@@ -869,6 +977,7 @@ mod tests {
             volume_ref: None,
             turn_owner: None,
             lease_expires_at: None,
+            lease_live: false,
             turn_fence: 0,
             last_turn_at: None,
             active_turn_id: None,
@@ -881,6 +990,8 @@ mod tests {
             available_modes: None,
             ask_posture: false,
             sandbox_posture: None,
+            available_commands: None,
+            last_turn_state: None,
             created_at: Utc::now(),
         }
     }

@@ -1,0 +1,12 @@
+-- When a person last used a harness session's workspace from the Files panel: listed a folder,
+-- read, saved or downloaded a file, or woke the sandbox to (`server/src/sessions/routes/workspace.rs`),
+-- written at most once a minute per session. Browsing is not a turn, so `last_turn_at` does not
+-- move. The idle reaper (`SessionStore::list_idle`) takes a session for idle only once this too is
+-- older than CODING_AGENT_IDLE_TTL_SECS, so a sandbox someone is looking through or editing is not
+-- suspended under them. NULL = never used from the Files panel.
+--
+-- Additive and nullable, so nothing is backfilled and the shared `chat_sessions` table is not
+-- rewritten. No index: the reaper reads it as one more filter on the live rows the partial index
+-- `idx_chat_sessions_reapable` (0090) already narrows its scan to, and the stamp writes by the
+-- primary key.
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS last_activity_at TIMESTAMPTZ;

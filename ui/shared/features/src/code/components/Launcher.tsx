@@ -279,7 +279,7 @@ export function Launcher({
           <div className="flex min-w-0 flex-wrap items-center gap-1.5 md:shrink-0">
             <HarnessChip catalog={catalog} current={harness} disabled={starting} onPick={pick} />
             <ModePick
-              harnessId={harness.id}
+              harness={harness}
               picked={mode}
               onPick={(m) => {
                 setModePick({ harnessId: harness.id, mode: m })

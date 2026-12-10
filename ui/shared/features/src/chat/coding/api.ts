@@ -8,7 +8,9 @@ import {
   queryOptions,
   useInfiniteQuery,
   useMutation,
+  useMutationState,
   useQuery,
+  useQueryClient,
   type InfiniteData,
   type QueryClient,
 } from '@tanstack/react-query'
@@ -18,10 +20,14 @@ import {
   codingSessionSchema,
   codingSessionsPageSchema,
   harnessesSchema,
+  subagentTranscriptSchema,
+  wokenSchema,
   type CodingSession,
   type CodingSessionsPage,
   type Harness,
   type OpenCodingSession,
+  type SubagentTranscript,
+  type Woken,
 } from './types'
 
 const HARNESSES = '/api/harnesses'
@@ -35,6 +41,11 @@ export const codingSessionKeys = {
   /** The caller's sessions (`GET /api/sessions`), newest activity first. */
   list: ['coding-sessions', 'list'] as const,
   session: (sessionId: string) => ['coding-sessions', 'session', sessionId] as const,
+  /** One subagent's transcript, read from the session's sandbox. */
+  transcript: (sessionId: string, subagentId: string) =>
+    ['coding-sessions', 'transcript', sessionId, subagentId] as const,
+  /** The session's asks to stop a subagent (mutations, kept a while after the map closes). */
+  stops: (sessionId: string) => ['coding-sessions', 'stop-subagent', sessionId] as const,
 }
 
 const harnessesQuery = queryOptions({
@@ -192,4 +203,122 @@ export const useCodingSession = (sessionId: string, enabled = true) =>
     meta: { path: `${SESSIONS}/:id` },
   })
 
-export type { CodingSession, Harness }
+const sessionPath = (sessionId: string) => `${SESSIONS}/${encodeURIComponent(sessionId)}`
+/** A subagent's own path under its session. Its id is the harness's, which may hold a `:` (Codex's), so it is encoded. */
+const subagentPath = (sessionId: string, subagentId: string) =>
+  `${sessionPath(sessionId)}/subagents/${encodeURIComponent(subagentId)}`
+
+/**
+ * `POST …/wake`: starts a suspended session's sandbox without a message. The session's own read and Code's list are
+ * read again so the header's state follows. Code's Files panel and a subagent's transcript wake through it.
+ */
+export function useWakeSession(sessionId: string) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: () =>
+      apiData<Woken>(`${sessionPath(sessionId)}/wake`, { method: 'POST', schema: wokenSchema }),
+    onSettled: () =>
+      Promise.all([
+        client.invalidateQueries({ queryKey: codingSessionKeys.session(sessionId) }),
+        client.invalidateQueries({ queryKey: codingSessionKeys.list }),
+      ]),
+  })
+}
+
+/**
+ * `POST …/steer {text}`: a message for the turn running now, which Claude Code and Codex fold into it. `202 {message_id,
+ * turn_task_id}` once the agent took it; `409 turn_not_running` (send it as a new message) or `409 steering_unsupported`.
+ * A mutation, never retried.
+ */
+export const useSteerTurn = (sessionId: string) =>
+  useMutation({
+    mutationFn: (text: string) =>
+      apiData<{ message_id: string; turn_task_id: string }>(`${sessionPath(sessionId)}/steer`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text }),
+      }),
+  })
+
+type Steered = { id: string; text: string }
+
+/**
+ * `list` plus the running turn's `steered {message_id, text}` event in a raw frame (the agent took a message sent while
+ * it worked), for the turn engine (`ChatDeps.steered`). Only a frame naming it is parsed again.
+ */
+export function withSteered(
+  list: readonly Steered[] | undefined,
+  data: string,
+): readonly Steered[] | undefined {
+  if (!data.includes('"steered"')) return list
+  let found = null as Steered | null
+  try {
+    JSON.parse(data, (_key, v: unknown) => {
+      const e = v as { event?: unknown; message_id?: unknown; text?: unknown } | null
+      if (e?.event === 'steered' && typeof e.message_id === 'string' && typeof e.text === 'string')
+        found = { id: e.message_id, text: e.text }
+      return v
+    })
+  } catch {
+    // An unreadable frame: the reducer counts it.
+  }
+  return found ? [...(list ?? []), found] : list
+}
+
+/** A subagent to stop, and its title (what is said of it). */
+export interface StopSubagent {
+  id: string
+  title: string
+}
+
+/**
+ * `POST …/subagents/{id}/stop`: asks the agent to stop one of its subagents (ACP `session/cancel` naming it, sent by
+ * whichever replica holds the session's background phase). `202 {subagent_id, state: "stopping"}` once asked; the
+ * subagent's own events then say it stopped. `404 subagent_not_found`, `409 subagent_not_running`. A mutation, never
+ * retried. Its outcome is told on the hook (`asked`, `failed`), not per call, so it is told even when the view that
+ * asked has closed meanwhile.
+ */
+export const useStopSubagent = (
+  sessionId: string,
+  on: { asked(title: string): void; failed(error: Error, title: string): void },
+) =>
+  useMutation({
+    mutationKey: codingSessionKeys.stops(sessionId),
+    mutationFn: ({ id }: StopSubagent) =>
+      apiFetch<unknown>(`${subagentPath(sessionId, id)}/stop`, { method: 'POST' }),
+    onSuccess: (_answer, { title }) => on.asked(title),
+    onError: (error, { title }) => on.failed(error, title),
+  })
+
+/** The subagents this session was asked to stop (a `202`) in this tab lately, by id: each reads "Stopping…" until it stops. */
+export const useAskedToStop = (sessionId: string): readonly string[] =>
+  useMutationState({
+    filters: { mutationKey: codingSessionKeys.stops(sessionId), status: 'success' },
+    select: (m) => (m.state.variables as StopSubagent | undefined)?.id ?? '',
+  })
+
+/**
+ * One subagent's whole conversation as its harness keeps it in the session's sandbox, masked and cut to a budget.
+ * Never wakes the sandbox: a suspended one is `409 sandbox_not_running` (Wake, then read again); OpenCode's are `404
+ * transcript_unavailable`. Read when asked for, and never retried by the client's default: each refusal is final until
+ * the person acts.
+ */
+export const useSubagentTranscript = (
+  sessionId: string,
+  subagentId: string,
+  /** After a Wake: read again this often until the sandbox runs (a poll, so its next tick is the retry). */
+  pollMs: number | false = false,
+) =>
+  useQuery({
+    queryKey: codingSessionKeys.transcript(sessionId, subagentId),
+    refetchInterval: pollMs,
+    queryFn: ({ signal }) =>
+      apiData<SubagentTranscript>(`${subagentPath(sessionId, subagentId)}/transcript`, {
+        signal,
+        schema: subagentTranscriptSchema,
+      }),
+    retry: false,
+    meta: { path: '/api/sessions/:id/subagents/:subagent_id/transcript' },
+  })
+
+export type { CodingSession, Harness, SubagentTranscript, Woken }

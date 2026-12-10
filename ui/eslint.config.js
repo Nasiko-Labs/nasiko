@@ -58,10 +58,14 @@ const PUBLIC = {
     'announce',
     // A coding session's Suspend and Delete, the same calls and words in Code's lists as in the workspace header.
     'coding/actions',
+    // Code's list status: a session's pending approvals and this tab's running turns.
+    'coding/signals',
     // Code's rail draws its rows as Chat's rail does.
     'components/turnStyles',
     // Code's launcher is Chat's query box.
     'components/Composer',
+    // Code's Files panel: the files a session's turns changed, and whether a turn runs there now.
+    'coding/changes',
   ],
   // Code: the shell's `_app` layout runs its nav rule; Home's card, Coding harnesses' button and the starting guide's
   // link show only while it does (`useCodeHarnesses`).
@@ -206,8 +210,6 @@ const PUBLIC = {
   ],
   // The hairline rows every Settings page is built from (EE uses them too).
   settings: ['components/SettingRow', 'components/Chosen', 'components/tileStyles'],
-  // Evals' entry points: Observe › Sessions picks sessions to test, Monitor shows the Claude Code spend card.
-  evals: ['EntryPoints', 'picker'],
   sessions: ['api', 'search', 'LogDrawer'],
   tokenops: [
     'api',
@@ -221,16 +223,14 @@ const PUBLIC = {
     'series',
     // The budget burn's Table view shares the chart panels' table shell (plans/feat-budget-burn.md F1).
     'components/ChartTable',
-    // Evals' sort and filter switches (docs/superpowers/specs/2026-11-27-evals-redesign.md).
-    'components/Segmented',
   ],
   // The session ledger (PR1b) shares the session pages' breadcrumb.
   trace: ['api', 'Waterfall', 'Crumbs'],
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
   // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
-  // Code's launcher offers the four modes by the picker's own names before a first session has an agent to ask.
-  // Code's launcher offers the modes before a first session, when there is no agent to ask (`ModeSelector`, `logic`).
+  // Code's launcher offers the harness catalog's modes before a first session, when there is no agent to ask
+  // (`ModeSelector`, `logic`); the coding-session catalog types name a harness's modes (`types`).
   'session-modes': [
     'SessionModePicker',
     'NewSessionModePicker',

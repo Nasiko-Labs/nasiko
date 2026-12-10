@@ -7,6 +7,10 @@
 //! A request counts from when it arrives until its response body ends, not when the handler
 //! returns: a chat turn's SSE stream is served for the whole turn, and counting it only until the
 //! headers went out would read every streaming replica as idle.
+//!
+//! A harness turn's background phase (`sessions::background`) is work with no request open for
+//! it: it counts as one for as long as it runs ([`BackgroundWork`]), and a stream of it this replica
+//! serves (`tasks/resubscribe`) is not counted again ([`counted_elsewhere`]).
 
 use std::pin::Pin;
 use std::sync::OnceLock;
@@ -47,10 +51,31 @@ impl Drop for InFlight {
     }
 }
 
+/// Work that runs with no request open for it, counted as one in-flight request until dropped.
+pub struct BackgroundWork(InFlight);
+
+impl BackgroundWork {
+    pub fn start() -> Self {
+        Self(InFlight::start())
+    }
+}
+
+/// Marks a response whose body serves work counted already ([`BackgroundWork`]).
+#[derive(Clone, Copy)]
+struct CountedElsewhere;
+
+/// Have `response` not counted while its body is served: what it streams is counted already.
+pub fn counted_elsewhere(response: &mut Response) {
+    response.extensions_mut().insert(CountedElsewhere);
+}
+
 /// Middleware: count the request while it is served.
 pub async fn track(req: Request, next: Next) -> Response {
     let guard = InFlight::start();
     let response = next.run(req).await;
+    if response.extensions().get::<CountedElsewhere>().is_some() {
+        return response;
+    }
     let (parts, body) = response.into_parts();
     Response::from_parts(
         parts,

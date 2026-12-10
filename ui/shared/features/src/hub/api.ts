@@ -45,7 +45,7 @@ import type {
   SavingsBasis,
   SavingsData,
 } from '@nasiko/features/tokenops/types'
-import { floorToMinute, resolveWindow, type ResolvedWindow } from '@nasiko/features/tokenops/window'
+import { resolveWindow, type ResolvedWindow } from '@nasiko/features/tokenops/window'
 import { ApiError, apiData, apiFetch, withQuery } from '@nasiko/data-access/client'
 import { isPreview } from '@nasiko/app-core/env'
 import { markersFor, type MarkerSet } from './events'
@@ -350,13 +350,10 @@ export function useHubSessions(
  * Flows started by this agent: the Flows page's list read back to the window start, filtered by `root_agent_id` (a
  * flow's steps carry no agent id, FL-9, so "flows that call this agent" needs FL-12).
  */
-export function useHubFlows(id: string, win: Win, now: Date) {
+export function useHubFlows(id: string, win: Win) {
   const list = useFlowsList({ sinceMs: win.start.getTime() })
   const rows = list.data?.rows ?? []
-  // A window that ends now has no upper bound: its end is floored to the minute, and a flow started since belongs in
-  // it (NAS-1976). Only a window that ended before this minute (custom, last month) stops at its end.
-  const end =
-    win.end.getTime() < floorToMinute(now).getTime() ? win.end.getTime() : Number.POSITIVE_INFINITY
+  const end = win.end.getTime()
   return {
     ...list,
     // The list reads back from the newest flow: a past window drops flows created after its end (review: Codex).
@@ -581,7 +578,13 @@ export function useHubNeeds(
  */
 export function useLedgerHistory(sessionId: string) {
   const q = useChatHistory(sessionId)
-  const pages = historyPages(q.data)
+  // A message sent while a turn worked (`coding_agent.steered`) is that turn's: never a turn, nor its reply's credit.
+  const pages = historyPages(q.data).map((p) => ({
+    ...p,
+    data: p.data.filter(
+      (m) => !(m.metadata?.coding_agent as { steered?: unknown } | null)?.steered,
+    ),
+  }))
   // From the pages held, not the query's status: a failed background refresh keeps them, and must neither make the
   // ledger a "subtotal" nor hide that it failed (review: Codex, adversarial).
   const complete = !!q.data && !q.hasNextPage

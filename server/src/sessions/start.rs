@@ -18,6 +18,7 @@
 
 use uuid::Uuid;
 
+use super::background::SandboxRestarts;
 use super::model::{SessionRow, SessionRuntimeState, SessionStore};
 use super::turn::{
     SandboxStart, StartFailure, StartHeartbeat, mark_starting, provision_sandbox, warn_missed_write,
@@ -41,15 +42,20 @@ pub fn is_starting(row: &SessionRow) -> bool {
 }
 
 /// The A2A task id of the turn running in the session now, which `tasks/resubscribe` and
-/// `tasks/cancel` take: `None` when nothing holds the lease, the lease has lapsed, or a start
-/// holds it.
+/// `tasks/cancel` take: `None` when nothing holds the lease, the lease has lapsed, or a start or a
+/// background phase (`sessions::background`) holds it.
 pub fn running_turn_id(row: &SessionRow) -> Option<&str> {
     let lease_live = row
         .lease_expires_at
         .is_some_and(|expires| expires > chrono::Utc::now());
     let id = row.active_turn_id.as_deref()?;
-    (row.turn_owner.is_some() && lease_live && !id.starts_with(START_ID_PREFIX)).then_some(id)
+    let a_turn = !id.starts_with(START_ID_PREFIX) && !super::background::is_background_turn_id(id);
+    (row.turn_owner.is_some() && lease_live && a_turn).then_some(id)
 }
+
+/// A start brings up the sandbox of a session just opened, or of one parked, whose processes (and
+/// any subagent among them) are stopped: nothing of its can be at work to hold a restart off.
+const START_RESTARTS: SandboxRestarts = SandboxRestarts::Allowed;
 
 /// How often [`wait_out`] reads the row again.
 const START_POLL: std::time::Duration = std::time::Duration::from_millis(250);
@@ -134,6 +140,7 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
         lease: &lease,
         lease_lost: &lease_lost,
         outlet: None,
+        restarts: START_RESTARTS,
     };
     if let Err(failure) = mark_starting(&start).await {
         drop(beat);
@@ -151,6 +158,7 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
             lease: &lease,
             lease_lost: &lease_lost,
             outlet: None,
+            restarts: START_RESTARTS,
         };
         let outcome = provision_sandbox(&start).await.map(drop);
         drop(beat);
@@ -191,10 +199,11 @@ async fn release(state: &AppState, lease: &TurnLease) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn row(turn_owner: Option<&str>, active_turn_id: Option<&str>) -> SessionRow {
+    /// A session row whose lease is as given (its expiry unset).
+    pub(crate) fn row(turn_owner: Option<&str>, active_turn_id: Option<&str>) -> SessionRow {
         SessionRow {
             session_id: "s".into(),
             user_id: Uuid::nil(),
@@ -205,6 +214,7 @@ mod tests {
             volume_ref: None,
             turn_owner: turn_owner.map(Into::into),
             lease_expires_at: None,
+            lease_live: false,
             turn_fence: 1,
             last_turn_at: None,
             active_turn_id: active_turn_id.map(Into::into),
@@ -217,6 +227,8 @@ mod tests {
             available_modes: None,
             ask_posture: false,
             sandbox_posture: None,
+            available_commands: None,
+            last_turn_state: None,
             created_at: chrono::Utc::now(),
         }
     }
@@ -232,6 +244,7 @@ mod tests {
     fn leased(turn_owner: Option<&str>, active_turn_id: Option<&str>, secs: i64) -> SessionRow {
         SessionRow {
             lease_expires_at: Some(chrono::Utc::now() + chrono::Duration::seconds(secs)),
+            lease_live: secs > 0,
             ..row(turn_owner, active_turn_id)
         }
     }

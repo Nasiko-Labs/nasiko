@@ -1,6 +1,7 @@
 //! `nasiko session new|show|ls|mode|suspend|rm`: harness sessions on the active cluster.
 
 use anyhow::{Result, bail};
+use nasiko_types::session_mode::SessionMode;
 use nasiko_utils::display::opt_dash;
 use serde::{Deserialize, Serialize};
 use tabled::settings::{Alignment, Style};
@@ -72,6 +73,9 @@ struct PickMode<'a> {
 #[derive(Debug, Deserialize)]
 struct Picked {
     desired: String,
+    /// The harness mode the pick runs in; absent from a server older than harness modes.
+    #[serde(default)]
+    mode_id: Option<String>,
     effective: String,
     #[serde(default)]
     warnings: Vec<String>,
@@ -80,6 +84,12 @@ struct Picked {
 /// What `GET /sessions/{id}/modes` answers (`sessions/modes.rs::ModesView`).
 #[derive(Debug, Deserialize)]
 struct ModesView {
+    /// The harness's own modes; empty from a server older than them.
+    #[serde(default)]
+    modes: Vec<HarnessMode>,
+    /// The harness mode the session runs in.
+    #[serde(default)]
+    current_mode_id: Option<String>,
     desired: Option<String>,
     effective: String,
     ceiling: String,
@@ -92,10 +102,30 @@ struct ModesView {
     warnings: Vec<String>,
 }
 
+/// One of the harness's own modes and the level it counts as.
+#[derive(Debug, Deserialize)]
+struct HarnessMode {
+    id: String,
+    name: String,
+    level: String,
+    #[serde(default)]
+    default: bool,
+    selectable: bool,
+}
+
+impl HarnessMode {
+    fn label(&self) -> String {
+        format!("{} ({})", self.name, self.level)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct CanonicalChoice {
     mode: String,
     enabled: bool,
+    /// Why it cannot be picked (`above_ceiling`, `mode_unsupported_harness`).
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -174,8 +204,12 @@ pub fn mode(id: &str, pick: Option<&str>, json: bool) -> Result<()> {
 
 fn render_picked(picked: &Picked) -> String {
     let mut out = format!("Mode:     {}\n", picked.desired);
-    if picked.effective != picked.desired {
-        out.push_str(&format!("Held to:  {}\n", picked.effective));
+    match &picked.mode_id {
+        Some(mode_id) => out.push_str(&format!("Runs as:  {mode_id} ({})\n", picked.effective)),
+        None if picked.effective != picked.desired => {
+            out.push_str(&format!("Held to:  {}\n", picked.effective));
+        }
+        None => {}
     }
     out.push_str("Takes effect at the next turn.\n");
     for warning in &picked.warnings {
@@ -191,7 +225,9 @@ fn render_modes(view: &ModesView) -> String {
     if let Some(current) = &view.current_agent_mode_id {
         out.push_str(&format!("Agent mode: {current}\n"));
     }
-    if !view.agent_modes.is_empty() {
+    if !view.modes.is_empty() {
+        out.push_str(&harness_modes(&view.modes));
+    } else if !view.agent_modes.is_empty() {
         out.push_str("The agent's own modes (pick one with `agent:<id>`):\n");
         for mode in &view.agent_modes {
             let note = if mode.selectable {
@@ -211,25 +247,78 @@ fn render_modes(view: &ModesView) -> String {
     out
 }
 
+/// The harness's own modes, each with its name, level and whether it can be picked.
+fn harness_modes(modes: &[HarnessMode]) -> String {
+    let mut out = "This harness's modes (pick one with `agent:<id>`):\n".to_owned();
+    for mode in modes {
+        let default = if mode.default { "  (default)" } else { "" };
+        let blocked = if mode.selectable {
+            ""
+        } else {
+            "  (above the cap)"
+        };
+        out.push_str(&format!(
+            "  {:<20} {:<20} {}{default}{blocked}\n",
+            mode.id, mode.name, mode.level
+        ));
+    }
+    out
+}
+
 /// The mode, and how it came to be: picked, held down by the cap, or the default for a session
-/// that never picked one.
+/// that never picked one. "Held by the cap" only when the cap is what held it: a pick the harness
+/// has no mode for runs as another mode too, and the warnings say why.
 fn describe_mode(view: &ModesView) -> String {
-    match &view.desired {
-        Some(desired) if *desired == view.effective => desired.clone(),
-        Some(desired) => format!("{desired} (held to {} by the agent's cap)", view.effective),
-        None => format!("{} (you have not picked one)", view.effective),
+    let current = view
+        .current_mode_id
+        .as_deref()
+        .and_then(|id| view.modes.iter().find(|mode| mode.id == id));
+    let running = current.map_or_else(|| view.effective.clone(), HarnessMode::label);
+    let Some(desired) = &view.desired else {
+        return format!("{running} (you have not picked one)");
+    };
+    let picked = picked_mode(view, desired);
+    let picked_label = picked.map_or_else(|| desired.clone(), HarnessMode::label);
+    let picked_level = picked.map_or(desired.as_str(), |mode| mode.level.as_str());
+    let as_picked = match (picked, current) {
+        (Some(picked), Some(current)) => picked.id == current.id,
+        _ => picked_level == view.effective,
+    };
+    if as_picked {
+        picked_label
+    } else if above(picked_level, &view.ceiling) {
+        format!("{picked_label} (held to {running} by the agent's cap)")
+    } else {
+        format!("{picked_label} (runs as {running})")
+    }
+}
+
+/// The harness mode a stored pick names: `agent:<id>`, or a level name standing for the mode at
+/// that level.
+fn picked_mode<'a>(view: &'a ModesView, desired: &str) -> Option<&'a HarnessMode> {
+    match desired.strip_prefix("agent:") {
+        Some(id) => view.modes.iter().find(|mode| mode.id == id),
+        None => view.modes.iter().find(|mode| mode.level == desired),
+    }
+}
+
+/// Whether `level` is looser than `ceiling`; unknown names are never said to be.
+fn above(level: &str, ceiling: &str) -> bool {
+    match (level.parse::<SessionMode>(), ceiling.parse::<SessionMode>()) {
+        (Ok(level), Ok(ceiling)) => level > ceiling,
+        _ => false,
     }
 }
 
 fn pickable(choices: &[CanonicalChoice]) -> String {
     choices
         .iter()
-        .map(|choice| {
-            if choice.enabled {
-                choice.mode.clone()
-            } else {
-                format!("({}: above the cap)", choice.mode)
+        .map(|choice| match (choice.enabled, choice.reason.as_deref()) {
+            (true, _) => choice.mode.clone(),
+            (false, Some("mode_unsupported_harness")) => {
+                format!("({}: this harness has no mode at that level)", choice.mode)
             }
+            (false, _) => format!("({}: above the cap)", choice.mode),
         })
         .collect::<Vec<_>>()
         .join(", ")
@@ -678,6 +767,7 @@ mod tests {
     fn a_result_held_to_a_lower_mode_than_picked_says_so() {
         let picked = Picked {
             desired: "auto".to_owned(),
+            mode_id: None,
             effective: "ask".to_owned(),
             warnings: vec!["held down".to_owned()],
         };
@@ -691,9 +781,97 @@ mod tests {
 
         let exact = Picked {
             desired: "plan".to_owned(),
+            mode_id: None,
             effective: "plan".to_owned(),
             warnings: vec![],
         };
         assert!(!render_picked(&exact).contains("Held to"));
+    }
+
+    #[test]
+    fn a_harness_mode_pick_says_which_mode_it_runs_as_and_never_held() {
+        let picked = Picked {
+            desired: "agent:acceptEdits".to_owned(),
+            mode_id: Some("acceptEdits".to_owned()),
+            effective: "auto_edit".to_owned(),
+            warnings: vec![],
+        };
+        let out = render_picked(&picked);
+        assert!(out.contains("Runs as:  acceptEdits (auto_edit)"), "{out}");
+        assert!(!out.contains("Held to"), "{out}");
+    }
+
+    /// A view from a server with harness modes: Claude Code under a cap of `cap`.
+    fn claude_view(desired: Option<&str>, current: &str, effective: &str, cap: &str) -> ModesView {
+        let desired = desired.map_or("null".to_owned(), |d| format!("\"{d}\""));
+        modes_view(&format!(
+            r#"{{"modes":[
+              {{"id":"plan","name":"Plan","level":"plan","default":false,"selectable":true}},
+              {{"id":"default","name":"Manual","level":"ask","default":true,"selectable":true}},
+              {{"id":"acceptEdits","name":"Accept edits","level":"auto_edit","default":false,"selectable":true}},
+              {{"id":"bypassPermissions","name":"Bypass permissions","level":"auto","default":false,"selectable":false,"reason":"above_ceiling"}}],
+            "current_mode_id":"{current}","desired":{desired},"effective":"{effective}","ceiling":"{cap}",
+            "canonical":[{{"mode":"plan","enabled":true}}],"agent_modes":[],
+            "current_agent_mode_id":null,"warnings":[]}}"#
+        ))
+    }
+
+    #[test]
+    fn a_harness_mode_pick_shows_its_name_and_is_held_only_by_the_cap() {
+        let exact = render_modes(&claude_view(
+            Some("agent:acceptEdits"),
+            "acceptEdits",
+            "auto_edit",
+            "auto_edit",
+        ));
+        assert!(
+            exact.contains("Mode:       Accept edits (auto_edit)\n"),
+            "{exact}"
+        );
+        let held = render_modes(&claude_view(
+            Some("agent:bypassPermissions"),
+            "acceptEdits",
+            "auto_edit",
+            "auto_edit",
+        ));
+        assert!(
+            held.contains(
+                "Bypass permissions (auto) (held to Accept edits (auto_edit) by the agent's cap)"
+            ),
+            "{held}"
+        );
+        let unpicked = render_modes(&claude_view(None, "default", "ask", "auto"));
+        assert!(
+            unpicked.contains("Manual (ask) (you have not picked one)"),
+            "{unpicked}"
+        );
+        assert!(unpicked.contains("This harness's modes"), "{unpicked}");
+        assert!(
+            unpicked.contains("default") && unpicked.contains("(default)"),
+            "{unpicked}"
+        );
+        assert!(unpicked.contains("(above the cap)"), "{unpicked}");
+    }
+
+    #[test]
+    fn a_level_the_harness_has_no_mode_at_is_not_blamed_on_the_cap() {
+        let view = modes_view(
+            r#"{"modes":[
+              {"id":"plan","name":"plan","level":"plan","default":false,"selectable":true},
+              {"id":"auto-edit","name":"auto-edit","level":"auto_edit","default":true,"selectable":true},
+              {"id":"build","name":"build","level":"auto","default":false,"selectable":true}],
+            "current_mode_id":"plan","desired":"ask","effective":"plan","ceiling":"auto",
+            "canonical":[{"mode":"plan","enabled":true},
+                         {"mode":"ask","enabled":false,"reason":"mode_unsupported_harness"}],
+            "agent_modes":[],"current_agent_mode_id":null,
+            "warnings":["this harness has no mode ask; running as plan"]}"#,
+        );
+        let out = render_modes(&view);
+        assert!(out.contains("ask (runs as plan (plan))"), "{out}");
+        assert!(!out.contains("by the agent's cap"), "{out}");
+        assert!(
+            out.contains("(ask: this harness has no mode at that level)"),
+            "{out}"
+        );
     }
 }

@@ -49,9 +49,7 @@ describe('openSessionFailure', () => {
       'modeAboveCeiling',
     ],
     [coded(400, 'mode_unsupported_harness', 'x'), 'modeUnsupported'],
-    [coded(409, 'agent_modes_unknown', 'x'), 'modeNotSelectable'],
-    [coded(400, 'agent_mode_not_selectable', 'x'), 'modeNotSelectable'],
-    [coded(400, 'unknown_agent_mode', 'x'), 'modeNotSelectable'],
+    [coded(400, 'unknown_agent_mode', 'x'), 'modeNotOffered'],
   ])(
     'puts a refused mode pick (%#) under the mode, in our words: nothing opened, pick again',
     (err, key) => {
@@ -67,9 +65,8 @@ describe('openSessionFailure', () => {
     expect(text('mode_above_ceiling', 403)).toBe(
       "Your agent doesn't allow that mode. Pick a lower one, or ask an administrator to raise its limit.",
     )
-    expect(text('unknown_mode', 400)).toBe(
-      "That isn't a session mode. Pick Plan, Ask, Auto-edit or Auto.",
-    )
+    expect(text('unknown_mode', 400)).toBe("That isn't a session mode. Pick one from the list.")
+    expect(text('unknown_agent_mode', 400)).toBe("Codex doesn't offer that mode. Pick another.")
     expect(text('mode_unsupported_harness', 400)).toBe(
       "Codex can't be held to that mode. Start without picking one.",
     )

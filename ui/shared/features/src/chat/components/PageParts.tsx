@@ -34,9 +34,10 @@ export interface ViewProps {
   /**
    * The conversation is shown in Code's workspace (`/code/$sessionId`, `CodingConversation`), the one home of coding
    * sessions: the breadcrumb starts at Code, `stepper` steps through Code's rail, and Delete or a missing session go
-   * back to `/code`. Absent, it is Chat's (`/chat/$sessionId`).
+   * back to `/code`. Absent, it is Chat's (`/chat/$sessionId`). `panelButton` opens and closes the workspace's side
+   * panel (its Files), the header's last action.
    */
-  code?: { stepper: ReactNode }
+  code?: { stepper: ReactNode; panelButton?: ReactNode }
 }
 
 export function ConfirmDialog({

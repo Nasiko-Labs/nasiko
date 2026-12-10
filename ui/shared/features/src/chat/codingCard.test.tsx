@@ -1,6 +1,6 @@
 /**
  * What a person sees of a harness session's tool call and plan: the argument views, the risk banner,
- * the approval's warnings and MCP facts, and the checklist. Fixtures go through the same schemas the
+ * the approval's warnings and MCP facts, the task card, and what a call's row opens onto. Fixtures go through the same schemas the
  * reducer uses, so they are also the shapes the server sends.
  */
 import { render, screen, within } from '@testing-library/react'
@@ -17,7 +17,7 @@ import {
 import { CodingAction } from './components/CodingAction'
 import { PlanChecklist } from './components/PlanChecklist'
 import { RiskBanner } from './components/RiskBanner'
-import { ToolCallList } from './components/ToolCallList'
+import { ToolRow } from './components/ToolCallList'
 import { ToolArgs } from './components/ToolArgs'
 
 const args = (value: unknown) => argsViewSchema.parse(value)
@@ -295,28 +295,49 @@ describe('what a person is shown before answering', () => {
   })
 })
 
-describe('the plan checklist', () => {
+describe('the plan as a task card', () => {
   const plan: PlanEntry[] = [
     { content: 'Read the failing test', status: 'completed', priority: 'medium' },
     { content: 'Fix the parser', status: 'in_progress', priority: 'high' },
     { content: 'Run the suite', status: 'pending', priority: 'low' },
   ]
+  const toggle = () => screen.getByRole('button', { name: /^Tasks/ })
 
-  it('shows each step with its state in words, and how far along it is', () => {
+  it('says how far along it is and, folded, only the step it is on', () => {
     render(<PlanChecklist entries={plan} />)
-    expect(screen.getByRole('region', { name: 'Plan' })).toBeInTheDocument()
-    expect(screen.getAllByText('1 of 3 done').length).toBeGreaterThan(0)
-    expect(screen.getByRole('progressbar', { name: '1 of 3 done' })).toBeInTheDocument()
+    expect(screen.getByRole('region', { name: 'Tasks' })).toBeInTheDocument()
+    expect(toggle()).toHaveTextContent('Tasks1/3')
+    expect(toggle()).toHaveAccessibleName('Tasks, 1 of 3 done')
+    expect(toggle()).toHaveAttribute('aria-expanded', 'false')
+    const items = screen.getAllByRole('listitem')
+    expect(items).toHaveLength(1)
+    expect(items[0]).toHaveTextContent('In progress: Fix the parser')
+  })
+
+  it('opens onto every step, each with its state in words', async () => {
+    render(<PlanChecklist entries={plan} />)
+    await userEvent.click(toggle())
     const items = screen.getAllByRole('listitem')
     expect(items).toHaveLength(3)
     expect(items[0]).toHaveTextContent('Done: Read the failing test')
     expect(items[1]).toHaveTextContent('In progress: Fix the parser')
     expect(items[2]).toHaveTextContent('To do: Run the suite')
+    expect(screen.getAllByText('High priority')).toHaveLength(1)
   })
 
-  it('marks only a high priority step', () => {
-    render(<PlanChecklist entries={plan} />)
-    expect(screen.getAllByText('High priority')).toHaveLength(1)
+  it('folded with nothing in progress, shows the first step still to do', () => {
+    render(
+      <PlanChecklist
+        entries={plan.map((e) => (e.status === 'in_progress' ? { ...e, status: 'pending' } : e))}
+      />,
+    )
+    expect(screen.getByRole('listitem')).toHaveTextContent('To do: Fix the parser')
+  })
+
+  it('counts in the success color, and says all done, once every step is done', () => {
+    render(<PlanChecklist entries={plan.map((e) => ({ ...e, status: 'completed' }))} />)
+    expect(screen.getByText('3/3')).toHaveClass('text-success')
+    expect(screen.getByText('All done')).toBeInTheDocument()
   })
 
   it('draws nothing for an empty plan', () => {
@@ -324,7 +345,7 @@ describe('the plan checklist', () => {
     expect(container).toBeEmptyDOMElement()
   })
 
-  it('keeps two steps with the same words apart', () => {
+  it('keeps two steps with the same words apart', async () => {
     render(
       <PlanChecklist
         entries={[
@@ -333,11 +354,12 @@ describe('the plan checklist', () => {
         ]}
       />,
     )
+    await userEvent.click(toggle())
     expect(screen.getAllByText('Run tests')).toHaveLength(2)
   })
 })
 
-describe('every tool call, whether or not anyone was asked', () => {
+describe('what a call’s row opens onto', () => {
   const full = (over: Partial<CodingTool> = {}): CodingTool => ({
     id: 'c1',
     kind: 'edit',
@@ -369,28 +391,28 @@ describe('every tool call, whether or not anyone was asked', () => {
   /** Every call starts closed: open the one row to read its details. */
   const openRow = () => userEvent.click(within(screen.getByTestId('tool-call')).getByRole('button'))
 
-  it('names the call, its kind, where it stands and how risky it is', () => {
-    render(<ToolCallList tools={[full()]} />)
+  it('names the call, where it stands, and how risky it is when that matters', () => {
+    render(<ToolRow tool={full()} />)
     const row = screen.getByTestId('tool-call')
-    expect(within(row).getByText('Edit /workspace/a.txt')).toBeInTheDocument()
-    expect(within(row).getByText('Edit', { selector: 'span' })).toBeInTheDocument()
-    expect(within(row).getAllByText('In progress').length).toBeGreaterThan(0)
-    expect(within(row).getAllByText('High risk').length).toBeGreaterThan(0)
+    expect(within(row).getByRole('button')).toHaveAttribute('aria-expanded', 'false')
+    expect(row).toHaveAttribute('data-status', 'in_progress')
+    expect(within(row).getByText('Calling make deploy')).toBeInTheDocument()
+    expect(within(row).getByText('High risk')).toBeInTheDocument()
   })
 
   it('shows the statuses it has been through, the files it touches and what it will do', async () => {
-    render(<ToolCallList tools={[full()]} />)
+    render(<ToolRow tool={full()} />)
     await openRow()
     expect(
       screen.getByText('Pending → Awaiting approval → Approved → In progress'),
     ).toBeInTheDocument()
-    expect(screen.getByText('/workspace/a.txt:12')).toBeInTheDocument()
+    expect(screen.getByText('a.txt:12')).toBeInTheDocument()
     expect(screen.getByText('make deploy')).toBeInTheDocument()
     expect(screen.getByText('in /workspace/app')).toBeInTheDocument()
   })
 
   it('shows why it is risky, the MCP tool it goes to, and who decided it could run', async () => {
-    render(<ToolCallList tools={[full()]} />)
+    render(<ToolRow tool={full()} />)
     await openRow()
     expect(screen.getByText('It deletes recursively.')).toBeInTheDocument()
     expect(screen.getByText('from Mail · send_email')).toBeInTheDocument()
@@ -404,17 +426,15 @@ describe('every tool call, whether or not anyone was asked', () => {
 
   it('says when Nasiko could not have stopped a call, and when it was denied', async () => {
     render(
-      <ToolCallList
-        tools={[
-          full({
-            authorization: {
-              decision: 'deny',
-              mode: 'plan',
-              decided_by: 'mode_gate',
-              enforced: false,
-            },
-          }),
-        ]}
+      <ToolRow
+        tool={full({
+          authorization: {
+            decision: 'deny',
+            mode: 'plan',
+            decided_by: 'mode_gate',
+            enforced: false,
+          },
+        })}
       />,
     )
     await openRow()
@@ -423,7 +443,7 @@ describe('every tool call, whether or not anyone was asked', () => {
     )
   })
 
-  it('says every status in words', () => {
+  it('says every status it went through in words', async () => {
     const statuses = [
       ['pending', 'Pending'],
       ['awaiting_approval', 'Awaiting approval'],
@@ -435,75 +455,21 @@ describe('every tool call, whether or not anyone was asked', () => {
       ['expired', 'Expired'],
       ['canceled', 'Canceled'],
     ] as const
-    render(
-      <ToolCallList
-        tools={statuses.map(([status], i) => full({ id: `c${i}`, status, history: [status] }))}
-      />,
-    )
-    const rows = screen.getAllByTestId('tool-call')
-    statuses.forEach(([, word], i) => {
-      expect(within(rows[i]).getAllByText(word).length).toBeGreaterThan(0)
-    })
+    render(<ToolRow tool={full({ history: statuses.map(([status]) => status) })} />)
+    await openRow()
+    expect(screen.getByText(statuses.map(([, word]) => word).join(' → '))).toBeInTheDocument()
   })
 
-  it('says a call has no risk, rather than leaving it out', () => {
-    render(
-      <ToolCallList
-        tools={[full({ risk: riskSchema.parse({ severity: 'none', reasons: [] }) })]}
-      />,
-    )
-    expect(screen.getByText('No risk found')).toBeInTheDocument()
+  it('leaves out a risk there is none of', () => {
+    render(<ToolRow tool={full({ risk: riskSchema.parse({ severity: 'none', reasons: [] }) })} />)
+    expect(screen.queryByText('No risk found')).not.toBeInTheDocument()
     expect(screen.queryByTestId('risk-banner')).not.toBeInTheDocument()
   })
 
-  it('keeps going when the stream has said little: a name is enough', () => {
-    render(<ToolCallList tools={[{ id: 'c1' }]} />)
-    expect(screen.getByText('Tool call')).toBeInTheDocument()
+  it('keeps going when the stream has said little: an id is enough', () => {
+    render(<ToolRow tool={{ id: 'c1' }} />)
+    expect(screen.getByTestId('tool-call')).toHaveTextContent('Calling a tool')
     expect(screen.queryByText('Where')).not.toBeInTheDocument()
     expect(screen.queryByTestId('tool-decision')).not.toBeInTheDocument()
-  })
-
-  it('starts every call closed, going or settled, and either can be toggled', async () => {
-    render(
-      <ToolCallList
-        tools={[
-          full({ id: 'live', title: 'Still going', status: 'in_progress' }),
-          full({ id: 'done', title: 'All done', status: 'completed', history: ['completed'] }),
-        ]}
-      />,
-    )
-    const [live, done] = screen.getAllByTestId('tool-call')
-    const open = (row: HTMLElement) => within(row).getByRole('button').getAttribute('aria-expanded')
-    expect(open(live)).toBe('false')
-    expect(open(done)).toBe('false')
-    await userEvent.click(within(done).getByRole('button'))
-    expect(open(done)).toBe('true')
-    await userEvent.click(within(live).getByRole('button'))
-    expect(open(live)).toBe('true')
-  })
-
-  it('starts a call that waits for an answer closed, because its approval card shows the same details', () => {
-    render(<ToolCallList tools={[full({ status: 'awaiting_approval' })]} />)
-    const row = screen.getByTestId('tool-call')
-    expect(within(row).getByRole('button')).toHaveAttribute('aria-expanded', 'false')
-    expect(within(row).getAllByText('Awaiting approval').length).toBeGreaterThan(0)
-    expect(within(row).queryByText('make deploy')).not.toBeInTheDocument()
-  })
-
-  it('lists the calls in the order given, and counts them', () => {
-    render(
-      <ToolCallList
-        tools={[full({ id: 'a', title: 'First' }), full({ id: 'b', title: 'Second' })]}
-      />,
-    )
-    const titles = screen.getAllByTestId('tool-call').map((row) => row.textContent ?? '')
-    expect(titles[0]).toContain('First')
-    expect(titles[1]).toContain('Second')
-    expect(screen.getByRole('region', { name: 'Tool calls' })).toHaveTextContent('2')
-  })
-
-  it('draws nothing when there are no calls', () => {
-    const { container } = render(<ToolCallList tools={[]} />)
-    expect(container).toBeEmptyDOMElement()
   })
 })

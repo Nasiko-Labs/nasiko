@@ -21,12 +21,17 @@ pub enum Deleted {
 }
 
 /// Delete `row`, a harness session the caller is allowed to delete. A session whose sandbox is
-/// still starting is deleted once the start ends. A session a turn or a suspend holds is left
-/// alone (`Busy`): a running turn is never killed. Otherwise the row, its attachments' rows and a
+/// still starting is deleted once the start ends. A background phase that holds it (its last
+/// turn's subagents at work) is preempted: it stops the subagents and makes way, waited for a
+/// bounded time (`background::preempt`). A session a turn or a suspend holds, or a phase that did
+/// not make way in time, is left alone (`Busy`): a running turn is never killed. Otherwise the row, its attachments' rows and a
 /// request to erase its archived messages commit together; then its sandbox is released, its
 /// sandbox token revoked and its attachments' stored files deleted, each best effort and logged.
 pub async fn delete_session(state: &AppState, row: SessionRow) -> anyhow::Result<Deleted> {
     let Some(row) = start::wait_out(state, row).await? else {
+        return Ok(Deleted::NotFound);
+    };
+    let Some(row) = super::background::preempt(state, row).await? else {
         return Ok(Deleted::NotFound);
     };
     let mut tx = state.db.begin().await?;
@@ -132,6 +137,9 @@ pub async fn delete_sessions_of_harness_agent(
     let sessions = SessionStore::new(state.db.clone())
         .list_for_agent(agent_id)
         .await?;
+    // Every background phase is asked to make way first, so they wind down together rather than
+    // one delete's wait after another.
+    super::background::ask_to_preempt_all(state, &sessions).await;
     for row in sessions {
         if delete_session(state, row).await? == Deleted::Busy {
             return Ok(false);
@@ -140,10 +148,10 @@ pub async fn delete_sessions_of_harness_agent(
     Ok(true)
 }
 
-/// Whether a turn (or a suspend claim) holds the session now: the same test `delete_idle` applies.
+/// Whether a turn (or a suspend claim) holds the session now: the same test `delete_idle` applies,
+/// but for a background phase, which the delete preempts.
 fn holds_a_turn(row: &SessionRow) -> bool {
-    let lease_live = row
-        .lease_expires_at
-        .is_none_or(|expires| expires > chrono::Utc::now());
-    (row.turn_owner.is_some() || row.runtime_state == "stopping") && lease_live
+    let lease_live = row.lease_expires_at.is_none() || row.lease_is_live();
+    let turn = row.turn_owner.is_some() && !super::background::is_background(row);
+    (turn || row.runtime_state == "stopping") && lease_live
 }

@@ -117,10 +117,12 @@ export type Outcome =
 /**
  * What to do when the stream has ended (EOF) or the user stopped receiving. Called once per turn.
  * A pause saves nothing, stopped or not: the server saves the resumed reply (§3.3), so a saved
- * partial would be a second assistant row for the same turn.
+ * partial would be a second assistant row for the same turn. A subagent's question still open as a turn that named a
+ * background phase ends is the phase's (it carries it on): no pause of the turn, which is over.
  */
 export function outcomeOf(s: TurnState, stopped: boolean): Outcome {
-  if (s.request) return { kind: 'paused' }
+  // A subagent's (`question.subagent` names who asked), carried on by the phase.
+  if (s.request && !(s.backgroundTaskId && s.request.question?.subagent)) return { kind: 'paused' }
   const text = replyText(s)
   if (stopped)
     return text.trim()

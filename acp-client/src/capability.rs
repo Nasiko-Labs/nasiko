@@ -6,7 +6,7 @@
 //! so later phases (cold-path restore, MCP-server injection) can branch on them.
 
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::InitializeResponse;
+use agent_client_protocol::v1::schema::InitializeResponse;
 
 /// What this client requires of an agent. Today: the v1 protocol.
 #[derive(Debug, Clone)]
@@ -36,6 +36,11 @@ pub struct NegotiatedCapabilities {
     pub mcp_http: bool,
     /// Agent accepts SSE MCP servers in `session/new`.
     pub mcp_sse: bool,
+    /// Agent takes a message into a running turn ([`AcpConnection::steer`]), as it says in its
+    /// answer's top-level `_meta.steering.supported` (Claude Code's and Codex's adapters do).
+    ///
+    /// [`AcpConnection::steer`]: crate::AcpConnection::steer
+    pub steering: bool,
 }
 
 /// Compare the agent's `initialize` response against what we require.
@@ -60,5 +65,10 @@ pub fn negotiate(
         resume: caps.session_capabilities.resume.is_some(),
         mcp_http: caps.mcp_capabilities.http,
         mcp_sse: caps.mcp_capabilities.sse,
+        steering: init
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.get("steering")?.get("supported")?.as_bool())
+            .unwrap_or(false),
     })
 }

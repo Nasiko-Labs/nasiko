@@ -13,6 +13,7 @@ fn call<'a>(kind: &'a str, input: &'a Value) -> CallInput<'a> {
         title: None,
         raw_input: Some(input),
         diffs: &[],
+        declared: &[],
         meta: None,
         locations: &[],
         mcp: None,
@@ -1832,8 +1833,8 @@ fn sourcing_a_downloaded_file_runs_a_script_from_the_network() {
 
 // --- ACP diffs are not whole files -------------------------------------------------------------
 //
-// What each adapter sends as a diff, read from its pinned source: Claude Code (claude-code-acp
-// 0.16.2 `tools.js`) sends an `Edit`'s `old_string` and `new_string`, and a `Write` as `oldText:
+// What each adapter sends as a diff, read from its pinned source: Claude Code (claude-agent-acp
+// 0.115.1, as recorded) sends an `Edit`'s `old_string` and `new_string`, and a `Write` as `oldText:
 // null`; Codex (codex-acp v0.16.0 `thread.rs`) sends one diff per hunk of an update (the hunk's
 // own lines) and, for a delete made through `apply_patch`, the old text `[file deleted]`;
 // OpenCode (1.19.5 `acp/tool.ts`) sends an `edit`'s `oldString` and `newString`. None is the file,
@@ -1947,4 +1948,74 @@ fn a_delete_is_a_delete_to_read_by_codexs_marker_and_by_the_calls_kind() {
 fn an_edit_that_replaces_a_snippet_with_nothing_is_still_an_edit() {
     let v = acp_view("edit", &[acp_diff("/w/a.rs", Some("let unused = 1;"), "")]);
     assert_eq!(v["files"][0]["op"], "modify");
+}
+
+// Codex (`@agentclientprotocol/codex-acp` 2.13) declares each diff's change in its `_meta.kind`, names
+// a moved file in its diff only where it ends up, and where it starts only in its permission
+// request, whose `locations` the client gives the call.
+
+fn declared(path: &str, kind: &str) -> DeclaredChange {
+    let meta = serde_json::json!({ "kind": kind });
+    DeclaredChange::of(path, meta.as_object()).expect("a kind it knows")
+}
+
+fn declared_view(diffs: &[AcpDiff], declared: &[DeclaredChange], starts: &[&str]) -> Value {
+    let input = Value::Null;
+    let locations: Vec<Location> = starts
+        .iter()
+        .map(|path| Location {
+            path: (*path).to_owned(),
+            line: None,
+        })
+        .collect();
+    let mut c = call("edit", &input);
+    c.raw_input = None;
+    c.diffs = diffs;
+    c.declared = declared;
+    c.locations = &locations;
+    render(&c)
+}
+
+#[test]
+fn a_declared_delete_is_a_delete_and_an_undeclared_empty_edit_is_not() {
+    let gone = [acp_diff("/w/a.txt", Some("x\ny\n"), "")];
+    let v = declared_view(&gone, &[declared("/w/a.txt", "delete")], &["/w/a.txt"]);
+    assert_eq!(v["files"][0]["op"], "delete");
+    assert_eq!(v["files"][0]["removed"], 2);
+    let v = declared_view(&gone, &[], &["/w/a.txt"]);
+    assert_eq!(v["files"][0]["op"], "modify", "emptying a file is an edit");
+}
+
+#[test]
+fn a_declared_update_landing_where_no_location_is_names_the_move() {
+    let moved = [acp_diff("/w/b.txt", Some("one\n"), "two\n")];
+    let update = [declared("/w/b.txt", "update")];
+    let v = declared_view(&moved, &update, &["/w/a.txt"]);
+    assert_eq!(v["files"][0]["op"], "move");
+    assert_eq!(v["files"][0]["path"], "/w/b.txt");
+    assert_eq!(v["files"][0]["old_path"], "/w/a.txt");
+    // Without the files it starts from, or with an undeclared diff, it stays the change it names.
+    let v = declared_view(&moved, &update, &[]);
+    assert_eq!(v["files"][0]["op"], "modify");
+    let v = declared_view(&moved, &[], &["/w/a.txt"]);
+    assert_eq!(v["files"][0]["op"], "modify");
+}
+
+#[test]
+fn moves_pair_in_order_only_when_sources_and_ends_are_as_many() {
+    let diffs = [
+        acp_diff("/w/c.txt", Some("1\n"), "2\n"),
+        acp_diff("/w/d.txt", Some("3\n"), "4\n"),
+    ];
+    let update = [
+        declared("/w/c.txt", "update"),
+        declared("/w/d.txt", "update"),
+    ];
+    let v = declared_view(&diffs, &update, &["/w/a.txt", "/w/b.txt"]);
+    assert_eq!(v["files"][0]["old_path"], "/w/a.txt");
+    assert_eq!(v["files"][1]["old_path"], "/w/b.txt");
+    // One source for two ends: which moved where is not known, so neither is called a move.
+    let v = declared_view(&diffs, &update, &["/w/a.txt"]);
+    assert_eq!(v["files"][0]["op"], "modify");
+    assert_eq!(v["files"][1]["op"], "modify");
 }

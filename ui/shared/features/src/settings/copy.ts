@@ -3,7 +3,6 @@
  * ui/common/pages/settings-page.js, secrets-page.js and features/secrets-manager.js say it, except where the legacy
  * copy was wrong about the server (marked).
  */
-import type { SettingsGroup } from '@nasiko/app-core/edition/edition'
 import type { SecretNameProblem } from './logic'
 
 export const copy = {
@@ -12,25 +11,13 @@ export const copy = {
   accountTitle: 'Account settings',
   nav: {
     label: 'Settings sections',
-    // By job (SettingsGroup): the order is the layout's.
-    groups: {
-      // Not 'General': the group's first row is General.
-      general: 'Workspace',
-      ai: 'AI behavior',
-      runtime: 'Runtime',
-      integrations: 'Integrations',
-      security: 'Security',
-      personal: 'Yours',
-    } satisfies Record<SettingsGroup, string>,
+    workspace: 'Workspace',
+    security: 'Security',
     account: 'Account',
   },
   save: 'Save changes',
   saving: 'Saving…',
   unsaved: 'Unsaved changes',
-  discard: 'Discard',
-  // SettingSwitch: a switch's state, in words beside it.
-  switchOn: 'On',
-  switchOff: 'Off',
   saved: 'Settings saved',
   saveFailed: (reason: string) => `Could not save settings: ${reason}`,
   loadWhat: 'settings',
@@ -78,6 +65,12 @@ export const copy = {
           { action: 'New line', where: 'Chat', keys: [['Shift', 'Enter']] },
           { action: 'Start or stop dictation', where: 'Chat', keys: [['F8'], ['Alt', 'R']] },
           { action: 'Discard the recording', where: 'Chat, while dictating', keys: [['Esc']] },
+          { action: 'Stop the running turn', where: 'Coding sessions', keys: [['Esc']] },
+          {
+            action: 'Pick a command',
+            where: 'Coding sessions, after typing /',
+            keys: [['↑'], ['↓'], ['Enter'], ['Tab']],
+          },
           { action: 'Close the chat filter', where: 'Chat history, when empty', keys: [['Esc']] },
         ],
       },
@@ -198,27 +191,6 @@ export const copy = {
     saveFailed: (reason: string) => `Could not save MCP toolkit settings: ${reason}`,
   },
 
-  // Settings → Workspace → MCP toolkits: the built-in remote MCP servers, listed for everyone without a Composio key.
-  builtinMcp: {
-    loadWhat: 'popular MCP servers',
-    loading: 'Loading popular MCP servers',
-    label: 'Popular servers',
-    hint: 'Well-known remote MCP servers everyone can connect to with their own sign-in or key, no Composio key needed. Switching one off hides it from the catalog; connections and agent permissions come back if you switch it on again.',
-    auth: { none: 'No sign-in', bearer: 'Own API key', oauth2: 'Own sign-in' } as Record<
-      string,
-      string
-    >,
-    switchLabel: (name: string) => `Offer ${name}`,
-    tools: (n: number) => `${n} tool${n === 1 ? '' : 's'}`,
-    offTitle: (name: string) => `Switch off ${name}?`,
-    offBody: (agents: number) =>
-      `${agents} agent${agents === 1 ? ' has' : 's have'} this server switched on and will lose its tools. Connections and permissions are kept if you switch it on again.`,
-    offConfirm: 'Switch off',
-    switchedOn: (name: string) => `${name} is on`,
-    switchedOff: (name: string) => `${name} is off`,
-    switchFailed: (name: string, reason: string) => `Could not change ${name}: ${reason}`,
-  },
-
   // Read-only: what the server runs, from its environment (OPENAI_MODEL, ROUTER_MODEL, DEFAULT_PROVIDER, NASIKO_FLOW_*).
   running: {
     orchestrator_model: {
@@ -249,11 +221,7 @@ export const copy = {
       label: 'Flow timeout (seconds)',
       hint: 'Wall-clock limit for a whole flow.',
     },
-    // ServerValues' header: said once for the block, not under every value.
-    title: 'Set by the server',
-    description:
-      'These come from the server’s environment variables, so they can’t be changed here.',
-    setBy: 'Set by',
+    setByServer: 'Set by the server',
     unknown: 'Not reported',
     notReported: 'This server doesn’t report the limits it runs.',
   },

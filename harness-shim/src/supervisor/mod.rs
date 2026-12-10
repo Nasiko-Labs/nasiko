@@ -25,7 +25,9 @@ use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use crate::procstats::Sampler;
 
-const LISTEN_ENV: &str = "HARNESS_SUPERVISOR_LISTEN";
+/// Where the supervisor's API is served. A session's shim inherits it, and so knows the port it
+/// must never preview.
+pub const LISTEN_ENV: &str = "HARNESS_SUPERVISOR_LISTEN";
 /// The bearer guarding every route but `/healthz`. Kept out of the session shims' environment.
 const TOKEN_ENV: &str = "HARNESS_SUPERVISOR_TOKEN";
 const SHIM_BINARY_ENV: &str = "HARNESS_SHIM_BINARY";
@@ -33,7 +35,7 @@ const WORKSPACE_ROOT_ENV: &str = "HARNESS_WORKSPACE_ROOT";
 const SCRATCH_ROOT_ENV: &str = "HARNESS_SCRATCH_ROOT";
 const MAX_SESSIONS_ENV: &str = "HARNESS_SUPERVISOR_MAX_SESSIONS";
 
-const DEFAULT_LISTEN: &str = "0.0.0.0:7001";
+pub const DEFAULT_LISTEN: &str = "0.0.0.0:7001";
 const DEFAULT_SHIM_BINARY: &str = "/usr/local/bin/harness-shim";
 const DEFAULT_WORKSPACE_ROOT: &str = "/workspace";
 const DEFAULT_MAX_SESSIONS: usize = 8;

@@ -1,18 +1,18 @@
 /**
  * The session-mode picker on a new chat with a harness agent, before the session exists: it reads the modes a new
  * session on that agent would offer and keeps the pick locally; the first send carries it to the create
- * (`POST /api/chat/sessions` `mode`), so the first turn already runs in it. Nothing is picked until the user picks:
- * the trigger then reads "(default)", like an existing session that never picked one.
+ * (`POST /api/chat/sessions` `mode`, as `agent:<id>`), so the first turn already runs in it. Nothing is picked until the
+ * user picks: the harness's default shows as chosen meanwhile, as on an existing session that never picked one.
  *
- * Shows nothing while loading fails or the server has no such read (an older server): the chat still works, in the
- * default mode, and the picker appears once the session exists.
+ * Shows nothing while loading fails, the server has no such read (an older server) or the harness has no modes of its
+ * own: the session still opens, in the harness's default mode.
  */
 import { useAnnounce } from '@nasiko/ui/composites/announce'
 import { cn } from '@nasiko/ui/lib/utils'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { useNewSessionModes } from './api'
 import { copy } from './copy'
-import { nameOfKey, warningTexts, withPick } from './logic'
+import { hasModes, nameOfKey, warningTexts, withPick } from './logic'
 import { ModeSelector, ModeWarnings } from './ModeSelector'
 
 export function NewSessionModePicker({
@@ -39,7 +39,7 @@ export function NewSessionModePicker({
         <span className="sr-only">{copy.loading}</span>
       </Skeleton>
     )
-  if (query.isError) return null
+  if (query.isError || !hasModes(query.data)) return null
 
   const modes = query.data
   const shown = picked === null ? modes : withPick(modes, picked)

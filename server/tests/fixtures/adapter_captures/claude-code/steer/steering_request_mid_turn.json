@@ -1,0 +1,666 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@agentclientprotocol/claude-agent-acp@0.115.1",
+    "agent_info": {
+      "name": "@agentclientprotocol/claude-agent-acp",
+      "title": "Claude Agent",
+      "version": "0.115.1"
+    },
+    "image": "nasiko/harness-claude-code:0.1.0",
+    "image_id": "sha256:f166d914b395d220e43aeda1bc4992332beb1462fcb9691a6e70cf605df05d75",
+    "host_install": null,
+    "recorded": "2026-12-10",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_IMAGE=nasiko/harness-claude-code:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 --exact claude_image_steer_steering_request",
+    "model": "scripted"
+  },
+  "scenario": "steer/steering_request_mid_turn",
+  "setup": {
+    "subagents_offered": true,
+    "first_prompt": "STEER-ONE: read the three notes, one at a time, then summarize them.",
+    "first_prompt_sent": "by the client as a turn (AcpConnection::prompt)",
+    "model": "the turn's conversation reads 3 notes in /tmp/steer (the Read tool), one tool call per request, then answers a summary that says whether the request carried STEER-TWO; the scripted model answers each request of the turn's conversation after 4 s",
+    "sent_mid_turn": "a _session/steering request (id steer-2) on the turn's session, without _meta",
+    "second_text": "STEER-TWO: also add a README line saying STEERED.",
+    "sent_when": "once the turn's second model request (one tool result in its conversation) had come and was not answered, written to the adapter's stdin beside the client's own messages",
+    "permissions": "every request approved once through Nasiko's ask gate",
+    "read_until": "the first prompt and the request sent beside it were answered and the wire was quiet for 10 s, at most 300 s"
+  },
+  "initialize": {
+    "agentCapabilities": {
+      "_meta": {
+        "claudeCode": {
+          "promptQueueing": true
+        },
+        "authStatus": {}
+      },
+      "promptCapabilities": {
+        "image": true,
+        "embeddedContext": true
+      },
+      "mcpCapabilities": {
+        "http": true,
+        "sse": true,
+        "acp": true
+      },
+      "auth": {
+        "logout": {},
+        "status": {}
+      },
+      "providers": {},
+      "loadSession": true,
+      "sessionCapabilities": {
+        "additionalDirectories": {},
+        "close": {},
+        "delete": {},
+        "fork": {},
+        "list": {},
+        "options": {},
+        "resume": {},
+        "status": {},
+        "systemPrompt": {
+          "mode": {
+            "override": {}
+          }
+        },
+        "title": {}
+      }
+    },
+    "_meta": {
+      "sessionRead": {
+        "supported": true,
+        "subagents": {},
+        "filters": {
+          "subagents": {}
+        }
+      },
+      "steering": {
+        "supported": true
+      }
+    }
+  },
+  "root_session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+  "frames": [
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "_meta": {
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_1",
+        "sessionUpdate": "tool_call",
+        "name": "Read",
+        "rawInput": {},
+        "status": "pending",
+        "title": "Read File",
+        "kind": "read",
+        "content": [],
+        "locations": []
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_1",
+        "sessionUpdate": "tool_call_update",
+        "rawInput": {
+          "file_path": "/tmp/steer/note1.txt"
+        },
+        "title": "Read steer/note1.txt",
+        "locations": [
+          {
+            "path": "/tmp/steer/note1.txt",
+            "line": 1
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolResponse": {
+              "type": "text",
+              "file": {
+                "filePath": "/tmp/steer/note1.txt",
+                "content": "note 1: alpha\n",
+                "numLines": 2,
+                "startLine": 1,
+                "totalLines": 2
+              }
+            },
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_1",
+        "sessionUpdate": "tool_call_update"
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_1",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "1\tnote 1: alpha\n2\t",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```\n1\tnote 1: alpha\n```"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "steer-2",
+        "result": {
+          "outcome": "injected"
+        }
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "cost": {
+          "amount": 0.000047999999999999994,
+          "currency": "USD"
+        },
+        "_meta": {
+          "_claude/origin": {
+            "kind": "human"
+          },
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_2",
+        "sessionUpdate": "tool_call",
+        "name": "Read",
+        "rawInput": {},
+        "status": "pending",
+        "title": "Read File",
+        "kind": "read",
+        "content": [],
+        "locations": []
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_2",
+        "sessionUpdate": "tool_call_update",
+        "rawInput": {
+          "file_path": "/tmp/steer/note2.txt"
+        },
+        "title": "Read steer/note2.txt",
+        "locations": [
+          {
+            "path": "/tmp/steer/note2.txt",
+            "line": 1
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolResponse": {
+              "type": "text",
+              "file": {
+                "filePath": "/tmp/steer/note2.txt",
+                "content": "note 2: beta\n",
+                "numLines": 2,
+                "startLine": 1,
+                "totalLines": 2
+              }
+            },
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_2",
+        "sessionUpdate": "tool_call_update"
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_2",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "1\tnote 2: beta\n2\t",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```\n1\tnote 2: beta\n```"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_3",
+        "sessionUpdate": "tool_call",
+        "name": "Read",
+        "rawInput": {},
+        "status": "pending",
+        "title": "Read File",
+        "kind": "read",
+        "content": [],
+        "locations": []
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_3",
+        "sessionUpdate": "tool_call_update",
+        "rawInput": {
+          "file_path": "/tmp/steer/note3.txt"
+        },
+        "title": "Read steer/note3.txt",
+        "locations": [
+          {
+            "path": "/tmp/steer/note3.txt",
+            "line": 1
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolResponse": {
+              "type": "text",
+              "file": {
+                "filePath": "/tmp/steer/note3.txt",
+                "content": "note 3: gamma\n",
+                "numLines": 2,
+                "startLine": 1,
+                "totalLines": 2
+              }
+            },
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_3",
+        "sessionUpdate": "tool_call_update"
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read"
+          }
+        },
+        "toolCallId": "toolu_note_3",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "1\tnote 3: gamma\n2\t",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```\n1\tnote 3: gamma\n```"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "SUMMARY: the three notes are read; STEER-TWO seen."
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "cost": {
+          "amount": 0.00012,
+          "currency": "USD"
+        },
+        "_meta": {
+          "_claude/origin": {
+            "kind": "human"
+          },
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "response": {
+        "jsonrpc": "2.0",
+        "id": "e9ea707d-d210-4991-b4de-f611989e973d",
+        "result": {
+          "stopReason": "end_turn",
+          "usage": {
+            "inputTokens": 4,
+            "outputTokens": 4,
+            "cachedReadTokens": 0,
+            "cachedWriteTokens": 0,
+            "totalTokens": 8
+          },
+          "_meta": {
+            "quota": {
+              "token_count": {
+                "totalTokens": 8,
+                "inputTokens": 4,
+                "cachedInputTokens": 0,
+                "cachedWriteTokens": 0,
+                "outputTokens": 4,
+                "reasoningOutputTokens": 0
+              },
+              "model_usage": [
+                {
+                  "model": "claude-opus-5-5",
+                  "token_count": {
+                    "totalTokens": 10,
+                    "inputTokens": 5,
+                    "cachedInputTokens": 0,
+                    "cachedWriteTokens": 0,
+                    "outputTokens": 5,
+                    "reasoningOutputTokens": 0
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "session_id": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+      "update": {
+        "sessionUpdate": "session_info_update",
+        "title": "STEER-ONE: read the three notes, one at a time, then summarize them.",
+        "updatedAt": "2026-12-10T05:43:11.219Z"
+      }
+    }
+  ],
+  "model_requests": [
+    {
+      "conversation": "aside",
+      "tools_offered": 0,
+      "tool_results": 0,
+      "steer_texts": [
+        {
+          "message_index": 0,
+          "message_blocks": [
+            "text"
+          ],
+          "tool_results_before": 0,
+          "text": "<session>\nSTEER-ONE: read the three notes, one at a time, then summarize them.\n</session>\n\nWrite the title in the predominant language of the session — a stray word or code token in another language doesn't change it, and neither does the English of these instructions."
+        }
+      ],
+      "layout": [
+        "user: text \"<session> STEER-ONE: read the three notes, one a\"…"
+      ],
+      "answer": "text: ok",
+      "asked_ms": 0,
+      "answered_ms": 0,
+      "answered": true,
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 12,
+      "tool_results": 0,
+      "steer_texts": [
+        {
+          "message_index": 0,
+          "message_blocks": [
+            "text",
+            "text"
+          ],
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        }
+      ],
+      "layout": [
+        "user: text \"<system-reminder> Attribution for git commits an\"…, text \"STEER-ONE: read the three notes, one at a time, \"…",
+        "system: text \"# Environment You have been invoked in the follo\"…"
+      ],
+      "answer": "tool call: read note 1",
+      "asked_ms": 51,
+      "answered_ms": 4054,
+      "answered": true,
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 12,
+      "tool_results": 1,
+      "steer_texts": [
+        {
+          "message_index": 0,
+          "message_blocks": [
+            "text",
+            "text"
+          ],
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        }
+      ],
+      "layout": [
+        "user: text \"<system-reminder> Attribution for git commits an\"…, text \"STEER-ONE: read the three notes, one at a time, \"…",
+        "system: text \"# Environment You have been invoked in the follo\"…",
+        "assistant: tool_use",
+        "user: tool_result"
+      ],
+      "answer": "tool call: read note 2",
+      "asked_ms": 4164,
+      "answered": false,
+      "frames_before": 5
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 12,
+      "tool_results": 1,
+      "steer_texts": [
+        {
+          "message_index": 0,
+          "message_blocks": [
+            "text",
+            "text"
+          ],
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        },
+        {
+          "message_index": 3,
+          "message_blocks": [
+            "tool_result",
+            "text"
+          ],
+          "tool_results_before": 1,
+          "text": "STEER-TWO: also add a README line saying STEERED."
+        }
+      ],
+      "layout": [
+        "user: text \"<system-reminder> Attribution for git commits an\"…, text \"STEER-ONE: read the three notes, one at a time, \"…",
+        "system: text \"# Environment You have been invoked in the follo\"…",
+        "assistant: tool_use",
+        "user: tool_result, text \"STEER-TWO: also add a README line saying STEERED\"…"
+      ],
+      "answer": "tool call: read note 2",
+      "asked_ms": 4441,
+      "answered_ms": 8443,
+      "answered": true,
+      "frames_before": 7
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 12,
+      "tool_results": 2,
+      "steer_texts": [
+        {
+          "message_index": 0,
+          "message_blocks": [
+            "text",
+            "text"
+          ],
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        },
+        {
+          "message_index": 3,
+          "message_blocks": [
+            "tool_result",
+            "tool_result",
+            "text"
+          ],
+          "tool_results_before": 2,
+          "text": "STEER-TWO: also add a README line saying STEERED."
+        }
+      ],
+      "layout": [
+        "user: text \"<system-reminder> Attribution for git commits an\"…, text \"STEER-ONE: read the three notes, one at a time, \"…",
+        "system: text \"# Environment You have been invoked in the follo\"…",
+        "assistant: tool_use, tool_use",
+        "user: tool_result, tool_result, text \"STEER-TWO: also add a README line saying STEERED\"…"
+      ],
+      "answer": "tool call: read note 3",
+      "asked_ms": 8508,
+      "answered_ms": 12512,
+      "answered": true,
+      "frames_before": 11
+    },
+    {
+      "conversation": "root",
+      "tools_offered": 12,
+      "tool_results": 3,
+      "steer_texts": [
+        {
+          "message_index": 0,
+          "message_blocks": [
+            "text",
+            "text"
+          ],
+          "tool_results_before": 0,
+          "text": "STEER-ONE: read the three notes, one at a time, then summarize them."
+        },
+        {
+          "message_index": 3,
+          "message_blocks": [
+            "tool_result",
+            "tool_result",
+            "tool_result",
+            "text"
+          ],
+          "tool_results_before": 3,
+          "text": "STEER-TWO: also add a README line saying STEERED."
+        }
+      ],
+      "layout": [
+        "user: text \"<system-reminder> Attribution for git commits an\"…, text \"STEER-ONE: read the three notes, one at a time, \"…",
+        "system: text \"# Environment You have been invoked in the follo\"…",
+        "assistant: tool_use, tool_use, tool_use",
+        "user: tool_result, tool_result, tool_result, text \"STEER-TWO: also add a README line saying STEERED\"…"
+      ],
+      "answer": "text: SUMMARY: the three notes are read; STEER-TWO seen.",
+      "asked_ms": 12566,
+      "answered_ms": 16571,
+      "answered": true,
+      "frames_before": 15
+    }
+  ],
+  "client_sent": [
+    {
+      "message": {
+        "jsonrpc": "2.0",
+        "id": "steer-2",
+        "method": "_session/steering",
+        "params": {
+          "sessionId": "2eea6645-7904-480d-8d4c-6bea65c22f06",
+          "prompt": [
+            {
+              "type": "text",
+              "text": "STEER-TWO: also add a README line saying STEERED."
+            }
+          ]
+        }
+      },
+      "frames_before": 5
+    }
+  ]
+}

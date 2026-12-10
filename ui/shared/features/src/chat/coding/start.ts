@@ -57,7 +57,7 @@ export interface StartInput {
   text: string
   /** The repository to clone into `/workspace`; blank for none. */
   repo: string
-  /** The session's mode (`plan`, `ask`, `auto_edit`, `auto`), only when the person picked one. */
+  /** The session's mode as `agent:<id>` (one of the harness's own), only when the person picked one. */
   mode?: string
   /** Loads the page the session opens on (its route's code and first reads) while the turn starts. */
   preload?(sessionId: string): Promise<unknown>

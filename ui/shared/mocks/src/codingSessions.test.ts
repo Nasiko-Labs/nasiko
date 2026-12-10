@@ -57,13 +57,19 @@ describe('GET /api/harnesses', () => {
       ['codex', 'Codex'],
       ['opencode', 'OpenCode'],
     ])
-    expect(list[1]).toEqual({
+    expect(list[1]).toMatchObject({
       id: 'codex',
       name: 'Codex',
       image: 'nasiko/harness-codex:latest',
       protocol_version: 1,
       enabled: true,
     })
+    // Each harness lists its own modes, its default flagged (`HarnessView.modes`).
+    expect(list[1]!.modes?.map((m) => [m.id, m.name, m.level, m.default])).toEqual([
+      ['read-only', 'Read-only', 'plan', false],
+      ['workspace-write', 'Workspace access', 'auto_edit', true],
+      ['agent-full-access', 'Full access', 'auto', false],
+    ])
   })
 
   it.each(['coding-off', 'coding-not-ready'] as const)(
@@ -199,42 +205,40 @@ describe('POST /api/sessions', () => {
 
   it('answers an opened session’s modes, from its harness and the mode it was opened in', async () => {
     const opened = codingSessionSchema.parse(
-      await data(await open({ harness: 'claude-code', mode: 'plan' })),
+      await data(await open({ harness: 'claude-code', mode: 'agent:acceptEdits' })),
     )
+    expect(opened.desired_mode).toBe('agent:acceptEdits')
     const res = await fetch(url(`/api/sessions/${opened.session_id}/modes`))
     expect(res.status).toBe(200)
-    const view = (await data(res)) as { desired: string; effective: string }
-    expect([view.desired, view.effective]).toEqual(['plan', 'plan'])
+    const view = (await data(res)) as {
+      desired: string
+      current_mode_id: string
+      effective: string
+    }
+    expect([view.desired, view.current_mode_id, view.effective]).toEqual([
+      'agent:acceptEdits',
+      'acceptEdits',
+      'auto_edit',
+    ])
     expect((await fetch(url('/api/sessions/no-such-session/modes'))).status).toBe(404)
   })
 
   it('refuses a mode as `open_mode` does, before it creates the agent or the session', async () => {
     const unknown = await open({ harness: 'codex', mode: 'yolo' })
     expect([unknown.status, (await refusal(unknown)).code]).toEqual([400, 'unknown_mode'])
-    // An agent with no cap allows at most auto_edit.
-    const above = await open({ harness: 'codex', mode: 'auto' })
-    expect([above.status, await refusal(above)]).toEqual([
-      403,
-      { error: 'that mode is above what this agent allows', code: 'mode_above_ceiling' },
-    ])
-    // No turn has run, so an agent's own mode waits for one; Codex's can never be picked.
-    const agentMode = await open({ harness: 'claude-code', mode: 'agent:plan' })
-    expect([agentMode.status, (await refusal(agentMode)).code]).toEqual([
-      409,
-      'agent_modes_unknown',
-    ])
-    const codexMode = await open({ harness: 'codex', mode: 'agent:auto' })
-    expect([codexMode.status, (await refusal(codexMode)).code]).toEqual([
-      400,
-      'agent_mode_not_selectable',
-    ])
+    // A mode the harness doesn't have: an id, or a level it has no mode at.
+    const agentMode = await open({ harness: 'claude-code', mode: 'agent:build' })
+    expect([agentMode.status, (await refusal(agentMode)).code]).toEqual([400, 'unknown_agent_mode'])
+    const level = await open({ harness: 'opencode', mode: 'ask' })
+    expect([level.status, (await refusal(level)).code]).toEqual([400, 'mode_unsupported_harness'])
     expect(codingSessionsMockState().sessions).toEqual([])
     expect((await agents()).some((a) => a.workload_kind === 'harness')).toBe(false)
     // The checks before it come first: a bad repo is the repo's refusal.
     expect((await refusal(await open({ harness: 'codex', repo: 'nope', mode: 'yolo' }))).code).toBe(
       'invalid_repo',
     )
-    expect((await open({ harness: 'codex', mode: 'auto_edit' })).status).toBe(201)
+    // A new agent has no cap and approvals off, so every mode can be picked, Full access included.
+    expect((await open({ harness: 'codex', mode: 'agent:agent-full-access' })).status).toBe(201)
   })
 
   it('is Axum’s plain-text 422 without a harness, and a 401 signed out', async () => {

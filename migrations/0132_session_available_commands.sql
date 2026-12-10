@@ -1,0 +1,13 @@
+-- The commands a coding session's agent accepts (its `/` commands).
+--
+-- An ACP agent lists them with an `available_commands_update` when a session opens or loads and
+-- again whenever they change, each list replacing the last. Some agents send the list only once
+-- (Claude Code's adapter, right after `session/new`), so the latest one a turn saw is kept here
+-- for the API to show between turns and after a reload: a JSON array of
+-- `{"name", "description", "hint"}`, `hint` null for a command that takes no input. NULL = no
+-- agent has listed any yet. Written by the turn driver only when the list changed
+-- (`server/src/coding/commands.rs`).
+--
+-- Additive and nullable, so nothing is backfilled and the shared `chat_sessions` table is not
+-- rewritten.
+ALTER TABLE chat_sessions ADD COLUMN IF NOT EXISTS available_commands JSONB;

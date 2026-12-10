@@ -46,6 +46,11 @@ export const CHAT_SCENARIO_KEYS = [
   'create-slow',
   'direct-slow',
   'coding-plain',
+  'coding-subagents',
+  'coding-background',
+  'coding-background-approval',
+  'coding-background-carried',
+  'coding-carried',
   'coding-fails-midway',
   'coding-session-limit',
   'coding-start-failed',
@@ -72,4 +77,5 @@ export const CHAT_PAGE_VARIANT_KEYS = [
   'coding-not-ready',
   'coding-session',
   'coding-turn-running',
+  'coding-agents-working',
 ] as const

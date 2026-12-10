@@ -5,8 +5,9 @@
 //! titles it compares to decide what changed. None of that may be masked, so masking happens
 //! once, on the way out, in [`EventStream::event`](super::events::EventStream), over the
 //! surfaces a client receives: a tool call's title, diff, blocks (text, resources, raw output,
-//! applied diffs, terminals) and the "Changes" panel's files. The agent's reply and thought text
-//! are not touched.
+//! applied diffs, terminals), its delegation's description, and the "Changes" panel's files. The
+//! agent's reply and thought text are not touched, nor a subagent's task and report, which are
+//! the same kind of text.
 
 use super::args::{self, ArgsView};
 use super::events::{Block, EventBody, TerminalBlock, ToolEvent};
@@ -29,6 +30,13 @@ pub(super) fn masked(body: EventBody) -> EventBody {
 fn mask_tool(tool: &mut ToolEvent) {
     if let Some(title) = &mut tool.title {
         *title = args::mask_title(title);
+    }
+    if let Some(description) = tool
+        .delegation
+        .as_mut()
+        .and_then(|d| d.description.as_mut())
+    {
+        *description = args::mask_text(description);
     }
     // The other views are masked when they are rendered, from input that is never compared.
     if let Some(ArgsView::Diff(view)) = &mut tool.args {

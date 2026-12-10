@@ -8,9 +8,13 @@
 //! channel: each `new_session` / `prompt` / `cancel` call from the handle
 //! becomes a command the loop executes against the live connection.
 //!
-//! One turn runs at a time per connection (the platform's one-active-turn rule),
-//! which keeps update routing simple: streamed `session/update` notifications
-//! are funneled through one channel and filtered by session id.
+//! One turn runs at a time per connection (the platform's one-active-turn rule).
+//! What the agent sends is not routed by the command loop: the SDK's handlers
+//! append every `session/update` to the connection's [`Inbox`], in order, and
+//! whoever reads the connection (the running prompt, or a listener) takes from
+//! it; what arrives while no one reads waits there for the next reader. The
+//! command loop only sends: it marks a prompt's answer and a load's replay in
+//! the inbox, so a reader knows where a turn ends and what is history.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -18,41 +22,61 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_client_protocol::component::ConnectTo;
-use agent_client_protocol::schema::v1::{
-    ClientCapabilities, ContentBlock, CreateTerminalRequest, CreateTerminalResponse,
-    InitializeRequest, KillTerminalRequest, KillTerminalResponse, LoadSessionRequest,
-    NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
-    ReleaseTerminalRequest, ReleaseTerminalResponse, RequestPermissionRequest,
-    RequestPermissionResponse, SessionConfigId, SessionConfigOption, SessionConfigOptionValue,
-    SessionId, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
-    SetSessionConfigOptionRequest, SetSessionModeRequest, TerminalOutputRequest,
-    TerminalOutputResponse, TextContent, WaitForTerminalExitRequest, WaitForTerminalExitResponse,
-    WriteTextFileRequest, WriteTextFileResponse,
+use agent_client_protocol::v1::schema::{
+    CancelNotification, ClientCapabilities, ContentBlock, CreateTerminalRequest,
+    CreateTerminalResponse, InitializeRequest, KillTerminalRequest, KillTerminalResponse,
+    LoadSessionRequest, LoadSessionResponse, NewSessionRequest, PromptRequest, PromptResponse,
+    ReadTextFileRequest, ReadTextFileResponse, ReleaseTerminalRequest, ReleaseTerminalResponse,
+    RequestPermissionRequest, RequestPermissionResponse, SessionConfigId, SessionConfigOption,
+    SessionConfigOptionValue, SessionId, SessionModeId, SessionModeState, SessionNotification,
+    SetSessionConfigOptionRequest, SetSessionModeRequest, StopReason, SubagentCapabilities,
+    TerminalOutputRequest, TerminalOutputResponse, TextContent, WaitForTerminalExitRequest,
+    WaitForTerminalExitResponse, WriteTextFileRequest, WriteTextFileResponse,
 };
-use agent_client_protocol::{Agent, Client, ConnectionTo, Responder};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::capability::{NegotiatedCapabilities, RequiredCapabilities, negotiate};
 use crate::client_methods::{ClientMethods, ClientOffer};
 use crate::error::AcpError;
-use crate::modes::{ModeSurface, ModeTracker, SessionModes, SetModeOutcome, current_mode_in};
+use crate::inbox::{Inbox, ReaderId, Role};
+use crate::listen::ListenStream;
+use crate::modes::{ModeSurface, ModeTracker, SessionModes, SetModeOutcome};
 use crate::permission::PermissionPolicy;
-use crate::turn::{NewSessionParams, SessionInfo, TurnEvent, TurnStream};
+use crate::reader::Reader;
+use crate::steering::{SteerOutcome, outcome_of, steer_request};
+use crate::subagents::SessionTree;
+use crate::tool_calls::StreamedCalls;
+use crate::turn::{NewSessionParams, SessionInfo, TurnStream};
+
+/// What the connection task reports once `initialize` is negotiated: the agent's capabilities,
+/// and a handle on the connection the [`AcpConnection`] sends `session/cancel` through.
+struct Ready {
+    capabilities: NegotiatedCapabilities,
+    connection: ConnectionTo<Agent>,
+}
 
 /// Holds the readiness signal until exactly one side sends it: the connection
 /// task takes it to report `initialize`/negotiation, or — if the transport
 /// never spawns — the task's error arm takes it to report the transport error.
-type ReadySlot = Arc<Mutex<Option<oneshot::Sender<Result<NegotiatedCapabilities, AcpError>>>>>;
-
-/// Capacity of the per-turn update and event channels. Big enough that a chatty
-/// agent never blocks a consumer that is keeping up, bounded so a stalled one
-/// can't grow memory without limit — an overflow is logged and shed, not stored.
-const STREAM_CHANNEL_CAPACITY: usize = 256;
+type ReadySlot = Arc<Mutex<Option<oneshot::Sender<Result<Ready, AcpError>>>>>;
 
 /// Capacity of the low-volume control channels (commands, cancels). At most one
 /// command is in flight at a time in normal use (a turn holds the slot), so this
 /// only guards against a pathological caller.
 const CONTROL_CHANNEL_CAPACITY: usize = 64;
+
+/// Why the SDK refused the agent's `initialize` answer, when it refused it for its protocol
+/// version: the SDK checks the version itself, before [`negotiate`] sees the answer, and reports an
+/// unsupported or mismatched one as `-32600` with the reason in `data`. That is an agent this client
+/// can't talk to ([`AcpError::Incompatible`]), not a broken request.
+fn version_refusal(e: &agent_client_protocol::Error) -> Option<String> {
+    let reason = e.data.as_ref()?.as_str()?;
+    (e.code == agent_client_protocol::ErrorCode::INVALID_REQUEST
+        && reason.contains("ACP protocol version"))
+    .then(|| reason.to_owned())
+}
 
 /// TLS material for a `wss://` endpoint, all PEM text.
 #[derive(Clone)]
@@ -102,6 +126,34 @@ pub struct AcpConnectConfig {
     /// Answers the agent's file and terminal requests. Without it they are not offered, and one
     /// sent anyway is answered "method not found".
     pub client_methods: Option<Arc<dyn ClientMethods>>,
+    /// Offer the agent the `subagents` capability at `initialize`, and read the updates of the
+    /// subagent sessions it then announces under a turn's session
+    /// ([`TurnStream::recv_with_subagents`], [`AcpConnection::listen`]). Off (the default),
+    /// nothing is offered and a turn reads its own session's updates alone.
+    pub subagents: bool,
+}
+
+impl AcpConnectConfig {
+    /// The capabilities offered to the agent at `initialize`.
+    fn client_capabilities(&self) -> ClientCapabilities {
+        let offered = self
+            .client_offer
+            .capabilities(self.client_methods.is_some());
+        if self.subagents {
+            offered.subagents(SubagentCapabilities::new())
+        } else {
+            offered
+        }
+    }
+
+    /// Which sessions' updates a reader of the connection reads.
+    fn session_tree(&self) -> SessionTree {
+        if self.subagents {
+            SessionTree::with_subagents()
+        } else {
+            SessionTree::root_only()
+        }
+    }
 }
 
 impl Default for AcpConnectConfig {
@@ -114,6 +166,7 @@ impl Default for AcpConnectConfig {
             tls: None,
             client_offer: ClientOffer::default(),
             client_methods: None,
+            subagents: false,
         }
     }
 }
@@ -151,13 +204,20 @@ pub struct AcpConnection {
     /// cancel can reach the agent *during* a turn — the command loop is busy
     /// awaiting that turn and can't service a queued `Command` until it ends.
     cancels: mpsc::Sender<SessionId>,
-    /// Set while a turn is in flight so a second `prompt` is rejected up front
+    /// Set while a prompt awaits its answer, so a second `prompt` is rejected up front
     /// rather than silently queued behind it (one active turn per connection).
+    /// Cleared as the answer arrives, before the turn's stream can read it, so a
+    /// caller that read a turn to its end can prompt or listen again at once.
     turn_active: Arc<AtomicBool>,
     capabilities: NegotiatedCapabilities,
     /// What each session's agent says about its modes, kept current from responses and
     /// notifications (see [`crate::modes`]).
     modes: ModeTracker,
+    /// Everything the agent sends, until the connection's reader takes it.
+    inbox: Arc<Inbox>,
+    /// Sends `session/cancel` for any session at any time ([`cancel_session`](Self::cancel_session)),
+    /// with no command loop in the way: a notification has no answer to wait for.
+    connection: ConnectionTo<Agent>,
     task: tokio::task::JoinHandle<()>,
     /// The transport's inbound pump (the WebSocket reader), aborted on drop as a
     /// backstop. Its outbound twin is deliberately not held: aborting `task` drops
@@ -182,12 +242,15 @@ enum Command {
         mode_id: String,
         reply: oneshot::Sender<Result<SetModeOutcome, AcpError>>,
     },
-    Prompt {
-        session_id: SessionId,
-        text: String,
-        events: mpsc::Sender<TurnEvent>,
-    },
+    Prompt(PromptCommand),
     Shutdown,
+}
+
+/// A prompt for the command loop to send, and the turn (the inbox reader) its answer goes to.
+struct PromptCommand {
+    session_id: SessionId,
+    text: String,
+    turn: ReaderId,
 }
 
 impl AcpConnection {
@@ -204,34 +267,44 @@ impl AcpConnection {
         let (cmd_tx, cmd_rx) = mpsc::channel::<Command>(CONTROL_CHANNEL_CAPACITY);
         let (cancel_tx, cancel_rx) = mpsc::channel::<SessionId>(CONTROL_CHANNEL_CAPACITY);
         // Shared between the handle (claims it in `prompt`) and the command loop
-        // (releases it when the turn ends).
+        // (releases it when the turn's answer arrives).
         let turn_active = Arc::new(AtomicBool::new(false));
         let turn_active_task = turn_active.clone();
-        let (ready_tx, ready_rx) = oneshot::channel::<Result<NegotiatedCapabilities, AcpError>>();
+        let (ready_tx, ready_rx) = oneshot::channel::<Result<Ready, AcpError>>();
         // Shared so the transport-error arm below can still report if the
         // connection task fails before the handshake ever runs.
         let ready_slot: ReadySlot = Arc::new(Mutex::new(Some(ready_tx)));
         let ready_for_run = ready_slot.clone();
-        // Every streamed notification from the agent lands on this channel; the
-        // command loop routes it to the active turn.
-        let (update_tx, update_rx) = mpsc::channel::<SessionNotification>(STREAM_CHANNEL_CAPACITY);
+        // Every streamed notification from the agent lands here, in order, until the connection's
+        // reader takes it (see `inbox`): the notification and permission handlers fill it, the
+        // command loop marks answers in it, and the task closes it as it ends.
+        let inbox = Arc::new(Inbox::new(config.session_tree()));
+        let notification_inbox = inbox.clone();
+        let permission_inbox = inbox.clone();
+        let task_inbox = inbox.clone();
         // One tracker, three owners: the notification handler (which observes updates), the
         // command loop (which records responses) and the handle (which answers `modes`).
         let modes = ModeTracker::default();
         let observer = modes.clone();
         let recorder = modes.clone();
-
+        // Written by the notification handler, read by the permission handler. Both run on the
+        // connection's event loop, one message at a time in the order the agent sent them, so a
+        // permission request finds every diff its tool call streamed before it.
+        let streamed = StreamedCalls::default();
+        let streamed_for_permissions = streamed.clone();
+        let client_caps = config.client_capabilities();
         let required = config.required;
         let policy = config.permission_policy;
         let handshake_timeout = config.handshake_timeout;
         let request_timeout = config.request_timeout;
-        let client_caps = config
-            .client_offer
-            .capabilities(config.client_methods.is_some());
         let methods = config.client_methods;
 
         let task = tokio::spawn(async move {
-            let builder = Client.builder();
+            // Readers wait on the inbox, not on this task: however the task ends (shut down, the
+            // handle dropped and it aborted, the transport failed), they must learn that nothing
+            // more will come.
+            let _end_readers = EndReadersOnExit(task_inbox.clone());
+            let builder = Client.v1();
             let builder = client_method!(
                 builder,
                 methods,
@@ -246,12 +319,29 @@ impl AcpConnection {
                 WriteTextFileResponse,
                 write_text_file
             );
-            let builder = client_method!(
-                builder,
-                methods,
-                CreateTerminalRequest,
-                CreateTerminalResponse,
-                create_terminal
+            let terminal_methods = methods.clone();
+            let builder = builder.on_receive_request(
+                async move |request: CreateTerminalRequest,
+                            responder: Responder<CreateTerminalResponse>,
+                            cx: ConnectionTo<Agent>| {
+                    match terminal_methods.clone() {
+                        Some(methods) => {
+                            // The request's own id keys its command: the same request handed over
+                            // again starts it once.
+                            let request_id =
+                                serde_json::to_string(responder.raw_id()).unwrap_or_default();
+                            cx.spawn(async move {
+                                responder.respond_with_result(
+                                    methods.create_terminal_for(request, request_id).await,
+                                )
+                            })?;
+                        }
+                        None => responder
+                            .respond_with_error(agent_client_protocol::Error::method_not_found())?,
+                    }
+                    Ok(())
+                },
+                agent_client_protocol::on_receive_request!(),
             );
             let builder = client_method!(
                 builder,
@@ -284,20 +374,12 @@ impl AcpConnection {
             let result = builder
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
-                        // Track mode changes here, ahead of the channel: updates that belong to no
-                        // turn are drained before the next prompt, and a mode change must not be
-                        // among what is lost.
+                        // Track mode changes here, as they arrive: `modes` answers between turns,
+                        // whether or not anyone reads the update itself yet.
                         observer.observe(&notification);
-                        // Never block the agent's event loop on a full channel:
-                        // a closed receiver means the command loop ended (drop
-                        // quietly), a full one means the consumer is behind — shed
-                        // the update and log it rather than stall or grow memory.
-                        match update_tx.try_send(notification) {
-                            Ok(()) | Err(mpsc::error::TrySendError::Closed(_)) => {}
-                            Err(mpsc::error::TrySendError::Full(_)) => tracing::warn!(
-                                "acp update channel full; dropping a session/update (slow consumer)"
-                            ),
-                        }
+                        streamed.observe(&notification);
+                        // Never waits (see `inbox` for why the agent is not held back here).
+                        notification_inbox.push_update(notification);
                         Ok(())
                     },
                     agent_client_protocol::on_receive_notification!(),
@@ -306,6 +388,13 @@ impl AcpConnection {
                     async move |request: RequestPermissionRequest,
                                 responder: Responder<RequestPermissionResponse>,
                                 cx: ConnectionTo<Agent>| {
+                        // The tool call as it stands: the request is an update to it.
+                        let request = streamed_for_permissions.complete(request);
+                        // The files only the request names (see `tool_calls`), as an update of the
+                        // call, after the agent's own updates of it.
+                        if let Some(update) = streamed_for_permissions.locations_of(&request) {
+                            permission_inbox.push_update(update);
+                        }
                         match policy.delegate() {
                             // Delegated (e.g. HITL): answer from a task spawned on
                             // the connection, so a wait on a human never stalls the
@@ -335,7 +424,7 @@ impl AcpConnection {
                         request_timeout,
                         ready_for_run,
                         cmd_rx,
-                        update_rx,
+                        task_inbox,
                         cancel_rx,
                         turn_active_task,
                         recorder,
@@ -358,12 +447,17 @@ impl AcpConnection {
         });
 
         match ready_rx.await {
-            Ok(Ok(capabilities)) => Ok(AcpConnection {
+            Ok(Ok(Ready {
+                capabilities,
+                connection,
+            })) => Ok(AcpConnection {
                 commands: cmd_tx,
                 cancels: cancel_tx,
                 turn_active,
                 capabilities,
                 modes,
+                inbox,
+                connection,
                 task,
                 reader_guard: None,
             }),
@@ -439,11 +533,38 @@ impl AcpConnection {
         self.modes.get(session_id)
     }
 
+    /// Take `modes` as `session_id`'s, with `fallback` the other surface its agent takes a switch
+    /// on ([`mode_fallback`](Self::mode_fallback)), for a session this connection did not open:
+    /// one an earlier connection to the same agent process opened or loaded, which this one goes on
+    /// with without a `session/load` (the agent still holds it). [`modes`](Self::modes) and
+    /// [`set_mode`](Self::set_mode) then work as if this connection had opened it. What this
+    /// connection learned itself is newer and stays: modes an update carried are kept, and a mode
+    /// notice handed to the connection before the seed names the current one. Modes are otherwise
+    /// learned from a `session/new` or `session/load` response; one of those, a switch or a mode
+    /// notice later replaces what is seeded here.
+    pub fn seed_modes(
+        &self,
+        session_id: &SessionId,
+        modes: SessionModes,
+        fallback: Option<ModeSurface>,
+    ) {
+        self.modes.seed(session_id, modes, fallback);
+    }
+
+    /// The surface `session_id`'s agent also takes a mode switch on, beside the one
+    /// [`modes`](Self::modes) names, when its opening response advertised both: what a caller
+    /// keeps with the modes to [`seed_modes`](Self::seed_modes) them on a later connection.
+    pub fn mode_fallback(&self, session_id: &SessionId) -> Option<ModeSurface> {
+        self.modes.alternate(session_id)
+    }
+
     /// Switch a session to the agent mode `mode_id`, by whichever request its agent's mode
     /// surface takes (`session/set_config_option` for a mode option, else `session/set_mode`).
     ///
     /// Between turns only: a turn holds the command loop, so a switch issued during one is
     /// refused rather than queued behind it. `InvalidParams` when the agent advertised no modes.
+    /// During a listen it is sent, and a mode notice the agent answers it with reaches the
+    /// listener as news ([`TurnEvent::ModeChanged`](crate::TurnEvent::ModeChanged)).
     pub async fn set_mode(
         &self,
         session_id: SessionId,
@@ -466,6 +587,13 @@ impl AcpConnection {
 
     /// Send a prompt (`session/prompt`) and return the stream of turn events.
     /// Only one turn runs at a time per connection.
+    ///
+    /// The turn becomes the connection's reader: a listen in progress ends with
+    /// [`ListenEvent::Yielded`](crate::ListenEvent::Yielded), and the subagents read so far
+    /// are read by the turn too. What the agent sent while no one read reaches the turn
+    /// first, as [`Arrival::Held`](crate::Arrival::Held) events
+    /// ([`TurnStream::recv_with_arrival`](crate::TurnStream::recv_with_arrival)). One root
+    /// session per connection, as for [`listen`](Self::listen).
     pub fn prompt(
         &self,
         session_id: SessionId,
@@ -473,7 +601,7 @@ impl AcpConnection {
     ) -> Result<TurnStream, AcpError> {
         // Claim the turn slot before sending, so a prompt issued while another
         // turn is live is rejected here instead of silently queued behind it. The
-        // command loop releases the slot when the turn ends.
+        // slot is released as the turn's answer arrives.
         if self
             .turn_active
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -481,21 +609,65 @@ impl AcpConnection {
         {
             return Err(AcpError::TurnInProgress);
         }
-        let (events_tx, events_rx) = mpsc::channel::<TurnEvent>(STREAM_CHANNEL_CAPACITY);
-        if self
-            .commands
-            .try_send(Command::Prompt {
-                session_id,
-                text: text.into(),
-                events: events_tx,
-            })
-            .is_err()
-        {
+        // Room for the command first: once the turn takes the inbox over (displacing a listener),
+        // the prompt must go out.
+        let Ok(send) = self.commands.try_reserve() else {
             // The task is gone and no turn will run; release the slot we claimed.
             self.turn_active.store(false, Ordering::Release);
             return Err(AcpError::ConnectionClosed);
+        };
+        // Refused while the last turn's stream still reads up to its answer.
+        let turn = match self.inbox.attach(Role::Turn, session_id.clone()) {
+            Ok(turn) => turn,
+            Err(refused) => {
+                self.turn_active.store(false, Ordering::Release);
+                return Err(refused);
+            }
+        };
+        let stream = TurnStream::new(Reader::new(self.inbox.clone(), turn, session_id.clone()));
+        send.send(Command::Prompt(PromptCommand {
+            session_id,
+            text: text.into(),
+            turn,
+        }));
+        Ok(stream)
+    }
+
+    /// Read `root`'s activity with no prompt in flight: its own updates, the ones the agent sends
+    /// on it unprompted included, and its subagents' (when the connection offered subagents),
+    /// until the caller drops the stream, a prompt or another listen takes the connection over
+    /// ([`ListenEvent::Yielded`](crate::ListenEvent::Yielded)), or the connection closes.
+    ///
+    /// The listen begins with what the agent sent while no one read, in order
+    /// ([`Arrival::Held`](crate::Arrival::Held)). Subagents read by an earlier turn or listen are
+    /// read here too. Permission, file and terminal requests are answered as during a turn, whether
+    /// or not anyone listens.
+    ///
+    /// One root session per connection: the connection has one reader at a time, and an update of
+    /// a session outside the reader's root and its subagents is dropped when that reader reaches
+    /// it.
+    ///
+    /// `TurnInProgress` while a prompt runs: listen once its stream has returned its terminal
+    /// event.
+    pub fn listen(&self, root: SessionId) -> Result<ListenStream, AcpError> {
+        if self.turn_active.load(Ordering::Acquire) {
+            return Err(AcpError::TurnInProgress);
         }
-        Ok(TurnStream { events: events_rx })
+        let listener = self.inbox.attach(Role::Listener, root.clone())?;
+        Ok(ListenStream::new(Reader::new(
+            self.inbox.clone(),
+            listener,
+            root,
+        )))
+    }
+
+    /// Read `children` as subagents of `root` from now on, as if the agent had announced them on
+    /// this connection. For a connection that takes a session over from another (after a handover
+    /// or a restart): the agent announced each subagent once, on the connection that saw it start,
+    /// and goes on sending its updates on whichever connection is attached. Adopt them before
+    /// reading. Nothing is adopted when the connection did not offer subagents.
+    pub fn adopt_subagents(&self, root: &SessionId, children: impl IntoIterator<Item = SessionId>) {
+        self.inbox.adopt(root, children);
     }
 
     /// Cancel the running turn for a session (`session/cancel`).
@@ -505,10 +677,38 @@ impl AcpConnection {
     /// and would not service a queued command until it ended. [`run_turn`] selects
     /// on this channel and sends `session/cancel`; the turn then resolves with a
     /// cancelled stop reason. A cancel with no matching live turn is dropped.
+    /// To stop a subagent, or a session's work with no prompt in flight, use
+    /// [`cancel_session`](Self::cancel_session).
     pub fn cancel(&self, session_id: SessionId) -> Result<(), AcpError> {
         self.cancels
             .try_send(session_id)
             .map_err(|_| AcpError::ConnectionClosed)
+    }
+
+    /// Send `session/cancel` naming `session_id` now, whatever runs: during a prompt, a listen,
+    /// or neither. For a subagent (one whose `subagent_update` granted `cancel`), this stops that
+    /// subagent's work alone; the agent reports it in the parent's `subagent_update` (state `idle`,
+    /// stop reason `cancelled`). For a turn's own session it does what [`cancel`](Self::cancel)
+    /// does, without waiting for a turn to aim at.
+    pub fn cancel_session(&self, session_id: SessionId) -> Result<(), AcpError> {
+        self.connection
+            .send_notification(CancelNotification::new(session_id))
+            .map_err(|_| AcpError::ConnectionClosed)
+    }
+
+    /// Steer `session_id`'s running turn with `text` (`_session/steering`), for an agent that
+    /// advertised steering ([`NegotiatedCapabilities::steering`]). Sent beside the command loop,
+    /// which the turn holds, as [`cancel_session`](Self::cancel_session) is: the turn's stream reads
+    /// on and ends with its prompt's one answer. Waits for the agent's answer as long as it takes;
+    /// the caller bounds it.
+    pub async fn steer(
+        &self,
+        session_id: &SessionId,
+        text: impl Into<String>,
+    ) -> Result<SteerOutcome, AcpError> {
+        let request = steer_request(session_id, text.into())?;
+        let answer = self.connection.send_request(request).block_task().await?;
+        outcome_of(&answer)
     }
 
     /// Abort the background task without waiting (used on drop as a backstop).
@@ -558,7 +758,7 @@ async fn run_connection(
     request_timeout: Duration,
     ready_slot: ReadySlot,
     mut cmd_rx: mpsc::Receiver<Command>,
-    mut update_rx: mpsc::Receiver<SessionNotification>,
+    inbox: Arc<Inbox>,
     mut cancel_rx: mpsc::Receiver<SessionId>,
     turn_active: Arc<AtomicBool>,
     modes: ModeTracker,
@@ -579,7 +779,9 @@ async fn run_connection(
         Ok(Ok(init)) => init,
         Ok(Err(e)) => {
             if let Some(tx) = ready {
-                let _ = tx.send(Err(AcpError::from(e)));
+                let _ = tx
+                    .send(Err(version_refusal(&e)
+                        .map_or_else(|| AcpError::from(e), AcpError::Incompatible)));
             }
             return;
         }
@@ -602,9 +804,13 @@ async fn run_connection(
     // session without it answers `session/new` with JSON-RPC `auth_required`, which
     // surfaces as `AcpError::is_auth_required()` so the caller can fall back.
     match negotiate(&init, &required) {
-        Ok(caps) => {
+        Ok(capabilities) => {
+            let ready_with = Ready {
+                capabilities,
+                connection: conn.clone(),
+            };
             if let Some(tx) = ready
-                && tx.send(Ok(caps)).is_err()
+                && tx.send(Ok(ready_with)).is_err()
             {
                 return; // caller gave up waiting
             }
@@ -618,8 +824,23 @@ async fn run_connection(
         }
     }
 
-    // Command loop.
-    while let Some(cmd) = cmd_rx.recv().await {
+    // Command loop. It never reads what the agent sends (the connection's reader takes that from
+    // the inbox), so nothing it waits on can be held up behind an update no one has read.
+    let input_ended = conn.incoming_closed();
+    tokio::pin!(input_ended);
+    let mut input_open = true;
+    loop {
+        let cmd = tokio::select! {
+            cmd = cmd_rx.recv() => cmd,
+            () = &mut input_ended, if input_open => {
+                // Clean EOF: nothing more will arrive, so a listener ends once it has read the
+                // rest. Requests now fail fast, so the loop serves commands on.
+                input_open = false;
+                inbox.input_ended();
+                continue;
+            }
+        };
+        let Some(cmd) = cmd else { break };
         match cmd {
             Command::NewSession { params, reply } => {
                 let request = NewSessionRequest::new(params.cwd).mcp_servers(params.mcp_servers);
@@ -642,14 +863,7 @@ async fn run_connection(
                 params,
                 reply,
             } => {
-                // `session/load` replays the session's prior `session/update`s
-                // before responding; those land on `update_rx` and are cleared by
-                // the next `run_turn` (which drains stragglers), so the restore is
-                // transparent to the caller.
-                let request = LoadSessionRequest::new(session_id.clone(), params.cwd)
-                    .mcp_servers(params.mcp_servers);
-                let call = conn.send_request(request).block_task();
-                let result = bounded("session/load", request_timeout, call)
+                let result = load_session(&conn, &inbox, request_timeout, &session_id, params)
                     .await
                     .map(|resp| {
                         record_modes(
@@ -669,61 +883,94 @@ async fn run_connection(
                 let result = switch_mode(&conn, &modes, request_timeout, session_id, mode_id).await;
                 let _ = reply.send(result);
             }
-            Command::Prompt {
-                session_id,
-                text,
-                events,
-            } => {
-                run_turn(
-                    &conn,
-                    &mut update_rx,
-                    &mut cancel_rx,
-                    &session_id,
-                    &text,
-                    &events,
-                )
-                .await;
-                // Release the one-active-turn slot the handle claimed in `prompt`.
-                turn_active.store(false, Ordering::Release);
+            Command::Prompt(prompt) => {
+                run_turn(&conn, &inbox, &mut cancel_rx, &turn_active, prompt).await;
             }
             Command::Shutdown => break,
         }
     }
 }
 
-/// Drive one prompt turn: send it, forward matching `session/update`s, and
-/// finish on the prompt response (or a dropped connection).
+/// Ends the inbox's readers when the connection task ends, however it ends: shut down, aborted
+/// with its handle, or on a transport failure.
+struct EndReadersOnExit(Arc<Inbox>);
+
+impl Drop for EndReadersOnExit {
+    fn drop(&mut self) {
+        self.0.connection_ended();
+    }
+}
+
+/// Restore `session_id` (`session/load`), marking its replay in the inbox: what the session sends
+/// between the request and its answer is its history, which no reader is given (see `inbox`).
+async fn load_session(
+    conn: &ConnectionTo<Agent>,
+    inbox: &Arc<Inbox>,
+    limit: Duration,
+    session_id: &SessionId,
+    params: NewSessionParams,
+) -> Result<LoadSessionResponse, AcpError> {
+    // Marked before the request goes out, so the replay, which can only follow it, is all after.
+    let load = inbox.load_sent(session_id.clone());
+    let request =
+        LoadSessionRequest::new(session_id.clone(), params.cwd).mcp_servers(params.mcp_servers);
+    let (answer_tx, answer_rx) = oneshot::channel();
+    let answered = inbox.clone();
+    // An ordered callback runs before the SDK dispatches anything the agent sent after the answer,
+    // so the mark lands right after the last of the replay.
+    let registered = conn
+        .prepare_request(request)
+        .on_receiving_result(move |result| {
+            answered.load_answered(load);
+            let _ = answer_tx.send(result);
+            std::future::ready(Ok(()))
+        });
+    if let Err(refused) = registered {
+        inbox.load_answered(load);
+        return Err(AcpError::from(refused));
+    }
+    let result = answer_within("session/load", limit, answer_rx).await;
+    if result.is_err() {
+        // A load given up on ends its replay here (the answer's own mark, should it still come, is
+        // then no news), so the session's later updates are not taken for history.
+        inbox.load_answered(load);
+    }
+    result
+}
+
+/// Drive one prompt turn: send the prompt, and pass a cancel of the turn's session on until the
+/// agent answers. The turn's updates are not read here: its stream takes them from the inbox, up to
+/// the answer, which the prompt's response callback puts in its place among them.
 async fn run_turn(
     conn: &ConnectionTo<Agent>,
-    updates: &mut mpsc::Receiver<SessionNotification>,
+    inbox: &Arc<Inbox>,
     cancels: &mut mpsc::Receiver<SessionId>,
-    session_id: &SessionId,
-    text: &str,
-    events: &mpsc::Sender<TurnEvent>,
+    turn_active: &Arc<AtomicBool>,
+    prompt: PromptCommand,
 ) {
-    // Clear any stragglers buffered while the connection was idle between turns —
-    // e.g. the `available_commands_update` / mode updates an agent sends after
-    // `session/new`, which belong to no turn's stream. Count and log them so a
-    // surprising number is visible instead of silently swallowed.
-    let mut discarded = 0usize;
-    while updates.try_recv().is_ok() {
-        discarded += 1;
-    }
-    if discarded > 0 {
-        tracing::debug!(
-            count = discarded,
-            "acp: discarded buffered updates before turn"
-        );
-    }
     // Drop cancels left over from a prior turn so they can't abort this one before
     // it has a chance to run.
     while cancels.try_recv().is_ok() {}
 
-    let blocks = vec![ContentBlock::Text(TextContent::new(text.to_string()))];
-    let prompt = conn
-        .send_request(PromptRequest::new(session_id.clone(), blocks))
-        .block_task();
-    tokio::pin!(prompt);
+    let PromptCommand {
+        session_id,
+        text,
+        turn,
+    } = prompt;
+    let answer = TurnAnswer {
+        inbox: inbox.clone(),
+        turn_active: turn_active.clone(),
+        turn,
+    };
+    let blocks = vec![ContentBlock::Text(TextContent::new(text))];
+    let request = PromptRequest::new(session_id.clone(), blocks);
+    let mut answered = match send_prompt(conn, request, answer.clone()) {
+        Ok(answered) => answered,
+        Err(refused) => {
+            answer.deliver(Err(refused));
+            return;
+        }
+    };
 
     // Once `session/cancel` is sent we stop watching for cancels and let the
     // prompt resolve — the agent still answers it, with a cancelled stop reason.
@@ -734,45 +981,21 @@ async fn run_turn(
 
     loop {
         tokio::select! {
-            result = &mut prompt => {
-                match result {
-                    Ok(resp) => {
-                        // Flush any updates that landed alongside the response.
-                        while let Ok(n) = updates.try_recv() {
-                            if &n.session_id == session_id {
-                                forward_update(events, n.update).await;
-                            }
-                        }
-                        let _ = events.send(TurnEvent::Finished(resp.stop_reason)).await;
-                    }
-                    Err(e) => {
-                        let _ = events.send(TurnEvent::Failed(AcpError::from(e))).await;
-                    }
+            delivered = &mut answered => {
+                // The callback was dropped unrun: no answer will come, so end the turn here.
+                if delivered.is_err() {
+                    answer.deliver(Err(AcpError::ConnectionClosed));
                 }
                 break;
             }
-            maybe = updates.recv() => {
-                match maybe {
-                    Some(n) if &n.session_id == session_id => {
-                        forward_update(events, n.update).await;
-                    }
-                    Some(_) => {} // update for another session
-                    None => {
-                        let _ = events.send(TurnEvent::Failed(AcpError::ConnectionClosed)).await;
-                        break;
-                    }
-                }
-            }
             maybe_cancel = cancels.recv(), if cancels_open && !cancel_sent => {
                 match maybe_cancel {
-                    Some(sid) if &sid == session_id => {
-                        // Ask the agent to end this turn early. It still resolves
-                        // the prompt, so we keep looping until that response lands.
-                        let _ = conn.send_notification(
-                            agent_client_protocol::schema::v1::CancelNotification::new(
-                                session_id.clone(),
-                            ),
-                        );
+                    // A cancel names the turn's own session; its subagents' work is the agent's to
+                    // stop along with it.
+                    Some(sid) if sid == session_id => {
+                        // Ask the agent to end this turn early. It still answers the prompt, so we
+                        // keep waiting until that answer lands.
+                        let _ = conn.send_notification(CancelNotification::new(session_id.clone()));
                         cancel_sent = true;
                     }
                     Some(_) => {} // cancel aimed at another session
@@ -780,6 +1003,47 @@ async fn run_turn(
                 }
             }
         }
+    }
+}
+
+/// Send a prompt so that its answer lands in the inbox where the agent sent it: an ordered response
+/// callback runs before the SDK dispatches anything the agent sent after the answer (and, at a clean
+/// EOF, is given the error every pending request gets). The receiver completes once the answer is
+/// delivered; an `Err` means the request could not be sent.
+fn send_prompt(
+    conn: &ConnectionTo<Agent>,
+    request: PromptRequest,
+    answer: TurnAnswer,
+) -> Result<oneshot::Receiver<()>, AcpError> {
+    let (answered_tx, answered_rx) = oneshot::channel();
+    conn.prepare_request(request)
+        .on_receiving_result(move |result: Result<PromptResponse, _>| {
+            answer.deliver(
+                result
+                    .map(|response| response.stop_reason)
+                    .map_err(AcpError::from),
+            );
+            let _ = answered_tx.send(());
+            std::future::ready(Ok(()))
+        })
+        .map_err(AcpError::from)?;
+    Ok(answered_rx)
+}
+
+/// Where a turn's answer goes, and the slot it frees.
+#[derive(Clone)]
+struct TurnAnswer {
+    inbox: Arc<Inbox>,
+    turn_active: Arc<AtomicBool>,
+    turn: ReaderId,
+}
+
+impl TurnAnswer {
+    /// Free the connection for the next prompt, then end the turn's stream with `result`. In that
+    /// order, so a caller that read the turn to its end can prompt or listen again at once.
+    fn deliver(&self, result: Result<StopReason, AcpError>) {
+        self.turn_active.store(false, Ordering::Release);
+        self.inbox.push_answer(self.turn, result);
     }
 }
 
@@ -792,21 +1056,29 @@ async fn bounded<T>(
 ) -> Result<T, AcpError> {
     match tokio::time::timeout(limit, call).await {
         Ok(inner) => inner.map_err(AcpError::from),
-        Err(_) => Err(AcpError::Timeout(format!(
-            "{what} did not complete within {}s",
-            limit.as_secs()
-        ))),
+        Err(_) => Err(timed_out(what, limit)),
     }
 }
 
-/// Pass one of the turn's updates on, followed by a [`TurnEvent::ModeChanged`] when it moves the
-/// agent to another of its modes.
-async fn forward_update(events: &mpsc::Sender<TurnEvent>, update: SessionUpdate) {
-    let changed = current_mode_in(&update);
-    let _ = events.send(TurnEvent::Update(Box::new(update))).await;
-    if let Some(mode_id) = changed {
-        let _ = events.send(TurnEvent::ModeChanged { mode_id }).await;
+/// [`bounded`], for a request whose response callback hands its answer over on `answer`.
+async fn answer_within<T>(
+    what: &str,
+    limit: Duration,
+    answer: oneshot::Receiver<Result<T, agent_client_protocol::Error>>,
+) -> Result<T, AcpError> {
+    match tokio::time::timeout(limit, answer).await {
+        Ok(Ok(result)) => result.map_err(AcpError::from),
+        // The callback was dropped unrun: the connection is gone.
+        Ok(Err(_)) => Err(AcpError::ConnectionClosed),
+        Err(_) => Err(timed_out(what, limit)),
     }
+}
+
+fn timed_out(what: &str, limit: Duration) -> AcpError {
+    AcpError::Timeout(format!(
+        "{what} did not complete within {}s",
+        limit.as_secs()
+    ))
 }
 
 /// Remember the modes a `session/new` or `session/load` response reported for `session`. An
@@ -882,7 +1154,7 @@ fn is_method_not_found(error: &AcpError) -> bool {
     matches!(
         error,
         AcpError::Protocol { code, .. }
-            if *code == i32::from(agent_client_protocol::ErrorCode::MethodNotFound)
+            if *code == i32::from(agent_client_protocol::ErrorCode::METHOD_NOT_FOUND)
     )
 }
 
@@ -955,6 +1227,18 @@ fn ensure_absolute_cwd(cwd: &Path) -> Result<(), AcpError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagents_are_offered_only_when_asked_for() {
+        let caps = serde_json::to_value(AcpConnectConfig::default().client_capabilities()).unwrap();
+        assert!(caps.get("subagents").is_none(), "{caps}");
+        let config = AcpConnectConfig {
+            subagents: true,
+            ..AcpConnectConfig::default()
+        };
+        let caps = serde_json::to_value(config.client_capabilities()).unwrap();
+        assert_eq!(caps["subagents"], serde_json::json!({}), "{caps}");
+    }
 
     #[test]
     fn absolute_cwd_is_accepted_relative_is_rejected() {

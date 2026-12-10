@@ -67,29 +67,84 @@ pub async fn acquire_turn(
     turn_id: &str,
     lease_secs: i64,
 ) -> sqlx::Result<Option<TurnLease>> {
-    // Both the existing lease's freshness and the new expiry are judged by the *database*
-    // clock (`now()`), so replicas with skewed clocks still agree on when a lease lapses.
-    let fence: Option<i64> = sqlx::query_scalar(
-        "UPDATE chat_sessions \
-         SET turn_owner = $2, lease_expires_at = now() + ($3::bigint * interval '1 second'), \
-             turn_fence = turn_fence + 1, active_turn_id = $4, cancel_requested_at = NULL \
-         WHERE session_id = $1 \
-           AND runtime_state <> 'stopping' \
-           AND (turn_owner IS NULL OR lease_expires_at < now()) \
-         RETURNING turn_fence",
-    )
-    .bind(session_id)
-    .bind(owner)
-    .bind(lease_secs)
-    .bind(turn_id)
-    .fetch_optional(db)
-    .await?;
+    let claim = Claim {
+        session_id,
+        owner,
+        turn_id,
+    };
+    claim.take(db, lease_secs, Taking::Free).await
+}
 
-    Ok(fence.map(|fence| TurnLease {
-        session_id: session_id.to_owned(),
-        owner: owner.to_owned(),
-        fence,
-    }))
+/// [`acquire_turn`] of a session still named `turn_id`, as a background phase given up without an
+/// end leaves it (`sessions::reattach`): never one a turn took in between, or that a suspend or a
+/// reset cleared, whatever its lease says. The claim keeps a cancel the row holds (a `tasks/cancel`
+/// of the phase asked while nobody held it), for the phase taken up again to act on.
+pub async fn acquire_named(
+    db: &PgPool,
+    session_id: &str,
+    owner: &str,
+    turn_id: &str,
+    lease_secs: i64,
+) -> sqlx::Result<Option<TurnLease>> {
+    let claim = Claim {
+        session_id,
+        owner,
+        turn_id,
+    };
+    claim.take(db, lease_secs, Taking::StillNamed).await
+}
+
+/// Which sessions a claim of the turn lease takes.
+#[derive(Clone, Copy)]
+enum Taking {
+    /// Any session no live lease holds; a cancel asked of what held it before is dropped.
+    Free,
+    /// Only one still named for what claims it, keeping a cancel asked of it.
+    StillNamed,
+}
+
+/// Who claims a session's turn lease, under what name.
+struct Claim<'a> {
+    session_id: &'a str,
+    owner: &'a str,
+    turn_id: &'a str,
+}
+
+impl Claim<'_> {
+    async fn take(
+        &self,
+        db: &PgPool,
+        lease_secs: i64,
+        taking: Taking,
+    ) -> sqlx::Result<Option<TurnLease>> {
+        let (cancel, named) = match taking {
+            Taking::Free => ("NULL", "TRUE"),
+            Taking::StillNamed => ("cancel_requested_at", "active_turn_id = $4"),
+        };
+        // Both the existing lease's freshness and the new expiry are judged by the *database*
+        // clock (`now()`), so replicas with skewed clocks still agree on when a lease lapses.
+        let fence: Option<i64> = sqlx::query_scalar(&format!(
+            "UPDATE chat_sessions \
+             SET turn_owner = $2, lease_expires_at = now() + ($3::bigint * interval '1 second'), \
+                 turn_fence = turn_fence + 1, active_turn_id = $4, cancel_requested_at = {cancel} \
+             WHERE session_id = $1 \
+               AND runtime_state <> 'stopping' \
+               AND (turn_owner IS NULL OR lease_expires_at < now()) \
+               AND {named} \
+             RETURNING turn_fence"
+        ))
+        .bind(self.session_id)
+        .bind(self.owner)
+        .bind(lease_secs)
+        .bind(self.turn_id)
+        .fetch_optional(db)
+        .await?;
+        Ok(fence.map(|fence| TurnLease {
+            session_id: self.session_id.to_owned(),
+            owner: self.owner.to_owned(),
+            fence,
+        }))
+    }
 }
 
 /// Renew a held lease so a long turn never lets its own lock lapse.
@@ -159,16 +214,95 @@ pub async fn heartbeat_retrying_flag(
     lease_secs: i64,
     budget: std::time::Duration,
 ) -> (Beat, bool) {
+    let renewed = retrying(lease, budget, || heartbeat_flag(db, lease, lease_secs)).await;
+    match renewed {
+        Some(Some(cancel)) => (Beat::Renewed, cancel),
+        Some(None) => (Beat::Lost, false),
+        None => (Beat::Unreachable, false),
+    }
+}
+
+/// What a background phase's heartbeat reads off the session row it renews.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackgroundBeat {
+    /// The mode the session's user picked (`desired_mode`), which a phase applies as it changes.
+    pub desired_mode: Option<String>,
+    /// Whether a cancel was asked for since the last beat (`tasks/cancel` on the turn just before
+    /// its phase took over, or on the phase's own task); the beat clears it.
+    pub cancel_requested: bool,
+}
+
+/// Renew the lease and name `active_turn_id` as what now holds it, in one statement, without
+/// bumping the fence: a turn whose subagents work on after its answer hands the session to its
+/// background phase this way (`sessions::background`), so every write fenced on the lease (the
+/// pending-approval pointer, the heartbeat itself) stays valid. Renewing this way on every beat
+/// means a rename a database blip missed lands on the next one. Reads the session's picked mode,
+/// and takes any cancel requested since the last beat. `None` when the lease is lost.
+pub async fn heartbeat_as(
+    db: &PgPool,
+    lease: &TurnLease,
+    lease_secs: i64,
+    active_turn_id: &str,
+) -> sqlx::Result<Option<BackgroundBeat>> {
+    let renewed: Option<(Option<String>, bool)> = sqlx::query_as(
+        "UPDATE chat_sessions AS s \
+         SET lease_expires_at = now() + ($3::bigint * interval '1 second'), active_turn_id = $5, \
+             cancel_requested_at = NULL \
+         FROM (SELECT cancel_requested_at FROM chat_sessions WHERE session_id = $1) AS before \
+         WHERE s.session_id = $1 AND s.turn_owner = $2 AND s.turn_fence = $4 \
+         RETURNING s.desired_mode, before.cancel_requested_at IS NOT NULL",
+    )
+    .bind(&lease.session_id)
+    .bind(&lease.owner)
+    .bind(lease_secs)
+    .bind(lease.fence)
+    .bind(active_turn_id)
+    .fetch_optional(db)
+    .await?;
+    Ok(
+        renewed.map(|(desired_mode, cancel_requested)| BackgroundBeat {
+            desired_mode,
+            cancel_requested,
+        }),
+    )
+}
+
+/// [`heartbeat_as`] retried as [`heartbeat_retrying`] retries a plain renewal: what the row said
+/// when the lease was renewed.
+pub async fn heartbeat_as_retrying(
+    db: &PgPool,
+    lease: &TurnLease,
+    lease_secs: i64,
+    active_turn_id: &str,
+    budget: std::time::Duration,
+) -> (Beat, Option<BackgroundBeat>) {
+    let renewed = retrying(lease, budget, || {
+        heartbeat_as(db, lease, lease_secs, active_turn_id)
+    })
+    .await;
+    match renewed {
+        Some(Some(read)) => (Beat::Renewed, Some(read)),
+        Some(None) => (Beat::Lost, None),
+        None => (Beat::Unreachable, None),
+    }
+}
+
+/// Run `beat` until the database answers, retrying an error with a bounded backoff (200 ms
+/// doubling to 2 s) for up to `budget`; `None` when it never answered in time.
+async fn retrying<T, F, Fut>(lease: &TurnLease, budget: std::time::Duration, beat: F) -> Option<T>
+where
+    F: Fn() -> Fut,
+    Fut: std::future::Future<Output = sqlx::Result<T>>,
+{
     let deadline = tokio::time::Instant::now() + budget;
     let mut backoff = std::time::Duration::from_millis(200);
     loop {
-        match heartbeat_flag(db, lease, lease_secs).await {
-            Ok(Some(cancel)) => return (Beat::Renewed, cancel),
-            Ok(None) => return (Beat::Lost, false),
+        match beat().await {
+            Ok(answer) => return Some(answer),
             Err(e) => {
                 tracing::warn!(session_id = %lease.session_id, error = %e, "lease heartbeat failed");
                 if tokio::time::Instant::now() + backoff >= deadline {
-                    return (Beat::Unreachable, false);
+                    return None;
                 }
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(std::time::Duration::from_secs(2));
@@ -216,6 +350,49 @@ pub async fn record_outcome(
     .execute(db)
     .await
     .map(|_| ())
+}
+
+/// [`release_turn`], but leaving `active_turn_id` naming what held the lease: a harness session's
+/// background phase that gives its session up for another replica to take it up again by that
+/// name (`sessions::background::recovery`). With no holder the session is anyone's to take, as
+/// after any release.
+pub async fn release_named(db: &PgPool, lease: &TurnLease) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE chat_sessions \
+         SET turn_owner = NULL, lease_expires_at = NULL, last_turn_at = now() \
+         WHERE session_id = $1 AND turn_fence = $2 AND runtime_state <> 'stopping'",
+    )
+    .bind(&lease.session_id)
+    .bind(lease.fence)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Give back a lease taken only to look at the session (`sessions::reattach`, which takes a session
+/// still named for a background phase nobody holds): no holder, named `named` (`None` names
+/// nothing). Nothing ran under it, so its idle clock (`last_turn_at`) moves only up to
+/// `held_until`, when what held the session before last did (a lease that lapsed): how long ago
+/// the session was last at work, and how long its phase has waited to be taken up again.
+pub async fn give_back(
+    db: &PgPool,
+    lease: &TurnLease,
+    named: Option<&str>,
+    held_until: Option<chrono::DateTime<chrono::Utc>>,
+) -> sqlx::Result<()> {
+    sqlx::query(
+        "UPDATE chat_sessions \
+         SET turn_owner = NULL, lease_expires_at = NULL, active_turn_id = $3, \
+             last_turn_at = GREATEST(last_turn_at, $4) \
+         WHERE session_id = $1 AND turn_fence = $2 AND runtime_state <> 'stopping'",
+    )
+    .bind(&lease.session_id)
+    .bind(lease.fence)
+    .bind(named)
+    .bind(held_until)
+    .execute(db)
+    .await?;
+    Ok(())
 }
 
 /// Release the lease at turn end: clear the lock and stamp `last_turn_at` (which
@@ -300,8 +477,10 @@ pub async fn acp_session_id(db: &PgPool, session_id: &str) -> sqlx::Result<Optio
 /// `parked` with its lease cleared — otherwise a stale lease from a replica that died mid-turn
 /// would block that session's next turn forever. Returns the number of rows reset.
 ///
-/// Three things keep it off turns that are alive. Harness sessions are excluded: they have no
-/// `runtime_handle` by design, and are reconciled by the sessions reaper through the provider.
+/// Three things keep it off turns that are alive. Harness sessions are excluded: their
+/// `runtime_handle`, when set, records the harness process that holds their ACP session
+/// (`sessions::process`), not a container, and they are reconciled by the sessions reaper through
+/// the provider.
 /// A row with a live lease is left alone, and that is re-checked inside the `UPDATE` so a turn
 /// that renews or starts between the read and the write is not reset. And the reset bumps the
 /// fence, so a turn that was in fact dead cannot write under its old one afterwards.

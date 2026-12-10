@@ -1,9 +1,9 @@
 /**
- * The session-mode picker (TRD TECH-2026-019 §12): the four Nasiko modes as radio rows, the mode in force chosen, a
- * row the agent's ceiling forbids disabled with its reason, and the coding agent's own modes in a separate submenu.
- * Presentational: it takes the server's view (`GET /api/sessions/{id}/modes`) and reports a pick; `SessionModePicker`
- * is the connected one. It sits in the chat composer's `targetSlot` for a conversation with a harness agent
- * (`chat/components/SessionModeSlot.tsx`).
+ * The session-mode picker (TRD TECH-2026-019 §12): the session's harness's own modes as radio rows, under the
+ * harness's names and descriptions, the mode in force chosen, a row the agent's ceiling forbids disabled with its
+ * reason, and under each the Nasiko level it counts as, small. Presentational: it takes the server's view
+ * (`GET /api/sessions/{id}/modes`) and reports a pick as `agent:<id>`; `SessionModePicker` is the connected one. It sits
+ * in the chat composer's `targetSlot` for a conversation with a harness agent (`chat/components/SessionModeSlot.tsx`).
  */
 import {
   ChevronDown,
@@ -25,15 +25,13 @@ import {
   DropdownMenuRadioGroup,
   DropdownMenuRadioItem,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuTrigger,
 } from '@nasiko/ui/primitives/dropdown-menu'
 import { copy } from './copy'
-import { agentRows, canonicalRows, selectedKey, triggerText } from './logic'
+import { modeRows, selectedKey, triggerText, type ModeRow as Row } from './logic'
 import type { SessionMode, SessionModes } from './types'
 
+/** One icon per level, so a mode's strictness reads the same whichever harness names it. */
 const ICONS: Record<SessionMode, LucideIcon> = {
   plan: ClipboardList,
   ask: MessageCircleQuestionMark,
@@ -45,15 +43,13 @@ export interface ModeSelectorProps {
   modes: SessionModes
   /** A pick is being saved: further picks wait for it, and the trigger says it is busy. */
   saving?: boolean
-  /** `plan`, `ask`, `auto_edit`, `auto` or `agent:<id>`, as `PUT /api/sessions/{id}/mode` takes it. */
+  /** `agent:<id>`, as `PUT /api/sessions/{id}/mode` (and a session's create) takes it. */
   onPick(mode: string): void
   className?: string
 }
 
 export function ModeSelector({ modes, saving = false, onPick, className }: ModeSelectorProps) {
-  const selected = selectedKey(modes)
   const text = triggerText(modes)
-  const agent = agentRows(modes)
   const TriggerIcon = ICONS[modes.effective]
   // `onClick`, not the group's `onValueChange`: choosing the row already shown (a session's default) is still a pick.
   const pick = (key: string) => {
@@ -84,44 +80,12 @@ export function ModeSelector({ modes, saving = false, onPick, className }: ModeS
       <DropdownMenuContent align="start" className="w-80">
         <DropdownMenuGroup>
           <DropdownMenuLabel>{copy.menuTitle}</DropdownMenuLabel>
-          <DropdownMenuRadioGroup value={selected}>
-            {canonicalRows(modes).map((row) => (
-              <ModeRow
-                key={row.mode}
-                value={row.mode}
-                name={row.name}
-                icon={ICONS[row.mode]}
-                lines={[row.summary]}
-                tag={row.isDefault ? copy.defaultTag : null}
-                unavailable={row.unavailable}
-                onPick={pick}
-              />
+          <DropdownMenuRadioGroup value={selectedKey(modes)}>
+            {modeRows(modes).map((row) => (
+              <ModeRow key={row.key} row={row} onPick={pick} />
             ))}
           </DropdownMenuRadioGroup>
         </DropdownMenuGroup>
-        {agent.length > 0 ? (
-          <>
-            <DropdownMenuSeparator />
-            <DropdownMenuSub>
-              <DropdownMenuSubTrigger>{copy.agentModes}</DropdownMenuSubTrigger>
-              <DropdownMenuSubContent className="w-80">
-                <p className="px-2 py-1.5 text-xs text-muted-foreground">{copy.agentModesHint}</p>
-                <DropdownMenuRadioGroup value={selected}>
-                  {agent.map((row) => (
-                    <ModeRow
-                      key={row.key}
-                      value={row.key}
-                      name={row.name}
-                      lines={[row.description, copy.countsAs(row.countsAs)]}
-                      unavailable={row.unavailable}
-                      onPick={pick}
-                    />
-                  ))}
-                </DropdownMenuRadioGroup>
-              </DropdownMenuSubContent>
-            </DropdownMenuSub>
-          </>
-        ) : null}
         <DropdownMenuSeparator />
         <p className="px-2 py-1.5 text-xs text-muted-foreground">{copy.appliesNext}</p>
       </DropdownMenuContent>
@@ -129,49 +93,32 @@ export function ModeSelector({ modes, saving = false, onPick, className }: ModeS
   )
 }
 
-function ModeRow({
-  value,
-  name,
-  icon: Icon,
-  lines,
-  tag = null,
-  unavailable,
-  onPick,
-}: {
-  value: string
-  name: string
-  icon?: LucideIcon
-  /** Under the name; an absent line (an agent mode with no description) is skipped. */
-  lines: readonly (string | null | undefined)[]
-  tag?: string | null
-  /** Why the row cannot be picked; null when it can. The reason is part of the row, so a screen reader reads it. */
-  unavailable: string | null
-  onPick(value: string): void
-}) {
+function ModeRow({ row, onPick }: { row: Row; onPick(value: string): void }) {
+  const Icon = ICONS[row.level]
   return (
     <DropdownMenuRadioItem
-      value={value}
-      label={name}
-      disabled={unavailable !== null}
+      value={row.key}
+      label={row.name}
+      // Why it cannot be picked is part of the row, so a screen reader reads it.
+      disabled={row.unavailable !== null}
       closeOnClick
-      onClick={() => onPick(value)}
-      data-testid={`mode-row-${value}`}
+      onClick={() => onPick(row.key)}
+      data-testid={`mode-row-${row.key}`}
       className="items-start pointer-coarse:min-h-11"
     >
-      {Icon ? <Icon aria-hidden className="mt-0.5" /> : null}
+      <Icon aria-hidden className="mt-0.5" />
       <span className="flex min-w-0 flex-col">
         <span className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
-          {name}
-          {tag ? <Badge variant="muted">{tag}</Badge> : null}
-          {unavailable ? <Badge variant="warning">{unavailable}</Badge> : null}
+          {row.name}
+          {row.isDefault ? <Badge variant="muted">{copy.defaultTag}</Badge> : null}
+          {row.unavailable ? <Badge variant="warning">{row.unavailable}</Badge> : null}
         </span>
-        {lines.map((line) =>
-          line ? (
-            <span key={line} className="text-xs text-muted-foreground">
-              {line}
-            </span>
-          ) : null,
-        )}
+        {row.description ? (
+          <span className="text-xs text-muted-foreground">{row.description}</span>
+        ) : null}
+        <span className="text-2xs text-muted-foreground" data-testid="mode-counts-as">
+          {copy.countsAs(row.countsAs)}
+        </span>
       </span>
     </DropdownMenuRadioItem>
   )

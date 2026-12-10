@@ -30,10 +30,21 @@ import {
   CODING_SANDBOX_START_MS,
   CODING_SESSION,
   CODING_SESSION_LIMIT_TEXT,
+  CODING_BACKGROUND_APPROVAL_PHASE,
+  CODING_BACKGROUND_CARRIED_PHASE,
+  CODING_BACKGROUND_PHASE,
+  CODING_BG_TASK,
+  CODING_HITL,
   CODING_TASK,
   CODING_TS,
+  codingBackgroundApprovalSettled,
+  codingBackgroundEnded,
+  codingBackgroundStopNote,
+  codingBackgroundStopped,
   codingCanceledFrame,
   codingSandboxFrame,
+  codingSteeredFrame,
+  codingSubagentApprovalSettled,
   failedWith,
   isCodingScenario,
   ROUTED_TRACE,
@@ -47,6 +58,7 @@ import {
   sseResponse,
   status,
   turnSubscribers,
+  type BackgroundFrame,
   type ChatScenario,
   type CodingScenario,
   type MockFrame,
@@ -56,6 +68,35 @@ interface StoredChat {
   row: ChatSessionRow
   messages: ChatMessage[]
   hitl: HitlDto[]
+  /** What each coding request was asked with, so a later turn can ask it again (`noteCodingAsk`). */
+  asks?: Map<string, AskedWith>
+  /** Each subagent's latest facts and each call's awaiting-approval event, from the same frames. */
+  subagentFacts?: Map<string, Record<string, unknown>>
+  toolAsks?: Map<string, Record<string, unknown>>
+  /**
+   * Requests a background phase carried and handed over (contract revision 2): still pending, the same id; the next
+   * turn asks them again on its own stream, or delivers an answer given in the gap.
+   */
+  carried?: Set<string>
+}
+
+/** A coding request as it was asked: its question, and its approval event on the stream (who asked, about which call). */
+interface AskedWith {
+  question: unknown
+  approval?: Record<string, unknown>
+}
+
+/** Keep what a coding frame's data part says of a request, a subagent or a call waiting on one (`AskedWith`). */
+function noteCodingAsk(c: StoredChat, d: Record<string, unknown>) {
+  if (d.event === 'subagent' && typeof d.id === 'string')
+    (c.subagentFacts ??= new Map()).set(d.id, d)
+  if (d.event === 'tool' && typeof d.tool_id === 'string' && d.status === 'awaiting_approval')
+    (c.toolAsks ??= new Map()).set(d.tool_id, d)
+  const asks = (c.asks ??= new Map())
+  if (d.event === 'approval' && typeof d.hitl_id === 'string' && d.status === 'pending')
+    asks.set(d.hitl_id, { question: asks.get(d.hitl_id)?.question ?? null, approval: d })
+  if (d.type === 'hitl' && typeof d.id === 'string')
+    asks.set(d.id, { ...asks.get(d.id), question: d.question })
 }
 
 export interface ChatMockContext {
@@ -149,6 +190,8 @@ let codingTasks = new Map<
     end(): void
     /** `tasks/resubscribe`'s readers: the frames from when each joined. */
     subscribers: ReturnType<typeof turnSubscribers>
+    /** A message sent while it works (`POST …/steer`): saved as a steered user row and said on its stream. */
+    steer(text: string): { message_id: string; turn_task_id: string }
   }
 >()
 
@@ -158,7 +201,48 @@ let codingTasks = new Map<
  * waits `stretchMs` more than its scenario says. Set by `chatHandlers`; the task's id, or null when the chat is unknown.
  */
 let startCodingTurn:
-  ((sessionId: string, text: string, stretchMs: number) => string | null) | null = null
+  | ((
+      sessionId: string,
+      text: string,
+      stretchMs: number,
+      scenario?: CodingScenario,
+    ) => string | null)
+  | null = null
+/**
+ * Background phases by their task id (sessions/background/): the subagents a turn left at work, their frames played on
+ * the server's clock to `tasks/resubscribe`'s readers, folded into the launching reply's saved subagents and the
+ * session's `background`, the agent's own cycles saved as messages. `stop`, `stopAll` (`tasks/cancel`) and `handOver` (a
+ * new message) end them early.
+ */
+interface BackgroundTask {
+  sessionId: string
+  agentId: string
+  live: boolean
+  subscribers: ReturnType<typeof turnSubscribers>
+  /** Asks one subagent to stop (`POST …/subagents/{id}/stop`). */
+  stop(subagentId: string): 'asked' | 'not_found' | 'not_running'
+  /** Stops every subagent still at work, then ends `stopped` (`tasks/cancel`); false when it had ended. */
+  stopAll(): boolean
+  /** A new message takes the session over: the phase ends `handed_over` at once. */
+  handOver(): void
+  /** Ends it with nothing more sent (a reset). */
+  dispose(): void
+}
+let backgroundTasks = new Map<string, BackgroundTask>()
+/** The latest frames a phase sends a new reader first (its replay; the real server keeps 512 or 2 MB). */
+const BACKGROUND_REPLAY_FRAMES = 512
+/** Each background frame waits this much beyond its script's delay, so a person can watch the agents work. */
+const BACKGROUND_STRETCH_MS = 600
+let backgroundStretchMs = BACKGROUND_STRETCH_MS
+/**
+ * Tests: how many more of their scripts' frames the background phases may send (null: no limit). A phase at the limit
+ * waits until the test lets more go (`chatMockPlayBackground`); what a stop, Stop all or a new message makes it say
+ * still goes out, so those stay the server's answer.
+ */
+let backgroundAllowed: number | null = null
+/** Phases waiting at the limit: woken when more may go. */
+const backgroundWaiters = new Set<() => void>()
+
 /** `coding-turn-running`'s turn: this much more per frame, about 20 s in all; tests shorten it (`configureChatMock`). */
 const RUNNING_TURN_STRETCH_MS = 1_200
 let runningTurnStretchMs = RUNNING_TURN_STRETCH_MS
@@ -168,7 +252,9 @@ export const chatMockStartCodingTurn = (
   sessionId: string,
   text: string,
   stretchMs = runningTurnStretchMs,
-) => startCodingTurn?.(sessionId, text, stretchMs) ?? null
+  /** The turn's script; the page's `?mock=` scenario (or the test's) when unset. */
+  scenario?: CodingScenario,
+) => startCodingTurn?.(sessionId, text, stretchMs, scenario) ?? null
 
 export function resetChatMock() {
   runningTurnStretchMs = RUNNING_TURN_STRETCH_MS
@@ -190,7 +276,75 @@ export function resetChatMock() {
   pendingPolls = 0
   for (const t of codingTasks.values()) t.cancel.abort()
   codingTasks = new Map()
+  for (const bg of backgroundTasks.values()) bg.dispose()
+  backgroundTasks = new Map()
+  backgroundStretchMs = BACKGROUND_STRETCH_MS
+  backgroundAllowed = null
 }
+
+/**
+ * Tests: let the background phases send `frames` more of their scripts' frames, or (none given) the rest of them, at
+ * their own pace. Held with `configureChatMock({ backgroundHeld: true })`.
+ */
+export function chatMockPlayBackground(frames?: number) {
+  backgroundAllowed = frames === undefined ? null : (backgroundAllowed ?? 0) + frames
+  for (const wake of [...backgroundWaiters]) wake()
+}
+
+/** Tests: the background phases started so far, oldest first, and whether each still runs. */
+export const chatMockBackgroundTasks = () =>
+  [...backgroundTasks.entries()].map(([taskId, t]) => ({
+    taskId,
+    sessionId: t.sessionId,
+    live: t.live,
+  }))
+
+/**
+ * `POST /api/sessions/{id}/subagents/{subagent_id}/stop` (mocks/codingSessions.ts, contract revision 2): the session's
+ * live background phase asks that subagent to stop. `not_running` when it had ended, `unreachable` when the session
+ * recorded it at work but no live phase follows it, `not_found` when the session never knew it (during a phase, an id
+ * not in its snapshot yet is still asked).
+ */
+export function chatMockStopSubagent(
+  sessionId: string,
+  subagentId: string,
+): 'asked' | 'not_found' | 'not_running' | 'unreachable' {
+  let phaseRuns = false
+  for (const bg of backgroundTasks.values()) {
+    if (bg.sessionId !== sessionId || !bg.live) continue
+    phaseRuns = true
+    const said = bg.stop(subagentId)
+    if (said !== 'not_found') return said
+  }
+  // No live phase knows it: what the session saved of it says whether it ended or nothing follows it now.
+  const saved = chatMockSubagent(sessionId, subagentId)
+  if (saved) return saved.state === 'idle' || saved.ended_at ? 'not_running' : 'unreachable'
+  // During a phase, an id not in its snapshot yet is still asked (contract revision 2); else it was never known.
+  return phaseRuns ? 'asked' : 'not_found'
+}
+
+/** One of a chat's subagents as its newest saved reply keeps it (`coding_agent.subagents[]`), or null. */
+export function chatMockSubagent(
+  sessionId: string,
+  subagentId: string,
+): Record<string, unknown> | null {
+  const messages = chats.get(sessionId)?.messages ?? []
+  for (const m of [...messages].reverse()) {
+    const coding = (m.metadata as { coding_agent?: { subagents?: unknown } } | null | undefined)
+      ?.coding_agent
+    const subs = Array.isArray(coding?.subagents) ? (coding.subagents as unknown[]) : []
+    const found = subs.find(
+      (x): x is Record<string, unknown> =>
+        !!x && typeof x === 'object' && (x as { id?: unknown }).id === subagentId,
+    )
+    if (found) return found
+  }
+  return null
+}
+
+/** `POST /api/sessions/{id}/steer` (mocks/codingSessions.ts): the session's running turn takes it; null with none. */
+export const chatMockSteer = (sessionId: string, text: string) =>
+  [...codingTasks.values()].find((t) => t.live && t.sessionId === sessionId)?.steer(text) ?? null
 
 /** Tests: the coding turns dispatched so far, oldest first, and whether each still runs. */
 export const chatMockCodingTasks = () =>
@@ -213,7 +367,13 @@ export function configureChatMock(opts: {
   failureText?: string | null
   /** How much each frame of a turn started by `chatMockStartCodingTurn` waits beyond its scenario's delay. */
   runningTurnStretchMs?: number
+  /** How much each frame of a background phase waits beyond its script's delay (0 in fast tests). */
+  backgroundStretchMs?: number
+  /** Background phases send nothing of their scripts until the test lets them (`chatMockPlayBackground`). */
+  backgroundHeld?: boolean
 }) {
+  if (opts.backgroundStretchMs !== undefined) backgroundStretchMs = opts.backgroundStretchMs
+  if (opts.backgroundHeld !== undefined) backgroundAllowed = opts.backgroundHeld ? 0 : null
   if (opts.runningTurnStretchMs !== undefined) runningTurnStretchMs = opts.runningTurnStretchMs
   if (opts.failureText !== undefined) failureText = opts.failureText
   if (opts.waiting !== undefined) waiting = opts.waiting
@@ -235,11 +395,19 @@ export const chatMockRequests = (sessionId: string): HitlDto[] => chats.get(sess
 const isRoutedScenario = (sc: ChatScenario | null | undefined): sc is ChatScenario =>
   !!sc && (sc.startsWith('routed-') || sc === 'create-slow')
 
-/** A coding turn's frames with its own ids, harness and time in place of the scenario's placeholders. */
+/** A coding turn's frames with its own ids, harness, time and approval id in place of the scenario's placeholders. */
 function codingFrames(
   frames: readonly MockFrame[],
-  ids: { taskId: string; sessionId: string; harness: string; ts: string },
+  ids: {
+    taskId: string
+    sessionId: string
+    harness: string
+    ts: string
+    hitlId?: string
+    bgTaskId?: string
+  },
 ): MockFrame[] {
+  const start = Date.parse(ids.ts)
   return frames.map((f) =>
     f.data === undefined
       ? f
@@ -250,7 +418,28 @@ function codingFrames(
               .replaceAll(CODING_TASK, ids.taskId)
               .replaceAll(CODING_SESSION, ids.sessionId)
               .replaceAll(CODING_HARNESS, ids.harness)
+              .replaceAll(CODING_HITL, ids.hitlId ?? CODING_HITL)
+              .replaceAll(CODING_BG_TASK, ids.bgTaskId ?? CODING_BG_TASK)
+              .replace(/@coding-ts\+(\d+)@/g, (_, ms: string) => iso(start + Number(ms)))
               .replaceAll(CODING_TS, ids.ts),
+          ) as unknown,
+        },
+  )
+}
+
+/** `frames` with every coding event's `seq` moved on by `by` (a turn that takes something up before its own work). */
+function shiftSeq(frames: readonly MockFrame[], by: number): MockFrame[] {
+  if (!by) return [...frames]
+  return frames.map((f) =>
+    f.data === undefined
+      ? f
+      : {
+          ...f,
+          data: JSON.parse(
+            JSON.stringify(f.data).replace(
+              /"seq":(\d+)/g,
+              (_, n: string) => `"seq":${Number(n) + by}`,
+            ),
           ) as unknown,
         },
   )
@@ -318,13 +507,68 @@ function foldToolEvent(calls: SavedToolCall[], d: Data) {
     call.duration_ms = Math.max(0, Date.parse(call.ended_at) - Date.parse(call.started_at))
 }
 
-/** A saved coding reply's `metadata`: its tool calls under `coding_agent`, or none when it made none. */
-const codingReplyMetadata = (calls: readonly SavedToolCall[]) =>
-  calls.length
+/**
+ * A turn's subagents as its saved reply keeps them (coding/subagents.rs `KeptSubagent`): each `subagent` event's facts,
+ * the whole state each time but the task and report, which are kept until they change; its calls by their ACP ids; and,
+ * for one the turn's own session started, `reply_offset`, where in the reply it came.
+ */
+type SavedSubagent = Record<string, unknown> & { id: string; tool_calls: SavedToolCall[] }
+const SUBAGENT_STATE = [
+  'parent_id',
+  'parent_tool_id',
+  'title',
+  'role',
+  'model',
+  'state',
+  'stop_reason',
+  'started_at',
+  'ended_at',
+] as const
+function foldSubagentEvent(subs: SavedSubagent[], d: Data, replyAt: number) {
+  if (d.event === 'subagent' && typeof d.id === 'string') {
+    let sub = subs.find((x) => x.id === d.id)
+    if (!sub) {
+      sub = { id: d.id, tool_calls: [], tool_call_count: 0 }
+      if (d.parent_id == null) sub.reply_offset = replyAt
+      subs.push(sub)
+    }
+    for (const key of SUBAGENT_STATE)
+      if (d[key] !== undefined) sub[key] = d[key]
+      else delete sub[key]
+    if (typeof d.prompt === 'string') sub.prompt = d.prompt
+    if (typeof d.report === 'string') sub.report = d.report
+    if (typeof d.tool_calls === 'number') sub.tool_call_count = d.tool_calls
+    return
+  }
+  const sub = typeof d.subagent === 'string' ? subs.find((x) => x.id === d.subagent) : undefined
+  if (sub && typeof d.tool_id === 'string')
+    foldToolEvent(sub.tool_calls, { ...d, tool_id: d.tool_id.slice(sub.id.length + 1) })
+}
+
+/**
+ * A saved coding reply's `metadata`: its tool calls under `coding_agent`, or none when it made none; with subagents,
+ * them too, and where each of the turn's own calls came in the reply (`reply_offsets`). The mock keeps those places
+ * only for a turn with subagents, so the other scenarios' replies read back as they always have.
+ */
+const codingReplyMetadata = (
+  calls: readonly SavedToolCall[],
+  subs: readonly SavedSubagent[] = [],
+  offsets: Readonly<Record<string, number>> = {},
+) =>
+  calls.length || subs.length
     ? {
         coding_agent: {
           capture_policy: 'metadata_only',
           tool_calls: calls.map((c) => ({ ...c, name: c.name || String(c.kind) })),
+          ...(subs.length
+            ? {
+                reply_offsets: offsets,
+                subagents: subs.map((x) => ({
+                  ...x,
+                  tool_calls: x.tool_calls.map((c) => ({ ...c, name: c.name || String(c.kind) })),
+                })),
+              }
+            : {}),
         },
       }
     : null
@@ -1436,6 +1680,496 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       : null
   }
   /**
+   * A turn's background phase (sessions/background/phase.rs), on the server's clock: `CODING_BACKGROUND_PHASE` played
+   * frame by frame to `tasks/resubscribe`'s readers (each frame's `seq` stamped as it goes out), each subagent's news
+   * folded into the launching reply (`rewrite`) and the session's `background`, the root's own work saved as a cycle
+   * message of its own (closed when a subagent goes idle, as the UI splits them, and at the end), and the terminal
+   * frame with why it ended. Nobody reading changes nothing. It starts when its turn names it (early naming, before the
+   * turn drains): readers can join at once, and get the latest frames again (`turnSubscribers` replay, seqs kept); it
+   * plays once the turn has saved its reply (`launch`; null when the turn didn't answer, and the phase ends unplayed).
+   * The requests it asks, and those its turn carried into it (`carried`), are its own: closed when it ends.
+   */
+  /** The answer `row` gets (its status once not pending); a turn cut short first closes it `canceled`. */
+  const answered = (row: HitlDto, cancel: AbortSignal) =>
+    new Promise<string>((resolve) => {
+      const check = () => {
+        if (row.status !== 'pending') return resolve(row.status)
+        if (cancel.aborted) {
+          row.status = 'canceled'
+          row.resolved_at = iso(ctx.now())
+          return resolve('canceled')
+        }
+        setTimeout(check, 100)
+      }
+      check()
+    })
+  /** One coding event (`event_sse`) on turn `taskId`'s stream, with its own `seq`. */
+  const eventFrame = (
+    taskId: string,
+    sessionId: string,
+    body: Record<string, unknown>,
+    seq: number,
+  ): MockFrame => ({
+    data: {
+      statusUpdate: {
+        taskId,
+        contextId: sessionId,
+        status: {
+          state: 'TASK_STATE_WORKING',
+          message: {
+            contextId: sessionId,
+            taskId,
+            role: 'ROLE_AGENT',
+            parts: [
+              {
+                data: {
+                  ...body,
+                  schema_version: '1.0',
+                  seq,
+                  ts: iso(ctx.now()),
+                  session_id: sessionId,
+                  turn_id: taskId,
+                },
+              },
+            ],
+          },
+          timestamp: iso(ctx.now()),
+        },
+        metadata: { kind: body.event },
+      },
+    },
+    delayMs: 40,
+  })
+  /**
+   * What a new turn takes up from the phase it took over (contract revision 2): each request the phase carried, asked
+   * again on this turn's stream under the same id, with the same subagent and question (its facts, its call waiting,
+   * the approval, the `hitl` frame); one answered in the gap, its answer delivered at once. Its frames' `seq`s come
+   * first (`seqs` of them, room left for what follows each answer); `settled` is what follows an answer.
+   */
+  const takeCarried = (c: StoredChat, taskId: string) => {
+    const sessionId = c.row.session_id
+    const asked = new Set<string>()
+    const frames: MockFrame[] = []
+    /** Each request's own slice of seqs: its asking, then what follows its answer. */
+    const base = new Map<string, number>()
+    const SLOT = 10
+    let next = 0
+    const parts = (id: string) => {
+      const ask = c.asks?.get(id)
+      const approval = ask?.approval
+      const subagent = typeof approval?.subagent === 'string' ? approval.subagent : undefined
+      const facts = subagent ? c.subagentFacts?.get(subagent) : undefined
+      const toolId = typeof approval?.tool_id === 'string' ? approval.tool_id : undefined
+      const tool = toolId ? c.toolAsks?.get(toolId) : undefined
+      return { ask, approval, facts, tool }
+    }
+    const settled = (id: string, answer: string): MockFrame[] => {
+      const { approval, facts, tool } = parts(id)
+      if (answer !== 'resolved' && answer !== 'rejected') return []
+      const allowed = answer === 'resolved'
+      let seq = (base.get(id) ?? 0) + 4
+      const said = (body: Record<string, unknown> | undefined) =>
+        body ? [eventFrame(taskId, sessionId, body, ++seq)] : []
+      return [
+        ...said(
+          approval && {
+            ...approval,
+            status: allowed ? 'approved' : 'rejected',
+            chosen: allowed ? 'allow' : 'reject',
+          },
+        ),
+        ...said(facts && { ...facts, state: 'running' }),
+        ...said(tool && { ...tool, status: allowed ? 'in_progress' : 'rejected' }),
+        ...(allowed ? said(tool && { ...tool, status: 'completed' }) : []),
+        ...said(
+          facts && {
+            ...facts,
+            state: 'idle',
+            stop_reason: 'end_turn',
+            ended_at: iso(ctx.now()),
+          },
+        ),
+      ]
+    }
+    for (const id of c.carried ?? []) {
+      const row = c.hitl.find((h) => h.id === id)
+      const { ask, approval, facts, tool } = parts(id)
+      if (!row || !ask) continue
+      base.set(id, next)
+      next += SLOT
+      c.carried?.delete(id)
+      // Answered while no turn held it: the answer is delivered, nothing is asked again.
+      if (row.status !== 'pending') {
+        frames.push(...settled(id, row.status))
+        continue
+      }
+      asked.add(id)
+      let seq = base.get(id) ?? 0
+      if (facts)
+        frames.push(eventFrame(taskId, sessionId, { ...facts, state: 'requires_action' }, ++seq))
+      if (tool) frames.push(eventFrame(taskId, sessionId, tool, ++seq))
+      if (approval) frames.push(eventFrame(taskId, sessionId, approval, ++seq))
+      frames.push({
+        data: {
+          statusUpdate: {
+            taskId,
+            contextId: sessionId,
+            status: {
+              state: 'TASK_STATE_INPUT_REQUIRED',
+              message: {
+                contextId: sessionId,
+                taskId,
+                role: 'ROLE_AGENT',
+                parts: [
+                  {
+                    data: {
+                      type: 'hitl',
+                      id,
+                      kind: 'tool_approval',
+                      task_id: taskId,
+                      context_id: sessionId,
+                      question: ask.question,
+                    },
+                  },
+                ],
+              },
+              timestamp: iso(ctx.now()),
+            },
+          },
+        },
+      })
+    }
+    return { frames, asked, seqs: next, settled }
+  }
+  const startBackground = ({
+    c,
+    launch,
+    subagents,
+    rewrite,
+    ids,
+    session,
+    phase,
+    carried,
+  }: {
+    c: StoredChat
+    launch: Promise<ChatMessage | null>
+    subagents: SavedSubagent[]
+    /** Rewrite the launching reply's metadata (with why the phase ended, once it has). */
+    rewrite(ended: string | null): void
+    ids: Parameters<typeof codingFrames>[1] & { bgTaskId: string }
+    session: CodingSessionHandle | null
+    /** Its script: `CODING_BACKGROUND_PHASE`, or the one whose writer asks for an approval. */
+    phase: readonly BackgroundFrame[]
+    /** The requests its turn asked (those still pending when it ends are carried on); the phase adds its own. */
+    carried?: Set<string>
+  }) => {
+    const taskId = ids.bgTaskId
+    const sessionId = c.row.session_id
+    const since = iso(ctx.now())
+    /** The requests that are the phase's to close when it ends. */
+    const asked = carried ?? new Set<string>()
+    /** The reply that launched it, once its turn saved it. */
+    let launched: ChatMessage | null = null
+    /** Its frames, ready to send; `answer`: what a stop made it say, which a test's limit never holds back. */
+    const prep = (
+      frames: readonly BackgroundFrame[],
+      answer = false,
+    ): (BackgroundFrame & { answer?: true })[] =>
+      codingFrames(frames, { ...ids, taskId }).map((f: BackgroundFrame) => ({
+        ...f,
+        of: f.of?.replaceAll(CODING_SESSION, sessionId),
+        awaits: f.awaits?.replaceAll(CODING_HITL, ids.hitlId ?? CODING_HITL),
+        delayMs: (f.delayMs ?? 0) + backgroundStretchMs,
+        ...(answer ? { answer: true as const } : {}),
+      }))
+    /** The script's own name for a subagent (its ids are built on the session's placeholder). */
+    const scripted = (subagentId: string) => subagentId.replaceAll(sessionId, CODING_SESSION)
+    let queue = prep(phase)
+    const stopped = new Set<string>()
+    let endReason = 'done'
+    let seq = 0
+    let cycles = 0
+    /** The root's open cycle: its id on the stream, its text, its calls and where each came. */
+    let cycle: {
+      id: string
+      text: string
+      broke: boolean
+      calls: SavedToolCall[]
+      offsets: Record<string, number>
+      at: number
+    } | null = null
+    const openCycle = () => ({
+      id: `${taskId}-cycle-${++cycles}`,
+      text: '',
+      broke: false,
+      calls: [] as SavedToolCall[],
+      offsets: {} as Record<string, number>,
+      at: ctx.now(),
+    })
+    /** A WORKING status of the phase's own task whose `metadata` says `meta` (the cycle marks). */
+    const marked = (meta: Record<string, unknown>): MockFrame => ({
+      data: {
+        statusUpdate: {
+          taskId,
+          contextId: sessionId,
+          status: { state: 'TASK_STATE_WORKING', timestamp: iso(ctx.now()) },
+          metadata: meta,
+        },
+      },
+    })
+    /** Cuts the wait for the next frame short (a stop, a hand-over). */
+    let wake: (() => void) | null = null
+    const publish = () =>
+      session?.setBackground({
+        task_id: taskId,
+        since,
+        subagents: subagents.map((x) => ({
+          id: x.id,
+          title: typeof x.title === 'string' ? x.title : null,
+          parent_id: typeof x.parent_id === 'string' ? x.parent_id : null,
+          agent_type: typeof x.role === 'string' ? x.role : null,
+          model: (x.model as { id?: string; name?: string } | undefined) ?? null,
+          state: typeof x.state === 'string' ? x.state : null,
+          started_at: typeof x.started_at === 'string' ? x.started_at : null,
+          ended_at: typeof x.ended_at === 'string' ? x.ended_at : null,
+        })),
+      })
+    const closeCycle = () => {
+      const open = cycle
+      cycle = null
+      if (!open || (!open.text.trim() && !open.calls.length)) return
+      const saved: ChatMessage = {
+        ...msg(sessionId, 'assistant', open.text, ctx.now()),
+        duration_ms: Math.max(0, ctx.now() - open.at),
+        metadata: {
+          coding_agent: {
+            capture_policy: 'metadata_only',
+            tool_calls: open.calls.map((x) => ({ ...x, name: x.name || String(x.kind) })),
+            reply_offsets: open.offsets,
+            background: { task_id: taskId, origin: 'task-notification' },
+          },
+        },
+      }
+      c.messages.push(saved)
+      c.row = { ...c.row, updated_at: iso(ctx.now()) }
+      // The contract's mark: the cycle is saved, as this message.
+      bg.subscribers.push(
+        marked({
+          background_cycle_ended: {
+            cycle_id: open.id,
+            message_id: saved.id,
+            origin: 'task-notification',
+          },
+        }),
+      )
+    }
+    const observe = (f: MockFrame) => {
+      for (const d of dataParts(f)) {
+        noteCodingAsk(c, d)
+        // A request a subagent asked while the phase runs: stored for the chat, as a turn's is, under the phase's task.
+        if (d.type === 'hitl' && typeof d.id === 'string' && !c.hitl.some((h) => h.id === d.id)) {
+          const row = hitlRow(
+            sessionId,
+            c.row.agent_id ?? '',
+            'tool_approval',
+            (typeof d.question === 'object' ? d.question : null) as HitlDto['question'],
+            ctx.now(),
+            d.id,
+          )
+          // A coding approval keeps `execution.task_id` null (contract revision 2: one pending row per task id).
+          row.execution = { ...row.execution, origin: 'coding_agent', task_id: null }
+          c.hitl.push(row)
+          asked.add(d.id)
+          continue
+        }
+        if (typeof d.subagent === 'string' || d.event === 'subagent') {
+          foldSubagentEvent(subagents, d, launched?.content.length ?? 0)
+          // A subagent that went idle ends the agent's cycle open before it.
+          if (d.event === 'subagent' && d.state === 'idle') closeCycle()
+          rewrite(null)
+          publish()
+          continue
+        }
+        if (d.event !== 'message' && d.event !== 'tool') continue
+        cycle ??= openCycle()
+        if (d.event === 'message' && d.final !== true && typeof d.text === 'string') {
+          cycle.text += `${cycle.broke && cycle.text ? '\n\n' : ''}${d.text}`
+          cycle.broke = false
+        } else if (d.event === 'tool') {
+          cycle.broke = true
+          if (typeof d.tool_id === 'string' && !(d.tool_id in cycle.offsets))
+            cycle.offsets[d.tool_id] = cycle.text.length
+          foldToolEvent(cycle.calls, d)
+        }
+      }
+    }
+    /** The root's own work, which opens a cycle when none is open. */
+    const rootWork = (f: MockFrame) =>
+      dataParts(f).some(
+        (d) =>
+          typeof d.subagent !== 'string' &&
+          ((d.event === 'message' && d.final !== true) || d.event === 'tool'),
+      )
+    /**
+     * Out it goes, with the next `seq` on its event (the phase's own, from 1), and the contract's mark on a cycle's
+     * first frame (`metadata.background_cycle`).
+     */
+    const send = (f: MockFrame) => {
+      const stamped = JSON.parse(JSON.stringify(f.data).replace(/"seq":\d+/, `"seq":${++seq}`)) as {
+        statusUpdate?: { metadata?: Record<string, unknown> }
+      }
+      if (rootWork(f) && !cycle && stamped.statusUpdate) {
+        cycle = openCycle()
+        stamped.statusUpdate.metadata = {
+          ...stamped.statusUpdate.metadata,
+          // As the real server: what started it is known only once it is saved (`background_cycle_ended.origin`).
+          background_cycle: {
+            cycle_id: cycle.id,
+            origin: null,
+            started_at: iso(cycle.at),
+          },
+        }
+      }
+      const out = { ...f, data: stamped }
+      bg.subscribers.push(out)
+      observe(out)
+    }
+    /**
+     * The answer to the request `f` carries (`resolved`, `rejected`), once given; null when the phase ended, or the
+     * subagent that asked was stopped, first.
+     */
+    const answerTo = (f: BackgroundFrame) => {
+      const part = dataParts(f).find((d) => d.type === 'hitl' || d.event === 'approval')
+      const hitlId = part?.type === 'hitl' ? part.id : (part?.hitl_id ?? f.awaits)
+      return new Promise<string | null>((resolve) => {
+        const check = () => {
+          const row = c.hitl.find((h) => h.id === hitlId)
+          if (!row || !bg.live || (f.of && stopped.has(f.of))) return resolve(null)
+          if (row.status !== 'pending') return resolve(row.status)
+          setTimeout(check, 100)
+        }
+        check()
+      })
+    }
+    const finish = (reason: string) => {
+      if (!bg.live) return
+      closeCycle()
+      // Its requests nobody answered: a hand-over carries them on, still pending under the same id, for the next turn
+      // to ask again (contract revision 2); any other end means they can no longer reach the agent (`close_open`).
+      for (const h of c.hitl)
+        if (asked.has(h.id) && h.status === 'pending') {
+          if (reason === 'handed_over') {
+            ;(c.carried ??= new Set()).add(h.id)
+            ;(h as HitlDto & { carried?: boolean }).carried = true
+            continue
+          }
+          h.status = 'canceled'
+          h.resolved_at = iso(ctx.now())
+        }
+      send({ data: codingFrames([codingBackgroundEnded(reason)], { ...ids, taskId })[0]?.data })
+      bg.live = false
+      rewrite(reason)
+      session?.setBackground(null)
+      bg.subscribers.end()
+    }
+    const bg: BackgroundTask = {
+      sessionId,
+      agentId: c.row.agent_id ?? '',
+      live: true,
+      subscribers: turnSubscribers(BACKGROUND_REPLAY_FRAMES),
+      stop(subagentId) {
+        const sub = subagents.find((x) => x.id === subagentId)
+        if (!sub) return 'not_found'
+        if (!bg.live || sub.state === 'idle' || stopped.has(subagentId)) return 'not_running'
+        stopped.add(subagentId)
+        const said = codingBackgroundStopped(scripted(subagentId))
+        queue = [
+          ...(said ? prep([{ ...said, delayMs: 40 }], true) : []),
+          ...prep([codingBackgroundStopNote([String(sub.title ?? subagentId)])], true),
+          ...queue.filter((f) => f.of !== subagentId),
+        ]
+        wake?.()
+        return 'asked'
+      },
+      stopAll() {
+        if (!bg.live) return false
+        const working = subagents.filter((x) => x.state !== 'idle' && !stopped.has(x.id))
+        for (const x of working) stopped.add(x.id)
+        endReason = 'stopped'
+        queue = [
+          ...working.flatMap((x) => {
+            const said = codingBackgroundStopped(scripted(x.id))
+            return said ? prep([{ ...said, delayMs: 40 }], true) : []
+          }),
+          ...(working.length
+            ? prep([codingBackgroundStopNote(working.map((x) => String(x.title ?? x.id)))], true)
+            : []),
+        ]
+        wake?.()
+        return true
+      },
+      handOver() {
+        queue = []
+        wake?.()
+        finish('handed_over')
+      },
+      dispose() {
+        queue = []
+        bg.live = false
+        wake?.()
+        bg.subscribers.end()
+      },
+    }
+    backgroundTasks.set(taskId, bg)
+    publish()
+    /** Wait `ms`, or (null) until a test lets more frames go; a stop or a hand-over cuts either short. */
+    const pause = (ms: number | null) =>
+      new Promise<void>((resolve) => {
+        const timer = ms === null ? undefined : setTimeout(done, ms)
+        function done() {
+          clearTimeout(timer)
+          wake = null
+          backgroundWaiters.delete(done)
+          resolve()
+        }
+        wake = done
+        if (ms === null) backgroundWaiters.add(done)
+      })
+    void (async () => {
+      // It plays once its turn has saved the reply that launched it; a turn that didn't answer leaves nothing to play.
+      launched = await launch
+      if (!bg.live) return
+      if (!launched) {
+        bg.dispose()
+        session?.setBackground(null)
+        return
+      }
+      rewrite(null)
+      while (bg.live) {
+        const next = queue[0]
+        if (!next) break
+        // A test holds the script here; what a stop made it say goes on.
+        if (!next.answer && backgroundAllowed !== null && backgroundAllowed <= 0) {
+          await pause(null)
+          continue
+        }
+        const f = queue.shift()!
+        if (!f.answer && backgroundAllowed !== null) backgroundAllowed--
+        if (f.delayMs) await pause(f.delayMs)
+        if (!bg.live) return
+        // A stopped subagent's own frames never go out, the one a stop cut the wait for included.
+        if (f.of && stopped.has(f.of)) continue
+        send(f)
+        // A subagent's request: the phase waits for its answer, then says what followed.
+        if (f.hold) {
+          const answer = await answerTo(f)
+          if (answer) queue = [...prep(codingBackgroundApprovalSettled(answer), true), ...queue]
+        }
+      }
+      finish(endReason)
+    })()
+  }
+  /**
    * A coding session's turn (a2a_dispatch.rs coding dispatch, sessions/turn.rs `run_harness_turn_sse`). Refused before
    * any frame while sessions are off (403 `-32610` under the request's id, sessions/admission.rs) or while a turn holds
    * the session (409 `-32608`). Otherwise the chat is retitled from its first message while it has no reply
@@ -1451,9 +2185,10 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     clientOwnsUser: boolean,
     rpcId: unknown,
     stretchMs = 0,
+    forced?: CodingScenario,
   ): Response => {
     const sessionId = c.row.session_id
-    const picked = fixedScenario ?? ctx.scenario()
+    const picked = forced ?? fixedScenario ?? ctx.scenario()
     const scenario: CodingScenario = isCodingScenario(picked) ? picked : 'coding-plain'
     if (scenario === 'coding-sessions-off' || ctx.hasVariant?.('coding-off'))
       return HttpResponse.json(
@@ -1471,6 +2206,8 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     const busy = [...codingTasks.values()].some((t) => t.live && t.sessionId === sessionId)
     if (scenario === 'coding-busy' || busy)
       return rpcError(409, -32608, 'another turn is already running for this session')
+    // A background phase is no turn: a new message takes the session over and the phase ends `handed_over`.
+    for (const bg of backgroundTasks.values()) if (bg.sessionId === sessionId) bg.handOver()
     // sessions/room.rs: every running session of the harness agent is mid-turn, so none could be suspended for room.
     if (scenario === 'coding-limit-refused') return rpcError(409, -32611, CODING_SESSION_LIMIT_TEXT)
     if (
@@ -1486,12 +2223,29 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       else c.row = { ...c.row, runtime_state: state }
     }
     // Only a turn that runs starts its sandbox; one that cannot start leaves the session as it was.
-    const runs = scenario === 'coding-plain' || scenario === 'coding-fails-midway'
+    const launchesPhase =
+      scenario === 'coding-background' ||
+      scenario === 'coding-background-approval' ||
+      scenario === 'coding-background-carried'
+    const runs =
+      scenario === 'coding-plain' ||
+      scenario === 'coding-subagents' ||
+      launchesPhase ||
+      scenario === 'coding-carried' ||
+      scenario === 'coding-fails-midway'
     const wakes = runs && (session?.runtimeState ?? c.row.runtime_state) !== 'running'
     if (wakes) setState('starting')
     const script = CHAT_SCENARIOS[scenario]
     const taskId = id('0de')
-    const ids = { taskId, sessionId, harness: c.row.harness ?? '', ts: iso(ctx.now()) }
+    const ids = {
+      taskId,
+      sessionId,
+      harness: c.row.harness ?? '',
+      ts: iso(ctx.now()),
+      hitlId: id('h'),
+      // Its subagents work on after its answer, in a phase of their own (`coding-background`, `…-approval`, `…-carried`).
+      ...(launchesPhase ? { bgTaskId: id('0bg') } : {}),
+    }
     const frames = codingFrames(
       wakes
         ? [
@@ -1502,28 +2256,107 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
         : script,
       ids,
     ).map((f) => (stretchMs ? { ...f, delayMs: (f.delayMs ?? 0) + stretchMs } : f))
+    const carriedOn = takeCarried(c, taskId)
+    if (carriedOn.frames.length) {
+      // The new turn takes up what the phase it took over left open, before its own work (whose seqs follow).
+      const at = Math.max(
+        0,
+        frames.findIndex((f) => JSON.stringify(f.data ?? '').includes('"seq":')),
+      )
+      frames.splice(
+        at,
+        frames.length - at,
+        ...carriedOn.frames,
+        ...shiftSeq(frames.slice(at), carriedOn.seqs),
+      )
+    }
     let reply = ''
     const toolCalls: SavedToolCall[] = []
+    const subagents: SavedSubagent[] = []
+    /** Where each of the turn's own calls came in its reply. */
+    const offsets: Record<string, number> = {}
+    /** Something came after the reply's last piece: the next piece starts a paragraph (coding/reply.rs). */
+    let broke = false
     let started = !wakes
+    /** How the turn ended, from its terminal frame (the server's `last_turn_state`). */
+    let outcome: 'completed' | 'failed' | 'canceled' = 'completed'
+    /** The reply it saved, which its background phase rewrites. */
+    let savedReply: ChatMessage | null = null
+    /** The requests it asked: those still pending when it ends are carried into its phase. */
+    const turnAsked = new Set<string>()
+    let resolveLaunch: (saved: ChatMessage | null) => void = () => undefined
+    const launch = new Promise<ChatMessage | null>((resolve) => {
+      resolveLaunch = resolve
+    })
+    /**
+     * Its subagents work on in a phase of their own, which starts when the turn names it (early, on a `working` frame,
+     * or on its terminal frame) and rewrites the saved reply's subagents as they change (sessions/background/snapshot.rs).
+     */
+    const beginBackground = () => {
+      const bgTaskId = ids.bgTaskId
+      if (!bgTaskId || backgroundTasks.has(bgTaskId)) return
+      startBackground({
+        c,
+        launch,
+        subagents,
+        rewrite: (ended) => {
+          if (!savedReply) return
+          const meta = codingReplyMetadata(toolCalls, subagents, offsets)
+          savedReply.metadata = meta && {
+            coding_agent: {
+              ...meta.coding_agent,
+              background_task_id: bgTaskId,
+              ...(ended ? { background_ended: { reason: ended, at: iso(ctx.now()) } } : {}),
+            },
+          }
+        },
+        ids: { ...ids, bgTaskId },
+        session,
+        phase:
+          scenario === 'coding-background-approval'
+            ? CODING_BACKGROUND_APPROVAL_PHASE
+            : scenario === 'coding-background-carried'
+              ? CODING_BACKGROUND_CARRIED_PHASE
+              : CODING_BACKGROUND_PHASE,
+        carried: turnAsked,
+      })
+    }
+    let inject: (frame: MockFrame) => void = () => undefined
     const task = {
       sessionId,
       agentId: c.row.agent_id ?? '',
       live: true,
       cancel: new AbortController(),
       subscribers: turnSubscribers(),
+      steer(text: string) {
+        const row: ChatMessage = {
+          ...msg(sessionId, 'user', text, ctx.now()),
+          metadata: { coding_agent: { steered: { turn_task_id: taskId } } },
+        }
+        c.messages.push(row)
+        inject(codingFrames([codingSteeredFrame(row.id, text)], ids)[0]!)
+        return { message_id: row.id, turn_task_id: taskId }
+      },
       end() {
         if (!task.live) return
         task.live = false
-        session?.setRunningTurn(null)
+        session?.setRunningTurn(null, task.cancel.signal.aborted ? 'canceled' : outcome)
         // A turn that ran leaves its session running (an open answers `starting`; the first turn finds it up).
         if (runs && (session?.runtimeState ?? c.row.runtime_state) === 'starting')
           setState('running')
-        if (!reply.trim()) return
-        c.messages.push({
-          ...msg(sessionId, 'assistant', reply, ctx.now()),
-          metadata: codingReplyMetadata(toolCalls),
-        })
-        c.row = { ...c.row, updated_at: iso(ctx.now()) }
+        if (reply.trim()) {
+          savedReply = {
+            ...msg(sessionId, 'assistant', reply, ctx.now()),
+            metadata: codingReplyMetadata(toolCalls, subagents, offsets),
+          }
+          c.messages.push(savedReply)
+          c.row = { ...c.row, updated_at: iso(ctx.now()) }
+        }
+        // The turn answered with subagents still at work: its background phase plays (one it never named starts now);
+        // a turn that didn't answer leaves its phase nothing to play.
+        const launches = !!savedReply && !task.cancel.signal.aborted && outcome === 'completed'
+        if (launches) beginBackground()
+        resolveLaunch(launches ? savedReply : null)
       },
     }
     codingTasks.set(taskId, task)
@@ -1531,17 +2364,73 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     // As the server's, the turn runs on when its reader leaves, until it ends or `tasks/cancel` cuts it short.
     return serverTurnResponse(frames, {
       interrupt: { signal: task.cancel.signal, ending: codingFrames([codingCanceledFrame], ids) },
+      inject: (push) => {
+        inject = push
+      },
       onFrame: (f) => {
         task.subscribers.push(f)
+        const update = (
+          f.data as
+            | { statusUpdate?: { status?: { state?: string }; metadata?: Record<string, unknown> } }
+            | undefined
+        )?.statusUpdate
+        const state = update?.status?.state
+        if (state === 'TASK_STATE_FAILED') outcome = 'failed'
+        else if (state === 'TASK_STATE_CANCELED') outcome = 'canceled'
+        // Early naming: the turn says its phase started before it drains, and the phase can be read from then on.
+        if (state === 'TASK_STATE_WORKING' && update?.metadata?.background_task_id)
+          beginBackground()
         if (!started && frameKind(f) !== 'sandbox') {
           started = true
           setState('running')
         }
         for (const d of dataParts(f)) {
-          if (d.event === 'message' && d.final !== true && typeof d.text === 'string')
-            reply += d.text
+          noteCodingAsk(c, d)
+          // A pending coding approval (`hitl_frame_sse`): the request the turn waits on, stored for the chat.
+          if (d.type === 'hitl' && typeof d.id === 'string' && !c.hitl.some((h) => h.id === d.id)) {
+            const row = hitlRow(
+              sessionId,
+              c.row.agent_id ?? '',
+              'tool_approval',
+              (typeof d.question === 'object' ? d.question : null) as HitlDto['question'],
+              ctx.now(),
+              d.id,
+            )
+            // A coding approval keeps `execution.task_id` null, as the real server does (contract revision 2).
+            row.execution = { ...row.execution, origin: 'coding_agent', task_id: null }
+            c.hitl.push(row)
+            turnAsked.add(d.id)
+          }
+          // A subagent's own text and calls are its own, never the reply's (coding/reply.rs).
+          if (typeof d.subagent === 'string' || d.event === 'subagent') {
+            if (d.event === 'subagent' && !subagents.some((x) => x.id === d.id)) broke = true
+            foldSubagentEvent(subagents, d, reply.length)
+            continue
+          }
+          if (d.event === 'message' && d.final !== true && typeof d.text === 'string') {
+            reply += `${broke && reply ? '\n\n' : ''}${d.text}`
+            broke = false
+          } else if (d.event === 'tool' || d.event === 'thought' || d.event === 'plan') broke = true
+          if (d.event === 'tool' && typeof d.tool_id === 'string' && !(d.tool_id in offsets))
+            offsets[d.tool_id] = reply.length
           foldToolEvent(toolCalls, d)
         }
+      },
+      // The turn waits on its approval until the request is answered (or the turn is cancelled, which closes it).
+      holdAfter: (f) => {
+        // A turn that answers with its request still pending carries it into its phase: it doesn't wait for it.
+        if (scenario === 'coding-background-carried') return undefined
+        const asked = dataParts(f).find((d) => d.type === 'hitl')
+        const row = asked && c.hitl.find((h) => h.id === asked.id)
+        if (!row) return undefined
+        // One it took over from a phase: it waits for the answer, then the subagent goes on (`carriedOn.settled`).
+        if (carriedOn.asked.has(row.id))
+          return answered(row, task.cancel.signal).then((answer) =>
+            carriedOn.settled(row.id, answer),
+          )
+        return answered(row, task.cancel.signal).then((answer) =>
+          codingFrames(codingSubagentApprovalSettled(answer), ids),
+        )
       },
       onDone: () => {
         task.end()
@@ -1549,12 +2438,12 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       },
     })
   }
-  startCodingTurn = (sessionId, text, stretchMs) => {
+  startCodingTurn = (sessionId, text, stretchMs, scenario) => {
     const c = chats.get(sessionId)
     if (!c?.row.harness) return null
     c.messages.push(msg(sessionId, 'user', text, ctx.now()))
     // Its reader leaves at once; as the server's, the turn runs on.
-    void codingDispatch(c, text, true, null, stretchMs).body?.cancel()
+    void codingDispatch(c, text, true, null, stretchMs, scenario).body?.cancel()
     return (
       [...codingTasks.entries()].find(([, t]) => t.live && t.sessionId === sessionId)?.[0] ?? null
     )
@@ -2070,6 +2959,23 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
       const answer = (result: object) => HttpResponse.json({ jsonrpc: '2.0', id: rpcId, ...result })
       const taskId = typeof body.params?.id === 'string' ? body.params.id : ''
       if (!taskId) return answer({ error: { code: -32602, message: 'params.id is required' } })
+      // A background phase is a task of its own: read from now on while it runs; cancelled, every subagent still at
+      // work is stopped and it ends `stopped`.
+      const bg = backgroundTasks.get(taskId)
+      if (bg) {
+        if (bg.agentId !== agentId || !own(bg.sessionId) || (resubscribe && !bg.live))
+          return answer({ error: { code: -32001, message: `Task not found: ${taskId}` } })
+        if (resubscribe) return bg.subscribers.subscribe()
+        if (!bg.stopAll())
+          return answer({ error: { code: -32002, message: `Task cannot be canceled: ${taskId}` } })
+        return answer({
+          result: {
+            id: taskId,
+            contextId: bg.sessionId,
+            status: { state: 'TASK_STATE_WORKING', timestamp: iso(ctx.now()) },
+          },
+        })
+      }
       const task = codingTasks.get(taskId)
       if (!task || task.agentId !== agentId || !own(task.sessionId) || (resubscribe && !task.live))
         return answer({ error: { code: -32001, message: `Task not found: ${taskId}` } })
@@ -2117,6 +3023,11 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
             -32602,
             'this HITL request has not been resolved yet — nothing to reconnect to',
           )
+        // Contract revision 2: a coding agent's request is answered where it waits, never reconnected to (as MAF's).
+        if (h.execution.origin === 'coding_agent') {
+          reconnects.push(h.id)
+          return rpcError(400, -32602, 'reconnect is not available for this execution')
+        }
         if (h.execution.origin === 'orchestrator') {
           reconnects.push(h.id)
           const sc = fixedScenario ?? ctx.scenario()

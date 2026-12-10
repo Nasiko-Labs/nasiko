@@ -175,6 +175,8 @@ export function announcement(
   switch (next.phase) {
     case 'done':
       if (!prev || !isLivePhase(prev.phase)) return null
+      // A forced stop ended only the reading here: the agent may still be running (`registry.forceStop`).
+      if (next.forced) return copy.forceStopped(agent)
       return codingStopped(next) ? copy.turnStopped : copy.announceReply(agent)
     // A routed pause names the agent that asked (awaiting_human), not Open Runtime.
     // A chained pause has no awaiting_human: `askedBy` is the agent of the request being resumed.

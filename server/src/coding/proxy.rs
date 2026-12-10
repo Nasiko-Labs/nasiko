@@ -76,7 +76,7 @@ pub enum CodingAgentKind {
     /// Driven with `opencode acp`; model + permissions come from the image's own
     /// baked `opencode.json`.
     OpenCode,
-    /// Driven with `claude-code-acp`; routes via env and asks by default.
+    /// Driven with `claude-agent-acp`; routes via env and asks by default.
     ClaudeCode,
     /// Driven with `codex-acp`; routes via its baked config, asks only when forced.
     Codex,
@@ -124,96 +124,67 @@ pub fn classify_image(image: &str) -> Option<CodingAgentKind> {
 /// Derive the ACP stdio command for a coding agent's image, or `None` when the
 /// image is not a recognized kind (see [`classify_image`]).
 ///
-/// Each kind has its own entry point (`opencode acp`, `claude-code-acp`,
-/// `codex-acp`). When `hitl_enabled`, Codex also needs its approval policy forced
-/// so it routes tool use through `session/request_permission` (the HITL
-/// delegate): codex-acp honors Codex's `-c key=value` overrides, so
-/// `approval_policy=untrusted` makes it ask before acting, and
-/// `sandbox_mode=workspace-write` lets the gated action actually run once
-/// approved. (A read-only sandbox makes Codex conclude it *cannot* write and
-/// decline outright — suggesting a shell command to the user — rather than
-/// requesting permission, so no approval is ever raised.) OpenCode is nudged a
-/// different way — via `OPENCODE_CONFIG_CONTENT`, see [`routed_model_env`] — and
-/// Claude Code asks by default (its `claude-code-acp` adapter runs in
-/// `permissionMode = "default"`), so neither needs a command argument.
-pub fn derive_acp_command(image: &str, hitl_enabled: bool) -> Option<Vec<String>> {
+/// Each kind has its own entry point (`opencode acp`, `claude-agent-acp`,
+/// `codex-acp`), with no arguments: what makes each ask before acting comes from
+/// elsewhere. OpenCode is nudged via `OPENCODE_CONFIG_CONTENT` (see
+/// [`routed_model_env`]); Claude Code asks by default (its `claude-agent-acp`
+/// adapter runs in `permissionMode = "default"`); and the Codex harness image
+/// starts its adapter in Workspace access, which the image patches to ask before
+/// every patch and every command its rules do not allow
+/// (`agents/harnesses/codex/patch-modes.mjs`). The Codex adapter takes no `-c`
+/// flags: its web search is turned off through `CODEX_CONFIG` instead (see
+/// [`routed_model_env`]).
+pub fn derive_acp_command(image: &str) -> Option<Vec<String>> {
     let command = match classify_image(image)? {
-        CodingAgentKind::ClaudeCode => vec!["claude-code-acp".to_owned()],
-        CodingAgentKind::Codex => {
-            let mut cmd = vec!["codex-acp".to_owned()];
-            if hitl_enabled {
-                cmd.extend(codex_hitl_args());
-            }
-            cmd
-        }
+        CodingAgentKind::ClaudeCode => vec!["claude-agent-acp".to_owned()],
+        CodingAgentKind::Codex => vec!["codex-acp".to_owned()],
         CodingAgentKind::OpenCode => vec!["opencode".to_owned(), "acp".to_owned()],
     };
     Some(command)
 }
 
-/// The command-line overrides that make Codex ask before acting (see [`derive_acp_command`]).
-/// Appended to whatever argv launches it, so a catalog-defined argv keeps its own arguments.
+/// What a Codex harness session is started with that a turn cannot change: whether Codex's
+/// built-in web search is on. How Codex asks is its mode, which the adapter switches per turn
+/// (`coding::modes::harness_modes`), and every mode runs with Codex's own sandbox off (the image
+/// patches the adapter's modes, `agents/harnesses/codex/patch-modes.mjs`): the session's sandbox is
+/// where its commands, installs and edits run.
 ///
-/// `web_search="disabled"` because Codex's built-in web search is a tool the model calls with no
-/// approval at all (it defaults to `cached`), so it would be a fetch no person ever approved.
-/// Codex's patches and its shell commands outside its read-only safe list all ask under
-/// `untrusted` (`codex-rs/core/src/safety.rs`).
-pub fn codex_hitl_args() -> Vec<String> {
-    vec![
-        "-c".to_owned(),
-        "approval_policy=\"untrusted\"".to_owned(),
-        "-c".to_owned(),
-        "sandbox_mode=\"workspace-write\"".to_owned(),
-        "-c".to_owned(),
-        "web_search=\"disabled\"".to_owned(),
-    ]
-}
-
-/// Codex's own approval policy and sandbox for one Nasiko session mode (TECH-2026-019 §4). Codex
-/// has no native modes to switch to (its presets each bundle a policy), so a harness session's
-/// mode reaches Codex as these `-c` overrides on its command line, fixed when the harness starts.
+/// Codex's web search is a tool its model calls with no approval at all, so it would be a fetch no
+/// person approved: it is off whenever the session's agent must ask before it acts (below `auto`,
+/// or under HITL). It is a `config.toml` setting, read when Codex starts, so a session records the
+/// posture its sandbox was started with and a turn that needs the other one restarts the harness.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CodexPosture {
-    /// Codex's `approval_policy`: `on-request` (the model asks when it wants to act outside its
-    /// sandbox) or `never`.
-    pub approval: &'static str,
-    /// Codex's `sandbox_mode`: `read-only` or `workspace-write`.
-    pub sandbox: &'static str,
+    pub web_search: bool,
 }
 
 impl CodexPosture {
-    /// The TRD's mapping: `plan` and `ask` are a read-only sandbox, `auto_edit` lets Codex write
-    /// in the workspace, and `auto` asks for nothing. Each is `on-request` below `auto`, so what
-    /// Codex does ask about is put to Nasiko's gate.
-    pub fn for_mode(mode: SessionMode) -> Self {
-        let (approval, sandbox) = match mode {
-            SessionMode::Plan | SessionMode::Ask => ("on-request", "read-only"),
-            SessionMode::AutoEdit => ("on-request", "workspace-write"),
-            SessionMode::Auto => ("never", "workspace-write"),
-        };
-        Self { approval, sandbox }
+    /// The posture of a session whose agent must ask before it acts (`asks`), or need not.
+    pub fn for_session(asks: bool) -> Self {
+        Self { web_search: !asks }
     }
 
-    /// The `-c` overrides that start Codex in this posture, appended to the catalog's argv (the
-    /// last `-c` wins). Below `auto` Codex's built-in web search is disabled too: it never asks,
-    /// so it would be a fetch no person approved.
-    pub fn args(self) -> Vec<String> {
-        let mut args = vec![
-            "-c".to_owned(),
-            format!("approval_policy=\"{}\"", self.approval),
-            "-c".to_owned(),
-            format!("sandbox_mode=\"{}\"", self.sandbox),
-        ];
-        if self.approval != "never" {
-            args.extend(["-c".to_owned(), "web_search=\"disabled\"".to_owned()]);
-        }
-        args
+    /// The top-level `config.toml` setting this posture adds, if any. With search on, Codex's own
+    /// default stands.
+    pub fn config(self) -> Option<&'static str> {
+        (!self.web_search).then_some("web_search = \"disabled\"\n")
     }
 
-    /// The text a session records for the sandbox started in this posture, so a later turn in a
-    /// mode with another posture knows the harness must be restarted on it.
+    /// The same setting as the env var `codex-acp` reads its Codex config from (`CODEX_CONFIG`, a
+    /// JSON object it merges into every session's config), for a Codex started by command, where
+    /// no `config.toml` is written for it. `None` with search on, as [`Self::config`].
+    pub fn config_env(self) -> Option<(String, String)> {
+        (!self.web_search).then(|| {
+            let config = serde_json::json!({ "web_search": "disabled" });
+            ("CODEX_CONFIG".to_owned(), config.to_string())
+        })
+    }
+
+    /// The text a session records for the sandbox started in this posture, so a later turn that
+    /// needs the other posture knows the harness must be restarted on it.
     pub fn key(self) -> String {
-        format!("codex:{}:{}", self.sandbox, self.approval)
+        let search = if self.web_search { "on" } else { "off" };
+        format!("codex:web-search-{search}")
     }
 }
 
@@ -260,23 +231,27 @@ pub fn opencode_hitl_env() -> std::collections::HashMap<String, String> {
 /// (the `nasiko` provider for OpenCode and for Codex, pure env for Claude
 /// Code), so there is nothing to inject for routing.
 ///
-/// The one thing that cannot live in the image is the HITL permission flip:
-/// `hitl_enabled` is a per-agent toggle (the same image is deployed with HITL on
-/// or off), and OpenCode's permissions default to `"allow"` — it acts silently
-/// and never sends `session/request_permission`. So when HITL is on the server
-/// forces them to `"ask"` via `OPENCODE_CONFIG_CONTENT` (an inline config that
+/// What cannot live in the image is what HITL changes: `hitl_enabled` is a
+/// per-agent toggle (the same image is deployed with HITL on or off).
+/// OpenCode's permissions default to `"allow"` — it acts silently and never
+/// sends `session/request_permission` — so when HITL is on the server forces
+/// them to `"ask"` via `OPENCODE_CONFIG_CONTENT` (an inline config that
 /// *merges* over the image's `opencode.json`, leaving its baked model intact).
-/// Codex is forced to ask via command arguments (see [`derive_acp_command`]) and
-/// Claude Code asks by default, so neither needs anything here — nor does any
-/// agent when HITL is off.
+/// Codex's web search is a tool its model calls without asking, so under HITL
+/// it is turned off ([`CodexPosture::config_env`]). Codex's image and Claude
+/// Code ask by default (see [`derive_acp_command`]); with HITL off no agent
+/// needs anything here.
 pub fn routed_model_env(
     image: &str,
     hitl_enabled: bool,
 ) -> std::collections::HashMap<String, String> {
-    if hitl_enabled && classify_image(image) == Some(CodingAgentKind::OpenCode) {
-        opencode_hitl_env()
-    } else {
-        std::collections::HashMap::new()
+    match classify_image(image) {
+        Some(CodingAgentKind::OpenCode) if hitl_enabled => opencode_hitl_env(),
+        Some(CodingAgentKind::Codex) => CodexPosture::for_session(hitl_enabled)
+            .config_env()
+            .into_iter()
+            .collect(),
+        _ => std::collections::HashMap::new(),
     }
 }
 
@@ -375,11 +350,10 @@ fn coding_target(
     writable_path: Option<String>,
     hitl_enabled: bool,
 ) -> Result<CodingAgentTarget, LoadTargetError> {
-    let acp_command = derive_acp_command(&image, hitl_enabled).ok_or_else(|| {
-        LoadTargetError::UnrecognizedImage {
+    let acp_command =
+        derive_acp_command(&image).ok_or_else(|| LoadTargetError::UnrecognizedImage {
             image: image.clone(),
-        }
-    })?;
+        })?;
     Ok(CodingAgentTarget {
         name,
         image,
@@ -467,97 +441,42 @@ mod tests {
     #[test]
     fn acp_command_is_derived_from_the_image() {
         assert_eq!(
-            derive_acp_command("registry/opencode:0.1.0-acp", false).unwrap(),
+            derive_acp_command("registry/opencode:0.1.0-acp").unwrap(),
             ["opencode", "acp"]
         );
         assert_eq!(
-            derive_acp_command("claude-code:acp", false).unwrap(),
-            ["claude-code-acp"]
+            derive_acp_command("claude-code:acp").unwrap(),
+            ["claude-agent-acp"]
         );
-        assert_eq!(
-            derive_acp_command("myorg/codex:v1", false).unwrap(),
-            ["codex-acp"]
-        );
+        assert_eq!(derive_acp_command("myorg/codex:v1").unwrap(), ["codex-acp"]);
         // Unrecognized images have no command — the caller must reject them,
         // rather than being driven with a guessed adapter.
-        assert_eq!(derive_acp_command("some/mystery-agent:1", false), None);
+        assert_eq!(derive_acp_command("some/mystery-agent:1"), None);
     }
 
     #[test]
-    fn hitl_forces_codex_approval_but_leaves_others_unchanged() {
-        // Codex gains config overrides that make it ask before acting.
-        assert_eq!(
-            derive_acp_command("myorg/codex:v1", true).unwrap(),
-            [
-                "codex-acp",
-                "-c",
-                "approval_policy=\"untrusted\"",
-                "-c",
-                "sandbox_mode=\"workspace-write\"",
-                "-c",
-                "web_search=\"disabled\""
-            ]
-        );
-        // OpenCode (nudged via env) and Claude Code (asks by default) are the
-        // same with or without HITL.
-        assert_eq!(
-            derive_acp_command("opencode:0.1.0", true),
-            derive_acp_command("opencode:0.1.0", false)
-        );
-        assert_eq!(
-            derive_acp_command("claude-code:acp", true).unwrap(),
-            ["claude-code-acp"]
-        );
+    fn codex_searches_the_web_only_when_its_session_need_not_ask() {
+        let asking = CodexPosture::for_session(true);
+        assert!(!asking.web_search);
+        assert_eq!(asking.config(), Some("web_search = \"disabled\"\n"));
+        let unrestricted = CodexPosture::for_session(false);
+        assert!(unrestricted.web_search);
+        assert_eq!(unrestricted.config(), None);
     }
 
     #[test]
-    fn codex_postures_follow_the_trd_mapping() {
-        let cases = [
-            (SessionMode::Plan, "on-request", "read-only"),
-            (SessionMode::Ask, "on-request", "read-only"),
-            (SessionMode::AutoEdit, "on-request", "workspace-write"),
-            (SessionMode::Auto, "never", "workspace-write"),
-        ];
-        for (mode, approval, sandbox) in cases {
-            let posture = CodexPosture::for_mode(mode);
-            assert_eq!(
-                (posture.approval, posture.sandbox),
-                (approval, sandbox),
-                "{mode}"
-            );
-            let args = posture.args();
-            assert!(
-                args.contains(&format!("approval_policy=\"{approval}\"")),
-                "{args:?}"
-            );
-            assert!(
-                args.contains(&format!("sandbox_mode=\"{sandbox}\"")),
-                "{args:?}"
-            );
-            assert_eq!(
-                args.contains(&"web_search=\"disabled\"".to_owned()),
-                mode != SessionMode::Auto,
-                "{mode}: {args:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn codex_posture_keys_tell_every_distinct_posture_apart() {
-        let keys: std::collections::BTreeSet<String> = SessionMode::ALL
-            .iter()
-            .map(|m| CodexPosture::for_mode(*m).key())
-            .collect();
-        // plan and ask share one posture, so switching between them never restarts Codex.
-        assert_eq!(keys.len(), 3, "{keys:?}");
-        assert_eq!(
-            CodexPosture::for_mode(SessionMode::Plan).key(),
-            CodexPosture::for_mode(SessionMode::Ask).key()
+    fn codex_posture_keys_tell_the_two_postures_apart() {
+        let (asking, unrestricted) = (
+            CodexPosture::for_session(true).key(),
+            CodexPosture::for_session(false).key(),
         );
+        assert_ne!(asking, unrestricted);
+        assert_eq!(asking, "codex:web-search-off");
+        assert_eq!(unrestricted, "codex:web-search-on");
     }
 
     #[test]
-    fn routed_model_env_is_empty_unless_opencode_hitl() {
+    fn routed_model_env_is_empty_without_hitl_and_for_claude_code() {
         // The model is baked in each image now, so nothing is injected for
         // routing — with HITL off, every kind gets an empty map.
         for image in [
@@ -570,14 +489,16 @@ mod tests {
                 "{image} without HITL must inject nothing"
             );
         }
-        // Claude Code and Codex force "ask" by other means, so still nothing here
-        // even with HITL on.
-        for image in ["claude-code:acp", "myorg/codex:v1"] {
-            assert!(
-                routed_model_env(image, true).is_empty(),
-                "{image} must not get OpenCode's config var",
-            );
-        }
+        // Claude Code asks by default, so still nothing even with HITL on.
+        assert!(routed_model_env("claude-code:acp", true).is_empty());
+    }
+
+    #[test]
+    fn routed_model_env_turns_codex_web_search_off_under_hitl() {
+        let env = routed_model_env("myorg/codex:v1", true);
+        assert_eq!(env.len(), 1, "only Codex's config: {env:?}");
+        let config: serde_json::Value = serde_json::from_str(&env["CODEX_CONFIG"]).unwrap();
+        assert_eq!(config, serde_json::json!({ "web_search": "disabled" }));
     }
 
     #[test]
@@ -604,7 +525,7 @@ mod tests {
             image: "registry/opencode:v1".to_owned(),
             owner_id: Uuid::nil(),
             writable_path: None,
-            acp_command: derive_acp_command("registry/opencode:v1", false).unwrap(),
+            acp_command: derive_acp_command("registry/opencode:v1").unwrap(),
             hitl_enabled: false,
         };
         let spec = build_spec(Uuid::nil(), &target);

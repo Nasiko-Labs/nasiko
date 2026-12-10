@@ -6,7 +6,10 @@
 //!
 //! Every doubt resolves to [`PathScope::Outside`], the answer that asks: an unknown workspace, an
 //! empty list of roots, a path that climbs out of one, and a path that names no place at all
-//! (`~/x`, `$HOME/x`, see [`names_no_place`]) all count as outside.
+//! (`~/x`, `$HOME/x`, see [`names_no_place`]) all count as outside. So does a directory inside a
+//! root that the session keeps from its agent: the harness's own `HOME`, whose settings decide
+//! what the harness asks about, and the repository's `.git`, whose config and hooks name programs
+//! git runs (see [`WorkspaceRoots::set_excluding`]).
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -19,20 +22,47 @@ use nasiko_types::session_mode::PathScope;
 /// The policy is built before the shim reports the workspace, so the roots arrive later, once. A
 /// permission request that comes first sees no roots and asks. Cloning shares the cell.
 #[derive(Debug, Clone, Default)]
-pub struct WorkspaceRoots(Arc<OnceLock<Vec<PathBuf>>>);
+pub struct WorkspaceRoots(Arc<OnceLock<Roots>>);
+
+/// The roots, and the directories inside them that are not the agent's.
+#[derive(Debug)]
+struct Roots {
+    roots: Vec<PathBuf>,
+    excluded: Vec<PathBuf>,
+}
 
 impl WorkspaceRoots {
     /// Record the roots. Only the first call counts: a session has one workspace.
     pub fn set(&self, roots: Vec<PathBuf>) {
-        let roots = roots
-            .into_iter()
-            .map(|root| normalize(&root, &root))
-            .collect();
-        let _ = self.0.set(roots);
+        self.set_excluding(roots, Vec::new());
     }
 
-    fn get(&self) -> Option<&[PathBuf]> {
-        self.0.get().map(Vec::as_slice)
+    /// Record the roots, and directories inside them that count as outside all the same. Only the
+    /// first call counts.
+    pub fn set_excluding(&self, roots: Vec<PathBuf>, excluded: Vec<PathBuf>) {
+        let normalized = |paths: Vec<PathBuf>| -> Vec<PathBuf> {
+            paths
+                .into_iter()
+                .map(|path| normalize(&path, &path))
+                .collect()
+        };
+        let _ = self.0.set(Roots {
+            roots: normalized(roots),
+            excluded: normalized(excluded),
+        });
+    }
+
+    fn get(&self) -> Option<&Roots> {
+        self.0.get()
+    }
+}
+
+impl Roots {
+    /// Whether `path`, read against `base`, is under a root and under none of the exclusions.
+    fn contain(&self, path: &Path, base: &Path) -> bool {
+        let path = normalize(path, base);
+        self.roots.iter().any(|root| path.starts_with(root))
+            && !self.excluded.iter().any(|dir| path.starts_with(dir))
     }
 }
 
@@ -41,7 +71,7 @@ impl WorkspaceRoots {
 pub fn resolve_path(path: &Path, roots: &WorkspaceRoots) -> PathBuf {
     let base = roots
         .get()
-        .and_then(<[PathBuf]>::first)
+        .and_then(|roots| roots.roots.first())
         .map_or_else(|| PathBuf::from("/"), Clone::clone);
     normalize(path, &base)
 }
@@ -55,12 +85,12 @@ pub fn scope_of(paths: &[PathBuf], roots: &WorkspaceRoots) -> PathScope {
         return PathScope::Outside;
     };
     // A relative path is the agent's own shorthand for "in the workspace", i.e. under the first root.
-    let Some(base) = roots.first() else {
+    let Some(base) = roots.roots.first() else {
         return PathScope::Outside;
     };
     let all_inside = paths
         .iter()
-        .all(|path| !names_no_place(path) && is_under_a_root(path, base, roots));
+        .all(|path| !names_no_place(path) && roots.contain(path, base));
     if all_inside {
         PathScope::Within
     } else {
@@ -75,11 +105,6 @@ pub fn scope_of(paths: &[PathBuf], roots: &WorkspaceRoots) -> PathScope {
 pub fn names_no_place(path: &Path) -> bool {
     path.to_str()
         .is_some_and(|path| path.starts_with('~') || path.starts_with('$'))
-}
-
-fn is_under_a_root(path: &Path, base: &Path, roots: &[PathBuf]) -> bool {
-    let path = normalize(path, base);
-    roots.iter().any(|root| path.starts_with(root))
 }
 
 /// `path` made absolute against `base` with `.` and `..` resolved, without touching a filesystem.
@@ -225,6 +250,35 @@ mod tests {
         // One such path makes the whole call outside.
         assert_eq!(
             scope(&["/workspace/a.rs", "~/.bashrc"], &roots),
+            PathScope::Outside
+        );
+    }
+
+    #[test]
+    fn an_excluded_directory_inside_a_root_and_everything_in_it_is_outside() {
+        let roots = WorkspaceRoots::default();
+        roots.set_excluding(
+            vec![PathBuf::from("/workspace"), PathBuf::from("/scratch/s-1")],
+            vec![PathBuf::from("/workspace/home/")],
+        );
+        for path in [
+            "/workspace/home",
+            "/workspace/home/.codex/config.toml",
+            "home/.claude/settings.json",
+            "./home",
+            "/workspace/src/../home/.bashrc",
+        ] {
+            assert_eq!(scope(&[path], &roots), PathScope::Outside, "{path}");
+        }
+        for path in [
+            "/workspace/homework/a",
+            "/workspace/src/home/a",
+            "/scratch/s-1/home",
+        ] {
+            assert_eq!(scope(&[path], &roots), PathScope::Within, "{path}");
+        }
+        assert_eq!(
+            scope(&["/workspace/a.rs", "/workspace/home/.profile"], &roots),
             PathScope::Outside
         );
     }

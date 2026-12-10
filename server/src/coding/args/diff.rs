@@ -1,7 +1,10 @@
 //! Diffs: from two texts, from a unified or git patch, and from the `*** Begin Patch` format
 //! Codex and OpenCode use.
 
-use super::{AcpDiff, ExactReason, FileDiff, FileOp, Hunk, HunkLine, LineKind, Snippet, TEXT_CAP};
+use super::{
+    AcpDiff, DeclaredChange, ExactReason, FileDiff, FileOp, Hunk, HunkLine, LineKind, Location,
+    Snippet, TEXT_CAP,
+};
 
 /// Unchanged lines kept around each change.
 const CONTEXT: usize = 3;
@@ -89,21 +92,74 @@ const DELETED_MARKER: &str = "[file deleted]";
 /// fact the whole file reads back as the same change.
 ///
 /// Diffs of one path are one file with a hunk each (Codex's per-hunk updates). One that removes
-/// everything is a delete when the agent says so, by Codex's marker or by the call's `kind`.
+/// everything is a delete when the agent says so: by Codex's marker, by the call's `kind`, or by
+/// what it declares of the diff ([`DeclaredChange`]).
 pub(super) fn from_acp_diffs(diffs: &[AcpDiff], call_kind: &str) -> Vec<FileDiff> {
+    from_declared_diffs(diffs, call_kind, &[], &[])
+}
+
+/// [`from_acp_diffs`], read with what the agent declares of each diff and the files the call
+/// starts from (its `locations`). An agent that declares its diffs (Codex) names a moved file in
+/// its diff only where it ends up: an update whose path no location names is the move of a file a
+/// location names and no diff does, paired in the order both are given when they are as many.
+/// Otherwise it stays a change to the file it names.
+pub(super) fn from_declared_diffs(
+    diffs: &[AcpDiff],
+    call_kind: &str,
+    declared: &[DeclaredChange],
+    locations: &[Location],
+) -> Vec<FileDiff> {
+    let declares = |path: &str, op: FileOp| declared.iter().any(|d| d.path == path && d.op == op);
     let mut files: Vec<FileDiff> = Vec::new();
     for diff in diffs {
         match diff.old_text.as_deref() {
             None => files.push(written(&diff.path, &diff.new_text)),
             Some(old)
-                if diff.new_text.is_empty() && (old == DELETED_MARKER || call_kind == "delete") =>
+                if diff.new_text.is_empty()
+                    && (old == DELETED_MARKER
+                        || call_kind == "delete"
+                        || declares(&diff.path, FileOp::Delete)) =>
             {
                 files.push(deleted(&diff.path, old));
             }
             Some(old) => add_snippet(&mut files, &diff.path, old, &diff.new_text),
         }
     }
+    pair_moves(&mut files, |path| declares(path, FileOp::Modify), locations);
     files
+}
+
+/// Turn each declared update that lands where no location names into the move of a file a location
+/// names and no diff does, one to one in order; nothing when the two are not as many.
+fn pair_moves(
+    files: &mut [FileDiff],
+    declared_update: impl Fn(&str) -> bool,
+    locations: &[Location],
+) {
+    let mut sources: Vec<&str> = Vec::new();
+    for location in locations {
+        let path = location.path.as_str();
+        if !files.iter().any(|f| f.path == path) && !sources.contains(&path) {
+            sources.push(path);
+        }
+    }
+    let ends: Vec<usize> = files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.op == FileOp::Modify
+                && declared_update(&f.path)
+                && !locations.iter().any(|l| l.path == f.path)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if sources.is_empty() || sources.len() != ends.len() {
+        return;
+    }
+    for (source, end) in sources.into_iter().zip(ends) {
+        files[end].op = FileOp::Move;
+        files[end].old_path = Some(source.to_owned());
+    }
 }
 
 /// One side of a snippet hunk: its lines without those of kind `skip`, so `Add` gives the old text

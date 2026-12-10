@@ -13,7 +13,9 @@ use crate::state::AppState;
 
 pub mod approval_guard;
 pub mod args;
+pub(crate) mod carried_cards;
 pub mod client_methods;
+pub mod commands;
 #[cfg(test)]
 mod diff_surfaces_tests;
 pub mod entry;
@@ -21,6 +23,8 @@ mod event_mask;
 pub mod events;
 mod facts_pool;
 pub mod files;
+#[cfg(test)]
+pub(crate) mod forced_end_tests;
 pub mod lifecycle;
 pub mod mcp_facts;
 #[cfg(test)]
@@ -31,10 +35,15 @@ pub mod modes;
 pub mod permission;
 pub mod proxy;
 pub mod questions;
+pub(crate) mod reply;
 pub mod revocation;
 pub mod sse;
+mod steering;
 #[cfg(test)]
 mod stream_workspace_tests;
+#[cfg(test)]
+mod subagent_stream_tests;
+pub mod subagents;
 pub mod turn;
 mod workspace_pool;
 

@@ -3,8 +3,9 @@
 //!
 //! The server uses them to show a tool call's change exactly: it reads the file an edit names to
 //! give the edit real line numbers and a base hash, and takes git's diff of what an edit touched
-//! when the agent sent no diff of its own (TECH-2026-019 §7, §8). Neither writes anything: git
-//! runs without optional locks, so it never takes the index lock from the harness.
+//! when the agent sent no diff of its own (TECH-2026-019 §7, §8). The Files panel reads a file
+//! here too, with its [`version`] to edit it against. Neither writes anything: git runs without
+//! optional locks, so it never takes the index lock from the harness.
 //!
 //! Every path is confined to the workspace, or to the session's scratch folder for an absolute
 //! path under it ([`confine_any`]): an absolute path must lie under one of them, `..` is refused,
@@ -29,6 +30,7 @@ use tokio::process::Command;
 
 use crate::reaper::OwnChild;
 use crate::server::{Relay, authorized};
+use crate::version;
 
 /// Largest file `/control/file` returns, in bytes.
 const FILE_CAP: u64 = 1024 * 1024;
@@ -61,10 +63,18 @@ struct FileRequest {
 #[derive(Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 enum FileState {
-    Text { text: String },
+    /// `version`: the text's [`crate::version`], for an edit made against it.
+    Text {
+        text: String,
+        version: String,
+    },
     Missing,
-    Binary { size: u64 },
-    TooLarge { size: u64 },
+    Binary {
+        size: u64,
+    },
+    TooLarge {
+        size: u64,
+    },
 }
 
 /// `POST /control/file {path}`: the file's text, or why there is none.
@@ -100,7 +110,10 @@ async fn read_text(path: &Path) -> std::io::Result<FileState> {
     let bytes = tokio::fs::read(path).await?;
     let size = bytes.len() as u64;
     Ok(match String::from_utf8(bytes) {
-        Ok(text) => FileState::Text { text },
+        Ok(text) => FileState::Text {
+            version: version::of_bytes(text.as_bytes()),
+            text,
+        },
         Err(_) => FileState::Binary { size },
     })
 }
@@ -467,7 +480,8 @@ mod tests {
         assert_eq!(
             read_text(&mount.join("a.rs")).await.unwrap(),
             FileState::Text {
-                text: "fn main() {}\n".into()
+                text: "fn main() {}\n".into(),
+                version: version::of_bytes(b"fn main() {}\n"),
             }
         );
         assert_eq!(
@@ -478,6 +492,25 @@ mod tests {
             read_text(&mount.join("b.bin")).await.unwrap(),
             FileState::Binary { size: 3 }
         );
+    }
+
+    /// The version follows the content: rewriting the same bytes keeps it, an edit changes it.
+    #[tokio::test]
+    async fn a_texts_version_holds_for_the_same_content_and_changes_with_an_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+        let version_now = || async {
+            match read_text(&path).await.unwrap() {
+                FileState::Text { version, .. } => version,
+                other => panic!("text, not {other:?}"),
+            }
+        };
+        std::fs::write(&path, "one\n").unwrap();
+        let first = version_now().await;
+        std::fs::write(&path, "one\n").unwrap();
+        assert_eq!(version_now().await, first, "same bytes, same version");
+        std::fs::write(&path, "two\n").unwrap();
+        assert_ne!(version_now().await, first, "an edit changes it");
     }
 
     #[tokio::test]

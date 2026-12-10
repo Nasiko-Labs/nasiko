@@ -5,21 +5,28 @@
  * `create_session`, `get_session`, `suspend_session`, `delete_session`): `{data}` envelopes (the list's with `has_more`
  * and an opaque `next_cursor`), `{error, code}` refusals, Axum's plain-text 422 for a body without `harness`, and the
  * auth middleware's 401 when signed out. A session's `title` is its chat's (the first message renames it), its
- * `last_turn_at` stamped as a turn starts, and every view carries `created_at` (the list sorts by
- * `COALESCE(last_turn_at, created_at)`).
+ * `last_turn_at` stamped as a turn starts and again as it ends (the server stamps it as the turn's lease is released,
+ * coding/lifecycle.rs `release_turn`), and every view carries `created_at` (the list sorts by
+ * `COALESCE(last_turn_at, created_at)`). A turn's end also records how it ended (`last_turn_state`: `completed`,
+ * `failed`, `canceled`) and, as the harness sends its slash commands during its first turn, `available_commands`
+ * (`MOCK_COMMANDS`; empty until then).
  *
  * Suspend parks a running (or starting) sandbox (`204`), answers `202` `{data: {status: "suspending"}}` while one is
  * going to sleep and `409 session_busy` while a turn runs; with nothing to suspend it is a `204`. Delete removes the
  * session with its chat (`204`), `409 session_busy` while a turn runs or it is going to sleep; the chat mock's
  * `DELETE /api/chat/sessions/{id}` of a coding session is the same delete (sessions/delete.rs), through the handle.
+ * `POST /api/sessions/{id}/wake` starts a parked sandbox (`202`, running at once; `setSlowWake` leaves it `starting`),
+ * answers a running one `200` and a starting or stopping one `409 session_busy`; the Files panel's routes on the
+ * session's workspace are `codingFiles.ts`'s.
  *
  * The catalog is `harness_catalog` as migration 0081 seeds it, ordered by id (`list_enabled`). An open runs the server's
  * checks in its order (repo, harness, sessions switched on, ready, the user's harness agent's name), then creates the
  * caller's harness agent once per harness in the agents mock (sessions/own_agent.rs `ensure`: `harness-<id>`,
  * "<Name> sessions", parked, private, `workload_kind: harness`) and the session's chat row in the chat mock, and answers
  * 201 `starting`. A `mode` is checked before the agent is created, as the server's `open_mode` does (sessionModes.ts
- * `openModeRefusal`: `400 unknown_mode`, `403 mode_above_ceiling` for `auto` on an agent with no cap, `409
- * agent_modes_unknown` for an agent's own mode), and stored as the session's `desired_mode`. OSS admits every session,
+ * `openMode`: `400 unknown_mode`, `400 unknown_agent_mode` for an id the harness has no mode with, `400
+ * mode_unsupported_harness` for a level it has no mode at), and stored as the session's `desired_mode` (a harness mode
+ * as `agent:<id>`). Each catalog entry lists its harness's modes (`catalogModes`). OSS admits every session,
  * so there is no `402` here (an edition's refusal; tests answer one with `server.use`).
  *
  * `?mock=coding-off` (`HARNESS_SESSIONS_ENABLED` off) and `coding-not-ready` (no `AGENT_JWT_SECRET` or sandbox provider)
@@ -34,7 +41,8 @@ import { http, HttpResponse, type HttpHandler } from 'msw'
 import type { CodingSession } from '@nasiko/features/chat/coding/types'
 import type { MockAgent } from './agents'
 import type { CodingChatSeed } from './chatStore'
-import { openModeRefusal } from './sessionModes'
+import { codingFilesHandlers, resetCodingFilesMock } from './codingFiles'
+import { catalogModes, openMode } from './sessionModes'
 
 export interface CodingSessionsCtx {
   loggedIn(): boolean
@@ -55,16 +63,51 @@ export interface CodingSessionsCtx {
   hasVariant(v: string): boolean
   /** Under `coding-session`, seeds the chats (and with them `seedCodingSession`), so a session read first finds it. */
   ensureSeed?(): void
-  /** Starts a coding turn nobody reads (chatStore.ts `chatMockStartCodingTurn`): `coding-turn-running`'s. */
-  startTurn?(sessionId: string, text: string): void
+  /**
+   * Starts a coding turn nobody reads (chatStore.ts `chatMockStartCodingTurn`): `coding-turn-running`'s, and
+   * `coding-agents-working`'s (`scenario` `coding-background`, whose subagents work on after it).
+   */
+  startTurn?(sessionId: string, text: string, scenario?: 'coding-background'): void
+  /** Asks a subagent of the session's background phase to stop (chatStore.ts `chatMockStopSubagent`). */
+  stopSubagent?(
+    sessionId: string,
+    subagentId: string,
+  ): 'asked' | 'not_found' | 'not_running' | 'unreachable'
+  /** One of the session's subagents as its newest saved reply keeps it (chatStore.ts `chatMockSubagent`). */
+  subagent?(sessionId: string, subagentId: string): Record<string, unknown> | null
+  /** The session's running turn takes a message (chatStore.ts `chatMockSteer`); null when none runs. */
+  steer?(sessionId: string, text: string): { message_id: string; turn_task_id: string } | null
 }
 
-/** `harness_catalog` (oss/migrations/0081_harness_sessions.sql), enabled rows by id. */
+/** `harness_catalog` (oss/migrations/0081_harness_sessions.sql), enabled rows by id, each with its own modes. */
 export const MOCK_HARNESSES = [
   { id: 'claude-code', name: 'Claude Code' },
   { id: 'codex', name: 'Codex' },
   { id: 'opencode', name: 'OpenCode' },
-].map((h) => ({ ...h, image: `nasiko/harness-${h.id}:latest`, protocol_version: 1, enabled: true }))
+].map((h) => ({
+  ...h,
+  image: `nasiko/harness-${h.id}:latest`,
+  protocol_version: 1,
+  enabled: true,
+  modes: catalogModes(h.id),
+}))
+
+/**
+ * The slash commands a mock harness lists (ACP `available_commands_update`), once its session's first turn has run: one
+ * with a hint (what to type after it).
+ */
+export const MOCK_COMMANDS = [
+  { name: 'compact', description: 'Summarize the conversation to free up context', hint: null },
+  { name: 'init', description: 'Write an AGENTS.md with notes about this repository', hint: null },
+  {
+    name: 'review',
+    description: 'Review the changes in the working tree',
+    hint: 'what to focus on',
+  },
+]
+
+/** How a turn ended, as the server records it (`last_turn_state`, coding/lifecycle.rs `TurnOutcome`). */
+export type TurnOutcome = 'completed' | 'failed' | 'canceled'
 
 /** `GIT_CLONE_ALLOWED_HOSTS`' default (oss/config). */
 const ALLOWED_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org']
@@ -93,10 +136,17 @@ let counter = 0
 let seeded = false
 /** The mock's clock (the handlers' `ctx.now`), for `last_turn_at`. */
 let clock: () => number = () => Date.now()
+/** `POST /api/sessions/{id}/wake` leaves the sandbox `starting` (a test then moves it on) instead of running at once. */
+let slowWake = false
+/** The harness the seeded session runs (tests: `setSeedHarness`). */
+let seedHarness = 'codex'
 export const resetCodingSessionsMock = () => {
   sessions = new Map()
   counter = 0
   seeded = false
+  slowWake = false
+  seedHarness = 'codex'
+  resetCodingFilesMock()
 }
 
 /** A session as the server answers it: its view, titled with its chat's title, with when it was opened. */
@@ -104,6 +154,7 @@ const viewOf = (s: MockCodingSession): CodingSession => ({
   ...s.view,
   title: s.chat.title(),
   created_at: new Date(s.createdAt).toISOString(),
+  background: s.view.background ?? null,
 })
 
 /** A turn holds the session, or a suspend does (`delete_idle`'s test, sessions/delete.rs `holds_a_turn`). */
@@ -154,11 +205,16 @@ export const SEEDED_CODING_TURN = {
  * The chat mock calls it as it seeds its chats (`ChatMockContext.seedCoding`).
  */
 export function seedCodingSession(ctx: CodingSessionsCtx) {
-  if (seeded || (!ctx.hasVariant('coding-session') && !ctx.hasVariant('coding-turn-running')))
+  if (
+    seeded ||
+    (!ctx.hasVariant('coding-session') &&
+      !ctx.hasVariant('coding-turn-running') &&
+      !ctx.hasVariant('coding-agents-working'))
+  )
     return
   seeded = true
   clock = () => ctx.now()
-  const harness = MOCK_HARNESSES.find((h) => h.id === 'codex')
+  const harness = MOCK_HARNESSES.find((h) => h.id === seedHarness)
   const agent = harness && ownHarnessAgent(ctx, harness)
   if (!harness || !agent) return
   const at = ctx.now() - 2 * 3_600_000
@@ -174,6 +230,8 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
     workspace_repo: SEEDED_CODING_REPO,
     desired_mode: null,
     running_turn_id: null,
+    available_commands: MOCK_COMMANDS,
+    last_turn_state: 'completed',
   }
   const chat = ctx.openChat({
     sessionId: SEEDED_CODING_SESSION,
@@ -190,7 +248,13 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
   // A second turn, running as the page loads (another tab's, or this page's before a reload).
   if (ctx.hasVariant('coding-turn-running'))
     ctx.startTurn?.(SEEDED_CODING_SESSION, RUNNING_TURN_TEXT)
+  // A second turn that answered at once, its two subagents working on in its background phase as the page loads.
+  else if (ctx.hasVariant('coding-agents-working'))
+    ctx.startTurn?.(SEEDED_CODING_SESSION, BACKGROUND_TURN_TEXT, 'coding-background')
 }
+
+/** `coding-agents-working`'s message. */
+export const BACKGROUND_TURN_TEXT = 'Map the API routes and write the archived_at migration'
 
 /** `coding-turn-running`'s message. */
 export const RUNNING_TURN_TEXT = 'Now add a test for the leap-year case'
@@ -210,6 +274,20 @@ export const codingSessionsMockState = () => ({
     if (!s) throw new Error(`no mock coding session ${sessionId}`)
     s.view = { ...s.view, running_turn_id: taskId }
   },
+  /** Wake answers `202` with the sandbox `starting` and leaves it there (`setRuntimeState` moves it on). */
+  setSlowWake: (slow: boolean) => {
+    slowWake = slow
+  },
+  /** The seeded session runs this harness instead of Codex; before the page first reads the chats. */
+  setSeedHarness: (id: string) => {
+    seedHarness = id
+  },
+  /** A turn on the session ended `outcome`, `at` (ms; the mock clock's now by default): what its end records. */
+  endTurn: (sessionId: string, outcome: TurnOutcome, at?: number) => {
+    const s = sessions.get(sessionId)
+    if (!s) throw new Error(`no mock coding session ${sessionId}`)
+    s.view = turnEnded(s.view, outcome, at ?? clock())
+  },
 })
 
 /** What the chat mock's dispatch moves on a session as a turn runs (handlers.ts wires it as `codingSession`). */
@@ -218,8 +296,14 @@ export interface CodingSessionHandle {
   readonly runtimeState: string
   /** The session's sandbox state; its chat row follows. */
   setRuntimeState(state: string): void
-  /** `running_turn_id`: the task of the turn running now, null once it ended; a turn starting stamps `last_turn_at`. */
-  setRunningTurn(taskId: string | null): void
+  /**
+   * `running_turn_id`: the task of the turn running now, null once it ended (`outcome` says how; `completed` unless
+   * given). A turn starting stamps `last_turn_at`, and so does its end, which also records the outcome and the
+   * harness's commands.
+   */
+  setRunningTurn(taskId: string | null, outcome?: TurnOutcome): void
+  /** The background phase running now (`background`, from the `bg:` lease and the launching reply), or none. */
+  setBackground(background: CodingSession['background']): void
   /** A turn or a suspend holds the session: it can't be deleted. */
   readonly busy: boolean
   /** Deletes the session with its chat (the chat mock's delete of a coding session's chat). */
@@ -238,12 +322,17 @@ export function codingSessionHandle(sessionId: string): CodingSessionHandle | nu
       s.view = { ...s.view, runtime_state: state }
       s.chat.setRuntimeState(state)
     },
-    setRunningTurn: (taskId) => {
+    setRunningTurn: (taskId, outcome = 'completed') => {
+      const ending = !taskId && s.view.running_turn_id !== null
       s.view = {
         ...s.view,
         running_turn_id: taskId,
         ...(taskId ? { last_turn_at: new Date(clock()).toISOString() } : {}),
       }
+      if (ending) s.view = turnEnded(s.view, outcome, clock())
+    },
+    setBackground: (background) => {
+      s.view = { ...s.view, background }
     },
     get busy() {
       return holdsATurn(s)
@@ -251,6 +340,15 @@ export function codingSessionHandle(sessionId: string): CodingSessionHandle | nu
     remove: () => removeSession(s),
   }
 }
+
+/** What a turn's end writes on its session: when, how, and the commands its harness listed by then. */
+const turnEnded = (view: CodingSession, outcome: TurnOutcome, at: number): CodingSession => ({
+  ...view,
+  running_turn_id: null,
+  last_turn_at: new Date(at).toISOString(),
+  last_turn_state: outcome,
+  available_commands: MOCK_COMMANDS,
+})
 
 const pad = (n: number) => String(n).padStart(12, '0')
 
@@ -343,6 +441,41 @@ function ownHarnessAgent(
   return agent
 }
 
+/** `KeptSubagent.tool_calls[].status` as a transcript's call status (`sessions/transcript/entries.rs` `ToolStatus`). */
+const TRANSCRIPT_STATUS: Record<string, string> = {
+  succeeded: 'completed',
+  failed: 'failed',
+  timed_out: 'failed',
+  denied: 'failed',
+  cancelled: 'failed',
+}
+
+/**
+ * A subagent's transcript as the server reads it from the harness's own files (`sessions/transcript/`): its task, the
+ * calls it made with their input and what came back, and its report. Built from what the chat mock saved of it.
+ */
+function transcriptOf(sub: Record<string, unknown>) {
+  const calls = Array.isArray(sub.tool_calls) ? (sub.tool_calls as Record<string, unknown>[]) : []
+  const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v : undefined)
+  return [
+    ...(text(sub.prompt) ? [{ role: 'user', text: sub.prompt }] : []),
+    ...(calls.length
+      ? [
+          {
+            role: 'assistant',
+            tool_calls: calls.map((c) => ({
+              name: String(c.kind ?? 'tool'),
+              input_summary: JSON.stringify({ description: c.name }),
+              ...(c.status === 'succeeded' ? { output_summary: 'ok' } : {}),
+              status: TRANSCRIPT_STATUS[String(c.status)] ?? 'pending',
+            })),
+          },
+        ]
+      : []),
+    ...(text(sub.report) ? [{ role: 'assistant', text: sub.report }] : []),
+  ]
+}
+
 export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
   /** The caller's own session by id; someone else's, or none, is undefined (a 404, `owned_session`). */
   const owned = (id: unknown) => {
@@ -395,9 +528,10 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
       if (notReady())
         return refusal(503, 'harness_not_ready', 'coding sessions are not set up on this server')
       // `open_mode`: before anything is written, so a refused mode creates neither the agent nor a session.
-      const mode = typeof b.mode === 'string' ? b.mode : null
-      const modeRefused = mode === null ? null : openModeRefusal(harness.id, mode)
-      if (modeRefused) return refusal(modeRefused.status, modeRefused.code, modeRefused.message)
+      const picked = typeof b.mode === 'string' ? openMode(harness.id, b.mode) : null
+      if (picked && 'refusal' in picked)
+        return refusal(picked.refusal.status, picked.refusal.code, picked.refusal.message)
+      const mode = picked ? picked.stored : null
       const agent = ownHarnessAgent(ctx, harness)
       if (!agent)
         return refusal(
@@ -417,6 +551,8 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
         workspace_repo: repo,
         desired_mode: mode,
         running_turn_id: null,
+        available_commands: [],
+        last_turn_state: null,
       }
       const chat = ctx.openChat({
         sessionId,
@@ -495,6 +631,118 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
         s.chat.setRuntimeState('parked')
       }
       return new HttpResponse(null, { status: 204 })
+    }),
+    // `wake_session`: a running sandbox is answered as is (200); one starting (a lease holds it) or going to sleep is
+    // `409 session_busy` with its state; a parked one is started (`202`, running at once unless `setSlowWake`).
+    http.post('/api/sessions/:id/wake', ({ params }) => {
+      if (!ctx.loggedIn()) return ctx.unauthorized()
+      ctx.ensureSeed?.()
+      const s = owned(params.id)
+      if (!s) return notFound()
+      if (off())
+        return refusal(
+          403,
+          'harness_sessions_disabled',
+          'coding sessions are not enabled on this server',
+        )
+      const state = s.view.runtime_state
+      if (state === 'running') return HttpResponse.json({ data: viewOf(s) })
+      if (state === 'stopping' || state === 'starting' || s.view.running_turn_id !== null)
+        return HttpResponse.json(
+          { error: 'the session is busy', code: 'session_busy', runtime_state: state },
+          { status: 409 },
+        )
+      const next = slowWake ? 'starting' : 'running'
+      s.view = { ...s.view, runtime_state: next, suspended_at: null }
+      s.chat.setRuntimeState(next)
+      return HttpResponse.json({ data: viewOf(s) }, { status: 202 })
+    }),
+    ...codingFilesHandlers({
+      loggedIn: () => ctx.loggedIn(),
+      unauthorized: () => ctx.unauthorized(),
+      now: () => ctx.now(),
+      session: (id) => {
+        ctx.ensureSeed?.()
+        const s = owned(id)
+        return s
+          ? { runtimeState: () => s.view.runtime_state, repo: s.view.workspace_repo }
+          : undefined
+      },
+    }),
+    // `POST …/subagents/{id}/stop`: the holder of the session's background phase asks that subagent to stop: `202
+    // {data: {subagent_id, state: "stopping"}}`.
+    http.post('/api/sessions/:id/subagents/:subagentId/stop', ({ params }) => {
+      if (!ctx.loggedIn()) return ctx.unauthorized()
+      ctx.ensureSeed?.()
+      const s = owned(params.id)
+      if (!s) return notFound()
+      const said = ctx.stopSubagent?.(s.view.session_id, String(params.subagentId)) ?? 'not_found'
+      if (said === 'not_found')
+        return refusal(404, 'subagent_not_found', 'no subagent of this session has that id')
+      if (said === 'not_running')
+        return refusal(409, 'subagent_not_running', 'that subagent is not at work')
+      if (said === 'unreachable')
+        return refusal(
+          409,
+          'subagent_unreachable',
+          "that subagent is recorded at work, but nothing follows it until the session's next turn",
+        )
+      return HttpResponse.json(
+        { data: { subagent_id: String(params.subagentId), state: 'stopping' } },
+        { status: 202 },
+      )
+    }),
+    // `POST …/steer {text}` (design note "Steering a running turn"): Claude Code and Codex fold a message into the
+    // running turn, `202 {data: {message_id, turn_task_id}}`; OpenCode can't, and with no turn running it's a new message.
+    http.post('/api/sessions/:id/steer', async ({ params, request }) => {
+      if (!ctx.loggedIn()) return ctx.unauthorized()
+      const s = owned(params.id)
+      if (!s) return notFound()
+      const { text } = (await request.json()) as { text: string }
+      if (s.view.harness === 'opencode')
+        return refusal(409, 'steering_unsupported', 'this harness cannot take a message mid-turn')
+      const steered = ctx.steer?.(s.view.session_id, text)
+      return steered
+        ? HttpResponse.json({ data: steered }, { status: 202 })
+        : refusal(409, 'turn_not_running', 'no turn is running in this session')
+    }),
+    // `GET …/subagents/{id}/transcript` (sessions/routes/transcript.rs): never wakes the sandbox.
+    http.get('/api/sessions/:id/subagents/:subagentId/transcript', ({ params }) => {
+      if (!ctx.loggedIn()) return ctx.unauthorized()
+      ctx.ensureSeed?.()
+      const s = owned(params.id)
+      if (!s) return notFound()
+      if (s.view.harness === 'opencode')
+        return refusal(
+          404,
+          'transcript_unavailable',
+          "this session's harness keeps no subagent transcript that can be read",
+        )
+      if (s.view.runtime_state !== 'running')
+        return HttpResponse.json(
+          {
+            error: 'the session is not running',
+            code: 'sandbox_not_running',
+            runtime_state: s.view.runtime_state,
+          },
+          { status: 409 },
+        )
+      const subagentId = String(params.subagentId)
+      const sub = ctx.subagent?.(s.view.session_id, subagentId)
+      if (!sub)
+        return refusal(
+          404,
+          'transcript_not_found',
+          "the session's sandbox holds no transcript of that subagent",
+        )
+      return HttpResponse.json({
+        data: {
+          harness: s.view.harness,
+          subagent_id: subagentId,
+          entries: transcriptOf(sub),
+          truncated: false,
+        },
+      })
     }),
     // `delete_session`: never while a turn (or a suspend) holds the session; otherwise the session and its chat go.
     http.delete('/api/sessions/:id', ({ params }) => {

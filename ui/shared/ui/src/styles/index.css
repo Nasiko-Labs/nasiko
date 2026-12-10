@@ -555,6 +555,19 @@
       filter: blur(8px);
     }
   }
+  /* A running coding turn's activity row: a lighter band sweeps across the label's text, left to right. The label
+     draws its text through a three-wide gradient (`--muted-foreground`, a `--foreground` band in the middle, as
+     `bg-clip-text`); at rest (position 0, also under reduced motion) the band sits off the right edge, so the text is
+     plain. After T3 Code's live activity shine (MIT, Copyright (c) 2026 T3 Tools Inc.), rebuilt as a gradient sweep. */
+  --animate-shimmer: shimmer 2.2s linear infinite;
+  @keyframes shimmer {
+    from {
+      background-position: 100% 0;
+    }
+    to {
+      background-position: 0% 0;
+    }
+  }
 }
 
 /* shadcn's base: every border defaults to the hairline token. Tailwind 4 otherwise draws a bare

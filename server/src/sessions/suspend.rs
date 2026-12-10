@@ -9,7 +9,9 @@
 //! Every settled suspend, whichever path claimed it, ends the same way: the questions the session
 //! left open are closed ([`close_questions_left_open`]), since the harness that asked them has
 //! stopped. A turn closes its own when it ends, so these are the ones a crashed turn left behind;
-//! without this they would stay open, showing a person a question nothing can act on.
+//! without this they would stay open, showing a person a question nothing can act on. The
+//! subagents recorded at work in that harness are written lost for the same reason
+//! ([`lose_subagents_left`]).
 
 use nasiko_runtime::{RuntimeError, SandboxHandle, SandboxState};
 
@@ -124,6 +126,7 @@ impl<'a> Suspend<'a> {
                 let settled = self.store.settle_suspended(id, claim_fence).await?;
                 if settled {
                     close_questions_left_open(self.state, self.session).await;
+                    lose_subagents_left(self.state, self.session).await;
                 }
                 Ok(settled)
             }
@@ -153,8 +156,20 @@ pub(super) async fn settle_gone(
     let cleared = store.settle_cleared(id, claim_fence).await?;
     if cleared {
         close_questions_left_open(state, session).await;
+        lose_subagents_left(state, session).await;
     }
     Ok(cleared)
+}
+
+/// The suspend stopped the harness process the session was last recorded as held by: the
+/// subagents its launching replies recorded at work there are gone with it, and a background
+/// phase given up there without an end (its replica stopped or died) ended `stopped`
+/// (`background::recovery::lose_in_process`), so nothing shows them working.
+async fn lose_subagents_left(state: &AppState, session: &SessionRow) {
+    if let Some(process) = super::process::recorded_process(session) {
+        super::background::recovery::lose_in_process(&state.db, &session.session_id, &process)
+            .await;
+    }
 }
 
 /// Close the questions `session` left open, asked up to when it went idle

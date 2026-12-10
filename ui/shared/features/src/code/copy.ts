@@ -49,6 +49,19 @@ export const copy = {
     state: 'State:',
     lastActive: 'Last active:',
   },
+  /** A session's status in the list and the rail (`logic.ts` `sessionStatus`), and what it means, as its tooltip. */
+  status: {
+    approval: 'Needs approval',
+    working: 'Working',
+    failed: 'Failed',
+    finished: 'Finished',
+  },
+  statusHint: {
+    approval: 'Waiting for you to approve a step',
+    working: 'A turn is running',
+    failed: 'Its last turn failed since you last opened it',
+    finished: 'A turn finished since you last opened it',
+  },
   /** The workspace's rail (`components/SessionRail.tsx`). */
   rail: {
     label: 'Coding sessions',

@@ -191,7 +191,7 @@ async fn run_checks(db_url: &str) -> Result<(), String> {
     let expected = vec![
         (
             "claude-code".to_string(),
-            vec!["claude-code-acp".to_string()],
+            vec!["claude-agent-acp".to_string()],
         ),
         ("codex".to_string(), vec!["codex-acp".to_string()]),
         (

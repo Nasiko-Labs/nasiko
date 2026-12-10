@@ -43,6 +43,9 @@ pub struct TerminalSpec {
     pub cwd: Option<String>,
     /// Output kept, in bytes, cut from the front; `None` takes the sandbox's default.
     pub output_byte_limit: Option<u64>,
+    /// The agent's request that asks for it (its JSON-RPC id), so the same request handed over
+    /// again starts one command; `None` when it is not known.
+    pub once_key: Option<String>,
 }
 
 /// How a command ended: an exit code, or the signal that stopped it.
@@ -79,4 +82,10 @@ pub trait SessionCommands: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<TerminalExit>, String>>;
     fn kill_terminal<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>>;
     fn release_terminal<'a>(&'a self, id: &'a str) -> BoxFuture<'a, Result<(), String>>;
+    /// The terminal the agent's request `once_key` started here already, if any. `None` from a
+    /// workspace that cannot tell.
+    fn started_terminal<'a>(&'a self, once_key: &'a str) -> BoxFuture<'a, Option<String>> {
+        let _ = once_key;
+        Box::pin(async { None })
+    }
 }

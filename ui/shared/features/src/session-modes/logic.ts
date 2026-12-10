@@ -1,94 +1,140 @@
 /**
  * The picker's rules, pure: which row is chosen, what the trigger says, which rows can be picked and why not.
  * The server decides all of it (ceiling, selectability, what a pick runs as); this only shapes what it said.
+ *
+ * The rows are the session's harness's own modes, under the harness's names. A pick always names one by id as
+ * `agent:<id>`: a bare name is read by the server as a Nasiko level first (`auto` is a harness's mode at `auto`, not
+ * a mode of its own that happens to be named `auto`).
  */
 import { ApiError } from '@nasiko/data-access/client'
 import { copy, MODE_COPY } from './copy'
-import { SESSION_MODES, type SessionMode, type SessionModes } from './types'
+import {
+  SESSION_MODES,
+  type HarnessMode,
+  type ModeChoice,
+  type SessionMode,
+  type SessionModes,
+} from './types'
 
 const AGENT_PREFIX = 'agent:'
 
-/** What `PUT …/mode` takes for one of the agent's own modes. */
+/** What a pick sends for the harness mode `id` (`PUT …/mode`, `POST /api/chat/sessions` and `POST /api/sessions`). */
 export const agentKey = (id: string) => `${AGENT_PREFIX}${id}`
 
 export const isAgentKey = (key: string) => key.startsWith(AGENT_PREFIX)
 
+const isLevel = (value: string): value is SessionMode =>
+  (SESSION_MODES as readonly string[]).includes(value)
+
+/** The harness's modes the view lists; none on a harness without modes of its own, or from an older server. */
+export const modesOf = (modes: Pick<SessionModes, 'modes'>): readonly ModeChoice[] =>
+  modes.modes ?? []
+
+/** Whether there is anything to pick: the picker draws nothing for a view with no harness modes. */
+export const hasModes = (modes: Pick<SessionModes, 'modes'>) => modesOf(modes).length > 0
+
 /**
- * The row shown as chosen: the agent mode the user picked, else the mode Nasiko holds the session to. That is the pick
- * held under the agent's ceiling, or the session's legacy level while nothing was picked: always what is in force.
+ * The harness mode a pick names: `agent:<id>` by its id; a level name (a pick made from the CLI or over A2A) by the
+ * harness's mode at that level.
  */
-export function selectedKey(modes: SessionModes): string {
-  return modes.desired !== null && isAgentKey(modes.desired) ? modes.desired : modes.effective
+function modeOfKey(key: string, modes: readonly HarnessMode[]): HarnessMode | undefined {
+  if (isAgentKey(key)) {
+    const id = key.slice(AGENT_PREFIX.length)
+    return modes.find((m) => m.id === id)
+  }
+  return modes.find((m) => m.level === key)
 }
 
-/** The display name of a pick (`plan`…`auto`, or `agent:<id>`: the agent's own name for it, else the bare id). */
-export function nameOfKey(key: string, modes: Pick<SessionModes, 'agent_modes'>): string {
-  if (!isAgentKey(key)) return MODE_COPY[key as SessionMode]?.name ?? key
-  const id = key.slice(AGENT_PREFIX.length)
-  return modes.agent_modes.find((m) => m.id === id)?.name ?? id
+/**
+ * The row shown as chosen: the harness mode in force (`current_mode_id`: the pick, or the harness's default, held
+ * under the agent's ceiling). Null when the harness has none of its own.
+ */
+export function selectedKey(modes: SessionModes): string | null {
+  return modes.current_mode_id ? agentKey(modes.current_mode_id) : null
 }
 
-/** What the trigger says: the chosen mode's name, and `default` while the user never picked one. */
+/** The display name of a pick: the harness's name for the mode it names, else the bare id or the level's name. */
+export function nameOfKey(key: string, modes: Pick<SessionModes, 'modes'>): string {
+  const mode = modeOfKey(key, modesOf(modes))
+  if (mode) return mode.name
+  if (isAgentKey(key)) return key.slice(AGENT_PREFIX.length)
+  return isLevel(key) ? MODE_COPY[key].name : key
+}
+
+/** What the trigger says: the harness's own name for the mode in force. */
 export function triggerText(modes: SessionModes): string {
-  const name = nameOfKey(selectedKey(modes), modes)
-  return modes.desired === null ? `${name} (${copy.defaultSuffix})` : name
+  const current = modesOf(modes).find((m) => m.id === modes.current_mode_id)
+  return current?.name ?? MODE_COPY[modes.effective].name
 }
 
-export interface CanonicalRow {
-  mode: SessionMode
-  name: string
-  summary: string
-  /** The server's reason it cannot be picked; null when it can. */
-  unavailable: string | null
-  /** The mode Nasiko holds the session to before anything was picked. */
-  isDefault: boolean
-}
-
-/** The four modes in order, from the least an agent may do on its own to the most. */
-export function canonicalRows(modes: SessionModes): CanonicalRow[] {
-  return SESSION_MODES.flatMap((mode) => {
-    const choice = modes.canonical.find((c) => c.mode === mode)
-    if (!choice) return []
-    return [
-      {
-        mode,
-        name: MODE_COPY[mode].name,
-        summary: MODE_COPY[mode].summary,
-        unavailable: choice.enabled ? null : copy.unavailable(choice.reason),
-        isDefault: modes.desired === null && modes.effective === mode,
-      },
-    ]
-  })
-}
-
-export interface AgentRow {
+export interface ModeRow {
+  /** `agent:<id>`: what choosing the row sends. */
   key: string
   name: string
   description: string | null
-  /** The Nasiko mode the agent's mode is held to, by name. */
+  level: SessionMode
+  /** The level's name, for the row's "Counts as" hint. */
   countsAs: string
+  /**
+   * The harness's default, the mode a session that never picked runs in; not tagged when its own name already says so
+   * (a mode named "Default").
+   */
+  isDefault: boolean
+  /** The server's reason it cannot be picked; null when it can. */
   unavailable: string | null
 }
 
-/** The agent's own modes as it last advertised them, in its own order. */
-export function agentRows(modes: SessionModes): AgentRow[] {
-  return modes.agent_modes.map((m) => ({
+/** The harness's modes in its own order, strictest first. */
+export function modeRows(modes: SessionModes): ModeRow[] {
+  return modesOf(modes).map((m) => ({
     key: agentKey(m.id),
     name: m.name,
-    description: m.description ?? null,
-    countsAs: MODE_COPY[m.counts_as].name,
+    description: m.description || null,
+    level: m.level,
+    countsAs: MODE_COPY[m.level].name,
+    isDefault: m.default && m.name.trim().toLowerCase() !== copy.defaultTag.toLowerCase(),
     unavailable: m.selectable ? null : copy.unavailable(m.reason),
   }))
 }
 
 /**
- * The view as it will read once a pick is saved, shown while the save runs. A canonical pick runs as itself (the
- * picker only offers rows under the ceiling); an agent mode runs as the Nasiko mode it counts as.
+ * The view as it will read once a pick is saved, shown while the save runs: the picked mode in force, at its own level
+ * (the picker only offers rows the ceiling allows).
  */
 export function withPick(modes: SessionModes, key: string): SessionModes {
-  const agent = modes.agent_modes.find((m) => agentKey(m.id) === key)
-  const effective = isAgentKey(key) ? (agent?.counts_as ?? modes.effective) : (key as SessionMode)
-  return { ...modes, desired: key, effective }
+  const mode = modeOfKey(key, modesOf(modes))
+  if (!mode) return { ...modes, desired: key }
+  return { ...modes, desired: key, current_mode_id: mode.id, effective: mode.level }
+}
+
+/**
+ * What a first session on `catalog`'s harness offers before the person's harness agent for it exists (the harness
+ * catalog's `modes`): the agent that session creates has approvals off and no cap (`ModeContext::for_new_agent`), so
+ * every mode can be picked, and the harness's default is in force until one is.
+ */
+export function firstSessionModes(catalog: readonly HarnessMode[]): SessionModes {
+  const current = catalog.find((m) => m.default) ?? catalog[0]
+  return {
+    modes: catalog.map((m) => ({ ...m, selectable: true, reason: null })),
+    current_mode_id: current?.id ?? null,
+    desired: null,
+    effective: current?.level ?? 'ask',
+    ceiling: 'auto',
+    warnings: [],
+  }
+}
+
+/**
+ * The note beside the picker while a turn runs at a level other than the one in force (a pick made during the turn,
+ * which the server reads at the next one), naming both modes as the harness does; `null` when no turn runs, its level
+ * isn't known yet, or they agree.
+ */
+export function nextTurnNote(
+  modes: SessionModes,
+  runningMode: string | null | undefined,
+): string | null {
+  if (!runningMode || runningMode === modes.effective || !isLevel(runningMode)) return null
+  return copy.nextTurn(triggerText(modes), nameOfKey(runningMode, modes))
 }
 
 /** The server's notes about the mode in force (a pick held under the cap, an unreadable stored pick), each once. */

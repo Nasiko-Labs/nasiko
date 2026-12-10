@@ -1,54 +1,48 @@
 /**
  * The launcher's mode chip, in the query box beside the coding agent: what the new session runs in from its first turn
- * (`POST /api/sessions` `mode`; the session-modes section of oss/docs/HARNESS_SESSIONS.md). With the person's harness
- * agent for the picked harness already there (the agents directory or a listed session names it: `ownHarnessAgent`),
- * it is Chat's `NewSessionModePicker`, which reads the modes that agent offers (`GET /api/harness-agents/{id}/modes`).
- * Before a first session there is no agent to ask, so it is the same `ModeSelector` over what a new agent offers: Ask
- * by default, Auto held back, since the agent a first session creates has no cap set and allows at most Auto-edit
- * until an administrator raises it (sessions/modes.rs `DEFAULT_PICK_CEILING`). The server still checks the pick when
- * the session opens. Nothing is sent until the person picks (`picked` stays null).
+ * (`POST /api/sessions` `mode`, as `agent:<id>`; the session-modes section of oss/docs/HARNESS_SESSIONS.md), one of the
+ * harness's own modes. With the person's harness agent for the picked harness already there (the agents directory or a
+ * listed session names it: `ownHarnessAgent`), it is Chat's `NewSessionModePicker`, which reads the modes that agent
+ * offers (`GET /api/harness-agents/{id}/modes`). Before a first session there is no agent to ask, so it is the same
+ * `ModeSelector` over the modes the harness catalog lists for it (`firstSessionModes`): every one pickable, since the
+ * agent a first session creates has approvals off and no cap, with the harness's default chosen. The server still
+ * checks the pick when the session opens. Nothing is sent until the person picks (`picked` stays null).
  */
 import { AnnounceContext } from '@nasiko/ui/composites/announce'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
 import { announce } from '@nasiko/features/chat/announce'
-import { codingSessionRows, useCodingSessions } from '@nasiko/features/chat/coding/api'
+import {
+  codingSessionRows,
+  useCodingSessions,
+  type Harness,
+} from '@nasiko/features/chat/coding/api'
 import { ModeSelector } from '@nasiko/features/session-modes/ModeSelector'
 import { NewSessionModePicker } from '@nasiko/features/session-modes/NewSessionModePicker'
 import { copy as modeCopy } from '@nasiko/features/session-modes/copy'
-import { nameOfKey, withPick } from '@nasiko/features/session-modes/logic'
-import { SESSION_MODES, type SessionModes } from '@nasiko/features/session-modes/types'
+import {
+  firstSessionModes,
+  hasModes,
+  nameOfKey,
+  withPick,
+} from '@nasiko/features/session-modes/logic'
 import { copy } from '../copy'
 import { ownHarnessAgent } from '../logic'
 
-/** What a new harness agent offers (sessions/modes.rs: `DEFAULT_MODE` Ask, `DEFAULT_PICK_CEILING` Auto-edit). */
-const NEW_AGENT_MODES: SessionModes = {
-  desired: null,
-  effective: 'ask',
-  ceiling: 'auto_edit',
-  canonical: SESSION_MODES.map((mode) =>
-    mode === 'auto'
-      ? { mode, enabled: false, reason: 'above_ceiling' }
-      : { mode, enabled: true, reason: null },
-  ),
-  agent_modes: [],
-  current_agent_mode_id: null,
-  warnings: [],
-}
-
 export function ModePick({
-  harnessId,
+  harness,
   picked,
   onPick,
 }: {
-  harnessId: string
-  /** The person's pick for this harness; null until they pick. */
+  /** The picked harness, as the catalog lists it (`GET /api/harnesses`), with its own modes. */
+  harness: Harness
+  /** The person's pick for this harness (`agent:<id>`); null until they pick. */
   picked: string | null
   onPick(mode: string): void
 }) {
   const directory = useAgentsDirectory()
   const sessions = useCodingSessions()
-  const agentId = ownHarnessAgent(harnessId, directory.data, codingSessionRows(sessions.data))
+  const agentId = ownHarnessAgent(harness.id, directory.data, codingSessionRows(sessions.data))
 
   if (agentId)
     return (
@@ -66,12 +60,15 @@ export function ModePick({
       </Skeleton>
     )
 
+  const offered = firstSessionModes(harness.modes ?? [])
+  // A harness the catalog lists no modes for (an older server): the session opens in its default, with nothing to pick.
+  if (!hasModes(offered)) return null
   return (
     <ModeSelector
-      modes={picked === null ? NEW_AGENT_MODES : withPick(NEW_AGENT_MODES, picked)}
+      modes={picked === null ? offered : withPick(offered, picked)}
       onPick={(key) => {
         onPick(key)
-        announce(modeCopy.picked(nameOfKey(key, NEW_AGENT_MODES)))
+        announce(modeCopy.picked(nameOfKey(key, offered)))
       }}
     />
   )

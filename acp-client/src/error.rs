@@ -97,7 +97,7 @@ impl AcpError {
         matches!(
             self,
             AcpError::Protocol { code, .. }
-                if *code == i32::from(agent_client_protocol::ErrorCode::AuthRequired)
+                if *code == i32::from(agent_client_protocol::ErrorCode::AUTH_REQUIRED)
         )
     }
 }

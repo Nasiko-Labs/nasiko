@@ -21,7 +21,7 @@
 
 use std::collections::HashMap;
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     ContentBlock, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolKind,
 };
 use chrono::{DateTime, Utc};
@@ -367,7 +367,7 @@ fn truncate_half(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_client_protocol::schema::v1::{ContentChunk, TextContent, ToolCallUpdateFields};
+    use agent_client_protocol::v1::schema::{ContentChunk, TextContent, ToolCallUpdateFields};
 
     fn text_chunk(text: &str) -> SessionUpdate {
         SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(

@@ -58,10 +58,11 @@ pub trait McpTools: Send + Sync {
     /// be told which connector's tool it is, which leaves the call an unknown tool.
     async fn classify(&self, name: &str) -> Option<McpTool>;
 
-    /// A person approved one call of `tool` with these `arguments` (what the card showed them): let
-    /// the gateway run that one call, with those arguments, without asking again. Best effort:
-    /// failing leaves the gateway to ask as it would have.
-    async fn approve_once(&self, tool: &McpTool, arguments: &Value);
+    /// A person approved one call of `tool` with these `arguments` (what the card showed them),
+    /// asked by the ACP session `asked_on` (the turn's own, or a subagent's): let the gateway run
+    /// that one call, with those arguments, without asking again. Best effort: failing leaves the
+    /// gateway to ask as it would have.
+    async fn approve_once(&self, tool: &McpTool, arguments: &Value, asked_on: &str);
 }
 
 /// The gateway's own read-only tools, classed without a lookup.
@@ -182,7 +183,7 @@ pub fn connector_tool(name: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nasiko_acp_client::sdk::schema::v1::{ToolCallUpdate, ToolCallUpdateFields};
+    use nasiko_acp_client::sdk::v1::schema::{ToolCallUpdate, ToolCallUpdateFields};
     use serde_json::json;
 
     fn request(title: &str, meta: Option<Value>, raw: Option<Value>) -> RequestPermissionRequest {

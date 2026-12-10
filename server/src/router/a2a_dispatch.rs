@@ -244,7 +244,7 @@ pub async fn a2a_dispatch_handler(
         // authorize on the resolved id unconditionally. Gating the authz check
         // behind "does target happen to parse as a UUID" let any name-addressed
         // request (the common case from the UI/CLI) skip the check entirely.
-        let agent = resolve_agent(&state, target, user_id, claims.is_superuser).await?;
+        let agent = resolve_agent(&state, target, user_id).await?;
         // Edition-aware view access (superuser short-circuit lives inside the check).
         //
         // Deliberately returns the SAME AgentNotFound response as "no such agent"
@@ -440,6 +440,17 @@ async fn reconnect_stream(
     if row.origin == nasiko_hitl::HitlOrigin::Maf {
         return Err(A2aDispatchError::InvalidRequest(
             "reconnect is not available for MAF-origin executions — poll GET /api/maf/execution/{id} instead"
+                .into(),
+        ));
+    }
+
+    // A coding agent's approval is answered over the live ACP connection of the turn or background
+    // phase that asked it, never resumed through a continuation buffer: nothing ever appends to
+    // one for it, so a reconnect would hang. What follows the answer is on that turn's or phase's
+    // own stream (`tasks/resubscribe` on its task).
+    if row.origin == nasiko_hitl::HitlOrigin::CodingAgent {
+        return Err(A2aDispatchError::InvalidRequest(
+            "reconnect is not available for a coding agent's approval — follow its turn or background phase with tasks/resubscribe instead"
                 .into(),
         ));
     }
@@ -1468,18 +1479,13 @@ async fn resolve_agent(
     state: &AppState,
     target: &str,
     caller: Uuid,
-    caller_is_superuser: bool,
 ) -> Result<AgentRow, A2aDispatchError> {
-    // Excludes `is_internal` agents, including for the owning
+    // Excludes `is_internal` agents unconditionally, including for the owning
     // superuser — this is the platform's only generic A2A entry point, and an
     // internal agent (e.g. Weave's dashboard-generator) must be reachable
     // exclusively through its own dedicated route, never here, or the
     // superuser-ACL-bypass would leak it into ordinary chat
-    // history/usage tracking. The one exception is an internal agent that is
-    // `listed` (migration 0131), for a superuser: shown in their agent lists, so
-    // chatting with it by name is expected. Anyone else never reaches one here,
-    // whatever grant an edition wrote for it. Routing (`routable_agents` below)
-    // never picks one.
+    // history/usage tracking.
     //
     // Also reads the columns `agent_resolver` routes on, so the forward resolves from this row
     // instead of reading it again. `keeps_session_memory` is only ever true for an internal
@@ -1490,15 +1496,13 @@ async fn resolve_agent(
                 is_internal, false AS keeps_session_memory \
          FROM agents \
          WHERE (id::text = $1 OR (name = $1 AND (workload_kind <> $3 OR owner_id = $2))) \
-           AND status IN ('running', 'parked') AND (NOT is_internal OR (listed AND $4)) \
-           AND deleted_at IS NULL \
+           AND status IN ('running', 'parked') AND NOT is_internal AND deleted_at IS NULL \
          ORDER BY id::text = $1 DESC, owner_id = $2 DESC, created_at, id \
          LIMIT 1",
     )
     .bind(target)
     .bind(caller)
     .bind(nasiko_auth::sharing::HARNESS_WORKLOAD_KIND)
-    .bind(caller_is_superuser)
     .fetch_optional(&state.db)
     .await
     .map_err(|e| A2aDispatchError::Internal(e.to_string()))?
@@ -2215,7 +2219,7 @@ async fn agent_stream(
         // much as it does to the streaming branch; without this check the pause was silently
         // flattened into `extract_text`'s ordinary-reply fallback and lost entirely.
         // A transport or parse failure above returned early with the guard still `Error`.
-        request_guard.set_outcome(RequestOutcome::from_reply(reply_status_ok, &resp_body));
+        request_guard.set_outcome(non_streaming_reply_outcome(reply_status_ok, &resp_body));
 
         crate::agents::open_tasks::note_response(&db, agent_id_for_hitl, &resp_body).await;
 
@@ -3187,7 +3191,7 @@ async fn harness_task_reply(
         Ok(id) => id,
         Err(e) => return Ok(Some(e.into_response())),
     };
-    let agent = resolve_agent(state, target, caller, claims.is_superuser).await?;
+    let agent = resolve_agent(state, target, caller).await?;
     // The same answer as an unknown agent when the caller may not see this one.
     if !crate::acl::can_access_agent(state, claims, agent.id).await {
         return Err(A2aDispatchError::AgentNotFound(target.to_string()));
@@ -3318,6 +3322,10 @@ async fn harness_agent_stream(
     .map_err(|e| match e {
         crate::coding::turn::CodingTurnError::Busy
         | crate::coding::turn::CodingTurnError::Superseded => A2aDispatchError::SessionBusy,
+        e @ (crate::coding::turn::CodingTurnError::BackgroundBusy
+        | crate::coding::turn::CodingTurnError::BackgroundRunning) => {
+            A2aDispatchError::BackgroundBusy(e.to_string())
+        }
         crate::coding::turn::CodingTurnError::SessionLimit => A2aDispatchError::SessionLimit,
         crate::coding::turn::CodingTurnError::NotConfigured(message) => {
             A2aDispatchError::Unavailable(message)
@@ -3436,6 +3444,18 @@ async fn ensure_coding_chat_session(
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
 
+/// Normalize a Python a2a-sdk JSONRPC event to CP native StreamResponse format.
+/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
+/// The per-agent metrics outcome of a non-streaming agent reply: a success status, no JSON-RPC
+/// `error`, and a task that did not end failed. The task state is read with the same wire-shape
+/// classifier the streaming relay ends its exchange on, which (unlike `extract_failure_message`)
+/// also reads the task-wrapped reply a non-streaming agent sends.
+fn non_streaming_reply_outcome(status_ok: bool, body: &serde_json::Value) -> RequestOutcome {
+    let task_failed =
+        a2a::classify_stream_disposition(&body.to_string()) == a2a::StreamDisposition::Failed;
+    RequestOutcome::from_success(status_ok && body.get("error").is_none() && !task_failed)
+}
+
 /// Why the agent's reply stream ended before its final event, in words for the user.
 fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     if err.is_timeout() {
@@ -3447,7 +3467,6 @@ fn stream_cut_reason(err: &reqwest::Error, call_timeout_secs: u64) -> String {
     }
 }
 
-/// Extract the error message if this SSE event represents a TASK_STATE_FAILED status update.
 fn extract_failure_message(data: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(data).ok()?;
     let status_update = parsed
@@ -3865,6 +3884,8 @@ pub enum A2aDispatchError {
     SessionNotFound,
     /// The harness session already has a turn running.
     SessionBusy,
+    /// The session's last turn's subagents still work in its background phase.
+    BackgroundBusy(String),
     /// Every running session of the caller's harness agent is in use, so the session's sandbox
     /// could not start (`sessions::room`).
     SessionLimit,
@@ -3954,6 +3975,7 @@ impl A2aDispatchError {
                 -32608,
                 "another turn is already running for this session".to_string(),
             ),
+            Self::BackgroundBusy(message) => (StatusCode::CONFLICT, -32608, message),
             Self::SessionLimit => (
                 StatusCode::CONFLICT,
                 crate::sessions::room::SESSION_LIMIT_RPC_CODE,
@@ -4157,6 +4179,44 @@ mod build_preamble_tests {
             preamble.matches("##").count(),
             1,
             "agent_facts must not be re-headed: {preamble:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod reply_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn a_non_streaming_reply_is_ok_only_without_an_error_or_a_failed_task() {
+        let completed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+            "id": "t", "status": {"state": "TASK_STATE_COMPLETED"}}}});
+        let flat_message = json!({"jsonrpc": "2.0", "id": "1",
+            "result": {"kind": "message", "parts": [{"kind": "text", "text": "ok"}]}});
+        let failed = json!({"jsonrpc": "2.0", "id": "1", "result": {"task": {
+            "id": "t", "status": {"state": "TASK_STATE_FAILED"}}}});
+        let rpc_error = json!({"jsonrpc": "2.0", "id": "1",
+            "error": {"code": -32601, "message": "method not found"}});
+
+        assert_eq!(
+            non_streaming_reply_outcome(true, &completed),
+            RequestOutcome::Ok
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(true, &flat_message),
+            RequestOutcome::Ok
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(false, &completed),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(true, &failed),
+            RequestOutcome::Error
+        );
+        assert_eq!(
+            non_streaming_reply_outcome(true, &rpc_error),
+            RequestOutcome::Error
         );
     }
 }

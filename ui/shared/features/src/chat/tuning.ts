@@ -111,6 +111,13 @@ const DEFAULTS = {
    */
   CANCEL_TASK_TIMEOUT_MS: 15_000,
   /**
+   * A coding turn's stop that hasn't landed by then offers Force stop (stop reading here). Under CANCEL_TASK_TIMEOUT_MS:
+   * a turn that hadn't named its task can take that wait twice over before its stream closes.
+   */
+  FORCE_STOP_AFTER_MS: 10_000,
+  /** A second Stop (click or Esc) this soon after the first is the same press. */
+  STOP_DEBOUNCE_MS: 500,
+  /**
    * Picking up a coding turn already running (`tasks/resubscribe`): the server answers "not streamable yet; retry" while
    * the turn is still being set up on its replica, so ask again this many times, this far apart.
    */
@@ -126,8 +133,29 @@ const DEFAULTS = {
   MAX_CHANGED_FILES: 200,
   MAX_CODING_NOTICES: 50,
   MAX_THOUGHT_CHARS: 8_000,
+  /**
+   * Things a turn's log keeps in order (its calls, the pieces of its reply and thinking between them, its notices):
+   * enough for every call it tracks with text and a thought around each, and a flood of pieces stops here.
+   */
+  MAX_CODING_LOG: 1_000,
+  /**
+   * A coding turn's subagents tracked (the server reports 50 and still streams the activity of those past it), and the
+   * characters kept of a delegating call's output, its card's report (the server cuts a subagent's task and report at
+   * 8 KB).
+   */
+  MAX_SUBAGENTS: 100,
+  MAX_SUBAGENT_TEXT_CHARS: 8_000,
+  /** A subagent's task longer than this (characters, or lines) shows folded, with Show all. */
+  SUBAGENT_PROMPT_FOLD_CHARS: 280,
+  SUBAGENT_PROMPT_FOLD_LINES: 4,
   /** Turns whose tool calls, plan and changed files stay shown after the turn ends (in memory, never stored). */
   CODING_MEMORY_MAX: 50,
+  // A coding turn's view (components/TurnView.tsx, LiveActivity.tsx; codingLog.ts).
+  /** The running turn's activity row shows the end of the agent's thinking above it: this many lines, these characters. */
+  THOUGHT_TAIL_LINES: 4,
+  THOUGHT_TAIL_CHARS: 400,
+  /** How often a coding turn's timer row and activity row re-read the clock. */
+  TURN_CLOCK_MS: 1_000,
   /** Turn ends kept per registry (NE-4); oldest first out. */
   TURN_ENDS_MAX: 200,
   /** Request ids the Waiting index keeps (v1c EN10); oldest first out. */

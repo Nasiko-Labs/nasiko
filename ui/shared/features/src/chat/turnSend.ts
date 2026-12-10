@@ -314,8 +314,10 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
           if (!cur || cur.id !== tid || cur.phase === 'aborted') return
           let state = cur.state
           let frames = cur.frames
+          let steered = cur.steered
           for (const ev of events) {
             frames = pushFrame({ ...cur, frames }, ev.data)
+            steered = deps.steered?.(steered, ev.data)
             const r = reduceSseEvent(state, ev)
             state = r.state
             if (r.bad) {
@@ -327,7 +329,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
             }
           }
           armIdle(sessionId)
-          turns.set(sessionId, { ...cur, state, frames, phase: 'streaming', idle: false })
+          turns.set(sessionId, { ...cur, state, frames, steered, phase: 'streaming', idle: false })
           notify()
         },
         {

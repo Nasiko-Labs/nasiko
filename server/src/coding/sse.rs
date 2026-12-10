@@ -8,14 +8,15 @@
 //!
 //! Each frame also carries the turn's normalized event ([`super::events`]) as a data part,
 //! tagged `metadata.kind`. Reply and thought text keep their text part, so a client that reads
-//! only text sees the same stream as before.
+//! only text sees the same stream as before. A subagent's events carry their data part only: its
+//! text is not the turn's reply.
 
 use std::convert::Infallible;
 
-use agent_client_protocol::schema::v1::{ContentBlock, SessionUpdate};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate};
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
-use nasiko_acp_client::TurnEvent;
+use nasiko_acp_client::{StopReason, TurnEvent};
 use nasiko_types::a2a::{
     AwaitingHumanKind, Part, agent_message, awaiting_human, completed, data_part, failed,
     status_event, text_part, to_sse_data, working_with_message,
@@ -25,12 +26,13 @@ use uuid::Uuid;
 
 use super::approval_guard::ApprovalGuard;
 use super::args;
-use super::events::{self, EventStream, PlanEntry};
+use super::events::StreamSeed;
+use super::events::{self, EventStream};
 use super::facts_pool::{FactsPool, Looked};
 use super::files::SessionFiles;
 use super::mcp_facts::McpCatalog;
 use super::modes::event::{ModeActor, ModeEvent};
-use super::turn::CodingTurnEvent;
+use super::turn::{BackgroundEnd, CodingTurnEvent};
 use super::workspace_pool::{Finished, WorkspacePool};
 
 /// How long the end of a turn waits for the "Changes" panel's last git diffs. Past it the turn
@@ -69,14 +71,30 @@ pub fn turn_to_sse(events: mpsc::UnboundedReceiver<CodingTurnEvent>, ids: Stream
 /// order, ending with one terminal frame.
 ///
 /// Each chunk of the agent's reply becomes a `working` status-update carrying the
-/// text; the turn's end becomes a terminal `completed` (or `failed`, or `canceled`) status
-/// update — which is how an A2A stream signals it's done (there is no separate
+/// text; the turn's end becomes a terminal `completed` (or `failed`, or `canceled` — a stop by the
+/// caller, or a turn the agent ended itself as cancelled) status update — which is how an A2A stream signals it's done (there is no separate
 /// "final" flag on the event). The client can't tell this apart from an ordinary
 /// agent's stream. Separate from [`turn_to_sse`] so a harness turn can publish the same frames
 /// to every subscriber (`message/stream` and `tasks/resubscribe`).
+///
+/// A harness turn's background phase is streamed the same way (`sessions::background::outlet`),
+/// as a task of its own: the first frame of each cycle of the agent's own carries
+/// `metadata.background_cycle`, a frame of its own `metadata.background_cycle_ended` once the
+/// cycle is saved, and the phase's end is a `completed` frame carrying
+/// `metadata.background_ended`.
 pub fn frames(
+    events: mpsc::UnboundedReceiver<CodingTurnEvent>,
+    ids: StreamIds,
+) -> impl futures::Stream<Item = String> + Send {
+    frames_seeded(events, ids, StreamSeed::default())
+}
+
+/// [`frames`] of a stream that goes on from an earlier one, as `seed` says it ended
+/// ([`EventStream::seeded`]): a background phase's, from the turn that launched it.
+pub fn frames_seeded(
     mut events: mpsc::UnboundedReceiver<CodingTurnEvent>,
     ids: StreamIds,
+    seed: StreamSeed,
 ) -> impl futures::Stream<Item = String> + Send {
     let StreamIds {
         task_id,
@@ -87,7 +105,8 @@ pub fn frames(
         mcp,
     } = ids;
     async_stream::stream! {
-        let mut stream = EventStream::new(context_id.clone(), task_id.clone(), agent);
+        let mut stream =
+            EventStream::new(context_id.clone(), task_id.clone(), agent).seeded(seed);
         // Reads of the workspace run beside this loop, never in it: a slow sandbox delays what
         // they decorate, not the turn's text, its tool events or its approval cards. So do the
         // lookups of an MCP call's tool, which are bounded in number and in time.
@@ -101,7 +120,12 @@ pub fn frames(
         // COMPLETED is read back as the reply (its `outcomeOf`/`replyText`). Without
         // it the turn settles as "no reply" and the UI warns the turn may still be
         // running on the next send, even though it completed.
-        let mut reply = String::new();
+        let mut reply = super::reply::ReplyText::default();
+        // The background phase the turn's subagents go on in after its answer, named on its end.
+        let mut background_task = None;
+        // A background phase's stream: the start of a cycle of the agent's own not yet carried by
+        // a frame, carried by the cycle's first frame of work, or else by its saved mark.
+        let mut unmarked_cycle = None;
         let ending = loop {
             // Not `biased`: with events always ready (a burst) the pool still gets its turns.
             let wake = tokio::select! {
@@ -133,23 +157,58 @@ pub fn frames(
                     continue;
                 }
                 Wake::Event(None) => break Ending::Dropped,
-                Wake::Event(Some(event)) => event,
+                Wake::Event(Some(event)) => opening(event, &mut unmarked_cycle),
             };
             match event {
                 CodingTurnEvent::Turn(TurnEvent::Update(update)) => {
-                    if let Some(text) = agent_text(&update) {
-                        reply.push_str(&text);
+                    reply.observe(&update);
+                    let mut out = update_frames(&mut stream, &task_id, &context_id, &update);
+                    if let Some(first) = out.first_mut().filter(|_| super::reply::is_work(&update))
+                        && let Some(started) = unmarked_cycle.take()
+                    {
+                        *first = marked(first, CYCLE_STARTED, started);
                     }
-                    for frame in update_frames(&mut stream, &task_id, &context_id, &update) {
+                    for frame in out {
                         yield frame;
                     }
                     pool.push(stream.take_work());
                     lookups.push(stream.take_lookups());
                 }
+                // One of the turn's subagents: its activity, tagged with it, and what is now known
+                // of it. Never part of the reply.
+                CodingTurnEvent::Subagent { session_id, update } => {
+                    for e in stream.subagent_update(&session_id, &update) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                    pool.push(stream.take_work());
+                    lookups.push(stream.take_lookups());
+                }
+                // The agent ended the turn itself as cancelled (Codex's only "no" to a permission
+                // request aborts its whole turn): the turn is recorded as canceled, so the stream
+                // ends as a stop by the caller does, not as a completed turn.
+                CodingTurnEvent::Turn(TurnEvent::Finished(StopReason::Cancelled)) => {
+                    break Ending::Canceled
+                }
                 CodingTurnEvent::Turn(TurnEvent::Finished(_)) => break Ending::Finished,
                 CodingTurnEvent::Turn(TurnEvent::Failed(err)) => break Ending::Failed(err),
                 // The caller cancelled the task (`tasks/cancel`).
                 CodingTurnEvent::Canceled => break Ending::Canceled,
+                // The background phase the turn's subagents go on in, named at once, so a client
+                // can follow it before the turn has drained; its terminal frame names it again.
+                CodingTurnEvent::Background { task_id: phase, .. } => {
+                    yield background_named_sse(&task_id, &context_id, &phase);
+                    background_task = Some(phase);
+                }
+                // Read as its update (`opening`), its start kept for the cycle's first frame.
+                CodingTurnEvent::CycleOpened { .. } => {}
+                CodingTurnEvent::CycleSaved { cycle_id, origin, message_id } => {
+                    let saved = serde_json::json!({
+                        "cycle_id": cycle_id, "message_id": message_id, "origin": origin.as_str(),
+                    });
+                    yield cycle_saved_sse(&task_id, &context_id, unmarked_cycle.take(), saved);
+                }
+                CodingTurnEvent::BackgroundEnded { reason } => break Ending::BackgroundEnded(reason),
+                CodingTurnEvent::BackgroundReleased => break Ending::Released,
                 // Non-terminal: a tool call is paused for human approval. Emit the
                 // `hitl` data frame so the chat UI renders the inline approve/reject
                 // card live, then keep streaming — the turn resumes on its own once
@@ -159,7 +218,7 @@ pub fn frames(
                 // does not appear without what could be had.
                 CodingTurnEvent::AwaitingApproval { hitl_id, question, expires_at } => {
                     let card = HeldCard { hitl_id, question, expires_at };
-                    if stream.facts_pending(events::approval_tool_id(&card.question)) {
+                    if stream.facts_pending(&events::approval_tool_id(&card.question)) {
                         held.hold(card);
                     } else {
                         for frame in card_frames(&mut stream, &task_id, &context_id, card) {
@@ -193,6 +252,9 @@ pub fn frames(
                         yield event_sse(&task_id, &context_id, &e, None);
                     }
                 }
+                CodingTurnEvent::Steered { message_id, text } => {
+                    yield event_sse(&task_id, &context_id, &stream.steered(message_id, text), None);
+                }
                 CodingTurnEvent::Mode(event) => {
                     yield mode_sse(&task_id, &context_id, &event);
                 }
@@ -204,6 +266,11 @@ pub fn frames(
                         by: ModeActor::Agent,
                     };
                     yield mode_sse(&task_id, &context_id, &switched);
+                }
+                // The `/` commands the agent accepts, listed at the turn's start or changed in it.
+                CodingTurnEvent::Turn(TurnEvent::CommandsAvailable { commands }) => {
+                    let listed = stream.commands(super::commands::from_agent(commands));
+                    yield event_sse(&task_id, &context_id, &listed, None);
                 }
             }
         };
@@ -239,7 +306,7 @@ pub fn frames(
                 if let Some(last) = stream.final_message() {
                     yield event_sse(&task_id, &context_id, &last, None);
                 }
-                yield completed_sse(&task_id, &context_id, &reply);
+                yield completed_sse(&task_id, &context_id, reply.text(), background_task.as_deref());
             }
             Ending::Failed(err) => {
                 let (code, retryable) = events::error_code(&err);
@@ -249,6 +316,12 @@ pub fn frames(
                 yield failed_sse(&task_id, &context_id, &message);
             }
             Ending::Canceled => yield canceled_sse(&task_id, &context_id),
+            Ending::BackgroundEnded(reason) => {
+                yield background_ended_sse(&task_id, &context_id, reason.as_str());
+            }
+            // Not over: the phase goes on where it is taken up again, under the same task id, and
+            // its stream there numbers on from here. A terminal frame would end every follower.
+            Ending::Released => {}
             // The engine dropped the stream without a terminal event (e.g. the turn's
             // connection was lost mid-flight). Close with a `failed` so the client
             // isn't left waiting on a stream that will never complete.
@@ -327,6 +400,22 @@ enum Ending {
     Canceled,
     /// The turn's channel closed with no terminal event.
     Dropped,
+    /// A background phase ended, for this reason.
+    BackgroundEnded(BackgroundEnd),
+    /// A background phase gave its session up to be taken up again elsewhere: no terminal frame.
+    Released,
+}
+
+/// `event`, with a cycle of the agent's own that opens read as the update that opened it, its
+/// start kept in `unmarked` for the cycle's first frame.
+fn opening(event: CodingTurnEvent, unmarked: &mut Option<serde_json::Value>) -> CodingTurnEvent {
+    match event {
+        CodingTurnEvent::CycleOpened { cycle, update } => {
+            *unmarked = Some(cycle_started(&cycle));
+            CodingTurnEvent::Turn(TurnEvent::Update(update))
+        }
+        other => other,
+    }
 }
 
 /// What a finished read of the workspace lets the stream say: an exact diff, what an approval's
@@ -383,18 +472,7 @@ fn update_frames(
             }
             _ => None,
         },
-        SessionUpdate::Plan(plan) => {
-            let entries = plan
-                .entries
-                .iter()
-                .map(|e| PlanEntry {
-                    content: e.content.clone(),
-                    priority: e.priority.clone(),
-                    status: e.status.clone(),
-                })
-                .collect();
-            Some((stream.plan(entries), None))
-        }
+        SessionUpdate::Plan(plan) => Some((stream.plan(events::plan_entries(plan)), None)),
         SessionUpdate::ToolCall(call) => {
             frames.push(legacy_tool_call_sse(task_id, context_id, update));
             Some((stream.tool_call(call), None))
@@ -408,6 +486,11 @@ fn update_frames(
     };
     if let Some((event, text)) = event {
         frames.push(event_sse(task_id, context_id, &event, text));
+    }
+    // What the update says of the turn's subagents: one announced, a message to or from one, the
+    // call that launched one.
+    for event in stream.subagent_facts(update) {
+        frames.push(event_sse(task_id, context_id, &event, None));
     }
     frames
 }
@@ -514,12 +597,92 @@ fn working_sse_tagged(task_id: &str, context_id: &str, parts: Vec<Part>, kind: &
 /// The terminal `completed` status-update that ends the stream, carrying the full
 /// reply text. A consumer reads this text as the turn's reply (its streamed
 /// `working` chunks are treated as activity only), so without it the turn settles
-/// as "no reply." Empty when the agent produced no visible text.
-fn completed_sse(task_id: &str, context_id: &str, reply: &str) -> String {
+/// as "no reply." Empty when the agent produced no visible text. A turn whose subagents work on
+/// after it names the background task that follows them in `metadata.background_task_id`.
+fn completed_sse(
+    task_id: &str,
+    context_id: &str,
+    reply: &str,
+    background_task: Option<&str>,
+) -> String {
     let mut event = completed(task_id, context_id);
     if !reply.trim().is_empty() {
         event.status.message = Some(agent_message(context_id, task_id, text_part(reply)));
     }
+    if let Some(background) = background_task {
+        event.metadata = Some(std::collections::HashMap::from_iter([(
+            "background_task_id".to_owned(),
+            serde_json::Value::from(background),
+        )]));
+    }
+    to_sse_data(&status_event(event))
+}
+
+/// The metadata key of a background phase's frame that opens a cycle of the agent's own.
+const CYCLE_STARTED: &str = "background_cycle";
+/// The metadata key of a background phase's frame that says a cycle was saved.
+const CYCLE_SAVED: &str = "background_cycle_ended";
+
+/// What the first frame of a cycle says of it: `{cycle_id, origin, started_at}`. Its origin is
+/// `null` here: the harness names it only as the cycle closes (Claude Code's usage report), and the
+/// cycle's saved mark and message say it.
+fn cycle_started(cycle: &super::turn::CycleStart) -> serde_json::Value {
+    serde_json::json!({ "cycle_id": cycle.id, "origin": null, "started_at": cycle.started_at })
+}
+
+/// `frame` with `metadata[key] = value` added. A frame is built as text, so it is read back to
+/// mark it: once per cycle of a background phase.
+fn marked(frame: &str, key: &str, value: serde_json::Value) -> String {
+    let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(frame) else {
+        return frame.to_owned();
+    };
+    match parsed.get_mut("statusUpdate") {
+        Some(update) => {
+            update["metadata"][key] = value;
+            parsed.to_string()
+        }
+        None => frame.to_owned(),
+    }
+}
+
+/// A `working` status-update with no message saying a cycle of the agent's own was saved
+/// (`metadata.background_cycle_ended`), and that it started (`background_cycle`) when no frame of
+/// it said so yet.
+fn cycle_saved_sse(
+    task_id: &str,
+    context_id: &str,
+    unmarked_start: Option<serde_json::Value>,
+    saved: serde_json::Value,
+) -> String {
+    let mut marks = std::collections::HashMap::from_iter([(CYCLE_SAVED.to_owned(), saved)]);
+    if let Some(started) = unmarked_start {
+        marks.insert(CYCLE_STARTED.to_owned(), started);
+    }
+    let mut event = nasiko_types::a2a::working(task_id, context_id);
+    event.metadata = Some(marks);
+    to_sse_data(&status_event(event))
+}
+
+/// A `working` status-update with no message naming the background phase that follows the turn
+/// (`metadata.background_task_id`), sent on the turn's stream as soon as the phase begins.
+fn background_named_sse(task_id: &str, context_id: &str, phase: &str) -> String {
+    let mut event = nasiko_types::a2a::working(task_id, context_id);
+    event.metadata = Some(std::collections::HashMap::from_iter([(
+        "background_task_id".to_owned(),
+        serde_json::Value::from(phase),
+    )]));
+    to_sse_data(&status_event(event))
+}
+
+/// The terminal `completed` status-update that ends a background phase's stream, saying why it
+/// ended (`metadata.background_ended.reason`). It carries no reply: the phase's own cycles are
+/// messages of their own.
+fn background_ended_sse(task_id: &str, context_id: &str, reason: &str) -> String {
+    let mut event = completed(task_id, context_id);
+    event.metadata = Some(std::collections::HashMap::from_iter([(
+        "background_ended".to_owned(),
+        serde_json::json!({ "reason": reason }),
+    )]));
     to_sse_data(&status_event(event))
 }
 
@@ -562,7 +725,7 @@ fn hitl_frame_sse(
 mod tests {
     use super::*;
     use crate::coding::files::FileRead;
-    use agent_client_protocol::schema::v1::ContentChunk;
+    use agent_client_protocol::v1::schema::ContentChunk;
     use nasiko_types::a2a::{completed, failed, status_event, to_sse_data};
 
     /// Run `events` through [`frames`] and parse every frame.
@@ -574,6 +737,15 @@ mod tests {
     fn run_with(
         events: Vec<CodingTurnEvent>,
         files: Option<std::sync::Arc<dyn SessionFiles>>,
+    ) -> Vec<serde_json::Value> {
+        run_seeded(events, files, StreamSeed::default())
+    }
+
+    /// [`run_with`], for a stream that goes on from an earlier one as `seed` says.
+    fn run_seeded(
+        events: Vec<CodingTurnEvent>,
+        files: Option<std::sync::Arc<dyn SessionFiles>>,
+        seed: StreamSeed,
     ) -> Vec<serde_json::Value> {
         // Events arrive a moment apart, as a turn's do, on a clock that is paused so the moment
         // costs nothing: reads of the workspace run in between.
@@ -599,7 +771,8 @@ mod tests {
                 approvals: Some(ApprovalGuard::new()),
                 mcp: None,
             };
-            let frames: Vec<String> = futures::StreamExt::collect(frames(rx, ids)).await;
+            let frames: Vec<String> =
+                futures::StreamExt::collect(frames_seeded(rx, ids, seed)).await;
             frames
                 .iter()
                 .map(|f| serde_json::from_str(f).unwrap())
@@ -661,8 +834,251 @@ mod tests {
     }
 
     #[test]
+    fn a_turn_whose_subagents_work_on_names_its_background_task_on_its_end() {
+        let frames = run(vec![
+            CodingTurnEvent::Background {
+                task_id: "bg-1".into(),
+                seed: Box::default(),
+            },
+            CodingTurnEvent::Turn(TurnEvent::Finished(nasiko_acp_client::StopReason::EndTurn)),
+        ]);
+        let terminal = frames.last().unwrap();
+        assert!(terminal.to_string().contains("TASK_STATE_COMPLETED"));
+        let update = terminal
+            .get("statusUpdate")
+            .or_else(|| terminal.pointer("/result/statusUpdate"))
+            .unwrap_or(terminal);
+        assert_eq!(update["metadata"]["background_task_id"], "bg-1");
+        assert_eq!(frames.len(), 2, "{frames:?}");
+        let named = &frames[0]["statusUpdate"];
+        assert_eq!(
+            named["status"]["state"], "TASK_STATE_WORKING",
+            "named at once, before the turn drains"
+        );
+        assert_eq!(named["metadata"]["background_task_id"], "bg-1");
+        assert!(named["status"]["message"].is_null());
+
+        let plain = run(vec![CodingTurnEvent::Turn(TurnEvent::Finished(
+            nasiko_acp_client::StopReason::EndTurn,
+        ))]);
+        assert!(
+            !plain
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("background_task_id")
+        );
+    }
+
+    /// A background phase's stream: its events numbered from 1; a cycle of the agent's own marked
+    /// on its first frame of work and, once saved, on a frame of its own (both marks on that one
+    /// when the cycle made no frame); the stream's end saying why the phase ended.
+    #[test]
+    fn a_phases_frames_mark_its_cycles_and_end_saying_why() {
+        let chunk = |text: &str| -> Box<SessionUpdate> {
+            Box::new(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                text.into(),
+            )))
+        };
+        let start = |id: &str| super::super::turn::CycleStart {
+            id: id.into(),
+            started_at: chrono::Utc::now(),
+        };
+        let saved_as = uuid::Uuid::new_v4();
+        let frames = run(vec![
+            CodingTurnEvent::Subagent {
+                session_id: "child".into(),
+                update: chunk("child says"),
+            },
+            CodingTurnEvent::CycleOpened {
+                cycle: start("c1"),
+                update: chunk("FOLLOWUP"),
+            },
+            update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                " more".into(),
+            ))),
+            CodingTurnEvent::CycleSaved {
+                cycle_id: "c1".into(),
+                origin: super::super::turn::CycleOrigin::Harness("task-notification".into()),
+                message_id: Some(saved_as),
+            },
+            CodingTurnEvent::CycleOpened {
+                cycle: start("c2"),
+                update: chunk(""),
+            },
+            CodingTurnEvent::CycleSaved {
+                cycle_id: "c2".into(),
+                origin: super::super::turn::CycleOrigin::Unnamed,
+                message_id: None,
+            },
+            CodingTurnEvent::CycleOpened {
+                cycle: start("c3"),
+                update: chunk(""),
+            },
+            update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                "LATER".into(),
+            ))),
+            CodingTurnEvent::CycleSaved {
+                cycle_id: "c3".into(),
+                origin: super::super::turn::CycleOrigin::Unnamed,
+                message_id: None,
+            },
+            CodingTurnEvent::BackgroundEnded {
+                reason: super::super::turn::BackgroundEnd::Stopped,
+            },
+        ]);
+        let meta =
+            |frame: &serde_json::Value, key: &str| frame["statusUpdate"]["metadata"][key].clone();
+
+        let seqs: Vec<u64> = frames
+            .iter()
+            .filter_map(|frame| tagged(frame).1.and_then(|data| data["seq"].as_u64()))
+            .collect();
+        assert_eq!(seqs.first(), Some(&1), "{frames:?}");
+        assert!(seqs.windows(2).all(|pair| pair[0] < pair[1]), "{seqs:?}");
+
+        let opened: Vec<&serde_json::Value> = frames
+            .iter()
+            .filter(|frame| !meta(frame, "background_cycle").is_null())
+            .collect();
+        assert_eq!(opened.len(), 3);
+        assert_eq!(meta(opened[0], "background_cycle")["cycle_id"], "c1");
+        assert_eq!(meta(opened[2], "background_cycle")["cycle_id"], "c3");
+        assert_eq!(
+            tagged(opened[2]).1.unwrap()["text"],
+            "LATER",
+            "a cycle whose first update made no frame is marked on its first frame of work"
+        );
+        assert!(meta(opened[0], "background_cycle")["started_at"].is_string());
+        assert_eq!(
+            tagged(opened[0]).1.unwrap()["text"],
+            "FOLLOWUP",
+            "the cycle's own first frame carries the mark"
+        );
+        assert_eq!(meta(opened[0], "kind"), "message", "its own metadata kept");
+
+        let saved: Vec<&serde_json::Value> = frames
+            .iter()
+            .filter(|frame| !meta(frame, "background_cycle_ended").is_null())
+            .collect();
+        assert_eq!(saved.len(), 3);
+        assert_eq!(
+            meta(saved[0], "background_cycle_ended"),
+            serde_json::json!({
+                "cycle_id": "c1", "message_id": saved_as.to_string(), "origin": "task-notification"
+            })
+        );
+        assert!(saved[0].to_string().contains("TASK_STATE_WORKING"));
+        assert_eq!(
+            meta(saved[1], "background_cycle")["cycle_id"],
+            "c2",
+            "a cycle that made no frame is marked started on its saved mark"
+        );
+        assert!(meta(saved[1], "background_cycle_ended")["message_id"].is_null());
+        assert!(
+            meta(saved[2], "background_cycle").is_null(),
+            "c3's start was carried already"
+        );
+
+        let last = frames.last().unwrap();
+        assert!(last.to_string().contains("TASK_STATE_COMPLETED"), "{last}");
+        assert_eq!(
+            meta(last, "background_ended"),
+            serde_json::json!({ "reason": "stopped" })
+        );
+        assert!(
+            last["statusUpdate"]["status"]["message"].is_null(),
+            "{last}"
+        );
+    }
+
+    /// A stream seeded from the turn before it goes on from what the turn said: a subagent's
+    /// upsert keeps when it started, what it is and the calls it made; its calls, and the call a
+    /// card carried over was asked for, stay its own when they settle; the events are numbered on.
+    #[test]
+    fn a_seeded_stream_goes_on_from_what_the_turn_said_of_its_subagents() {
+        use super::super::subagents::{KnownSubagent, SubagentModel};
+        let started_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let seed = StreamSeed {
+            subagents: vec![KnownSubagent {
+                id: "child".into(),
+                parent_id: None,
+                parent_tool_id: Some("launch".into()),
+                title: Some("Scout".into()),
+                role: Some("Explore".into()),
+                model: Some(SubagentModel {
+                    id: "m".into(),
+                    name: "Model".into(),
+                }),
+                state: Some("running".into()),
+                stop_reason: None,
+                started_at,
+                ended_at: None,
+                tool_ids: vec!["call-1".into()],
+                tool_call_count: 3,
+            }],
+            tool_owners: vec![("child:call-9".into(), "child".into())],
+            last_seq: 7,
+        };
+        let idle: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "subagent_update", "sessionId": "child",
+            "state": { "state": "idle", "stopReason": "end_turn" }
+        }))
+        .unwrap();
+        let finished: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call_update", "toolCallId": "call-1", "status": "completed"
+        }))
+        .unwrap();
+        let card = uuid::Uuid::new_v4();
+        let frames = run_seeded(
+            vec![
+                CodingTurnEvent::Subagent {
+                    session_id: "child".into(),
+                    update: Box::new(finished),
+                },
+                CodingTurnEvent::ApprovalSettled(events::ApprovalSettled {
+                    hitl_id: card,
+                    tool_id: "child:call-9".into(),
+                    status: events::ApprovalStatus::Approved,
+                    scope: None,
+                    note: None,
+                    warnings: Vec::new(),
+                }),
+                update(idle),
+                CodingTurnEvent::BackgroundEnded {
+                    reason: super::super::turn::BackgroundEnd::Done,
+                },
+            ],
+            None,
+            seed,
+        );
+        let data: Vec<&serde_json::Value> = frames.iter().filter_map(|f| tagged(f).1).collect();
+        assert_eq!(data.first().unwrap()["seq"], 8, "numbered on: {data:?}");
+        let tools: Vec<&&serde_json::Value> =
+            data.iter().filter(|e| e["event"] == "tool").collect();
+        assert!(!tools.is_empty());
+        assert!(
+            tools.iter().all(|tool| tool["subagent"] == "child"),
+            "no call of the subagent's is the root's: {tools:?}"
+        );
+        let approval = data.iter().find(|e| e["event"] == "approval").unwrap();
+        assert_eq!(approval["subagent"], "child", "{approval}");
+        assert_eq!(approval["status"], "approved");
+        let subagent = data.iter().find(|e| e["event"] == "subagent").unwrap();
+        assert_eq!(subagent["state"], "idle");
+        assert_eq!(subagent["title"], "Scout");
+        assert_eq!(subagent["role"], "Explore");
+        assert_eq!(subagent["model"]["id"], "m");
+        assert_eq!(subagent["tool_calls"], 3);
+        assert_eq!(subagent["parent_tool_id"], "launch");
+        let said_start: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(subagent["started_at"].clone()).unwrap();
+        assert_eq!(said_start, started_at, "it started when the turn said");
+    }
+
+    #[test]
     fn a_tool_call_sends_the_legacy_frame_and_the_tool_event() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             Diff, ToolCall, ToolCallContent, ToolCallStatus, ToolKind,
         };
         let call = ToolCall::new("call_1", "Edit a.rs")
@@ -689,7 +1105,7 @@ mod tests {
 
     #[test]
     fn an_approval_links_its_tool_then_the_hitl_frame_follows() {
-        use agent_client_protocol::schema::v1::ToolCall;
+        use agent_client_protocol::v1::schema::ToolCall;
         let hitl_id = Uuid::from_u128(9);
         let question = serde_json::json!({
             "tool_call": {"toolCallId": "call_1"},
@@ -779,6 +1195,8 @@ mod tests {
     fn a_mode_event_is_streamed_as_a_working_update_tagged_mode() {
         let frames = run(vec![CodingTurnEvent::Mode(ModeEvent::Applied {
             canonical: nasiko_types::session_mode::SessionMode::Plan,
+            mode_id: Some("plan".to_owned()),
+            mode_name: Some("Plan".to_owned()),
             agent_mode_id: Some("plan".to_owned()),
             by: ModeActor::User,
             warning: None,
@@ -790,6 +1208,89 @@ mod tests {
         let data = data.unwrap();
         assert_eq!(data["event"], "applied");
         assert_eq!(data["canonical"], "plan");
+        assert_eq!(data["mode_id"], "plan");
+        assert_eq!(data["mode_name"], "Plan");
+    }
+
+    #[test]
+    fn a_turn_the_agent_ended_as_cancelled_ends_canceled_like_a_stop() {
+        let agent_cancelled = run(vec![
+            update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                "stopping here".into(),
+            ))),
+            CodingTurnEvent::Turn(TurnEvent::Finished(StopReason::Cancelled)),
+        ]);
+        let stopped = run(vec![
+            update(SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                "stopping here".into(),
+            ))),
+            CodingTurnEvent::Canceled,
+        ]);
+        let terminal = agent_cancelled.last().unwrap().to_string();
+        assert!(terminal.contains("TASK_STATE_CANCELED"), "{terminal}");
+        assert!(
+            !agent_cancelled
+                .iter()
+                .any(|f| f.to_string().contains("TASK_STATE_COMPLETED")),
+            "never reported completed"
+        );
+        let kinds = |frames: &[serde_json::Value]| -> Vec<Option<String>> {
+            frames
+                .iter()
+                .map(|f| tagged(f).0.map(str::to_owned))
+                .collect()
+        };
+        assert_eq!(
+            kinds(&agent_cancelled),
+            kinds(&stopped),
+            "the same frames as a stop by the caller"
+        );
+        assert!(
+            stopped
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("TASK_STATE_CANCELED")
+        );
+    }
+
+    #[test]
+    fn the_agents_commands_are_a_commands_event_in_the_envelope() {
+        let frames = run(vec![
+            CodingTurnEvent::Turn(TurnEvent::CommandsAvailable {
+                commands: vec![
+                    nasiko_acp_client::AgentCommand {
+                        name: "init".into(),
+                        description: "Create AGENTS.md".into(),
+                        hint: None,
+                    },
+                    nasiko_acp_client::AgentCommand {
+                        name: "review".into(),
+                        description: "Review changes".into(),
+                        hint: Some("branch".into()),
+                    },
+                ],
+            }),
+            CodingTurnEvent::Turn(TurnEvent::Finished(StopReason::EndTurn)),
+        ]);
+        assert!(frames[0].to_string().contains("TASK_STATE_WORKING"));
+        let (kind, data) = tagged(&frames[0]);
+        assert_eq!(kind, Some("commands"));
+        let data = data.unwrap();
+        assert_eq!(data["event"], "commands");
+        assert_eq!(data["schema_version"], events::SCHEMA_VERSION);
+        assert_eq!(data["seq"], 1);
+        assert_eq!(data["session_id"], "c1");
+        assert_eq!(data["turn_id"], "t1");
+        assert!(data["ts"].is_string());
+        assert_eq!(
+            data["commands"],
+            serde_json::json!([
+                { "name": "init", "description": "Create AGENTS.md", "hint": null },
+                { "name": "review", "description": "Review changes", "hint": "branch" }
+            ])
+        );
+        assert!(frames[1].to_string().contains("TASK_STATE_COMPLETED"));
     }
 
     #[test]
@@ -953,8 +1454,8 @@ mod tests {
 
     const AUTH_RS: &str = "fn verify() {\n    let user = find().unwrap();\n    Ok(user)\n}\n";
 
-    fn claude_edit() -> agent_client_protocol::schema::v1::ToolCall {
-        use agent_client_protocol::schema::v1::{ToolCall, ToolCallStatus, ToolKind};
+    fn claude_edit() -> agent_client_protocol::v1::schema::ToolCall {
+        use agent_client_protocol::v1::schema::{ToolCall, ToolCallStatus, ToolKind};
         ToolCall::new("t_edit", "Edit auth.rs")
             .kind(ToolKind::Edit)
             .status(ToolCallStatus::Pending)
@@ -1063,11 +1564,12 @@ mod tests {
         assert!(news.get("options").is_none(), "only what changed is sent");
     }
 
-    /// The diff Claude Code's adapter sends for an `Edit` (`@zed-industries/claude-code-acp`
-    /// `tools.js`): ACP content `oldText: input.old_string, newText: input.new_string`, the
-    /// snippet, not the file; the raw input rides beside it.
-    fn claude_edit_as_the_adapter_sends_it() -> agent_client_protocol::schema::v1::ToolCall {
-        use agent_client_protocol::schema::v1::{
+    /// The diff Claude Code's adapter sends for an `Edit` (`@agentclientprotocol/claude-agent-acp`
+    /// 0.115.1, as in `tests/fixtures/adapter_captures/claude-code/edit.json`): ACP content
+    /// `oldText: input.old_string, newText: input.new_string`, the snippet, not the file; the raw
+    /// input rides beside it.
+    fn claude_edit_as_the_adapter_sends_it() -> agent_client_protocol::v1::schema::ToolCall {
+        use agent_client_protocol::v1::schema::{
             Diff, ToolCall, ToolCallContent, ToolCallStatus, ToolKind,
         };
         ToolCall::new("t_edit", "Edit `/workspace/auth.rs`")
@@ -1162,7 +1664,7 @@ mod tests {
 
     #[test]
     fn the_legacy_tool_call_frame_and_the_tool_event_mask_the_title() {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
         };
         let call = ToolCall::new("t_run", "curl -u admin:hunter2 https://x.test")
@@ -1200,7 +1702,7 @@ mod tests {
 
     /// An edit the agent describes only by title and location, as a loosely-typed adapter does.
     fn edit_without_a_diff() -> Vec<CodingTurnEvent> {
-        use agent_client_protocol::schema::v1::{
+        use agent_client_protocol::v1::schema::{
             ToolCall, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
             ToolKind,
         };

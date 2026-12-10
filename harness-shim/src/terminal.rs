@@ -1,5 +1,6 @@
 //! Files written and commands run on the agent's behalf, for the control plane (TECH-2026-019 §4,
 //! §7): `POST /control/write-file`, and `POST /control/terminal/{create,output,wait,kill,release}`.
+//! The Files panel's edits are written here too, each against the file's version (`if_version`).
 //!
 //! An agent that is offered ACP's file and terminal client methods asks the client to write a file
 //! or run a command instead of doing it itself. The server answers those requests, holding them to
@@ -20,11 +21,12 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
 use tokio::sync::watch;
@@ -32,9 +34,14 @@ use tokio::sync::watch;
 use crate::inspect::confine_any;
 use crate::reaper::OwnChild;
 use crate::server::{Relay, authorized};
+use crate::version::{Edit, EditOutcome};
 
 /// Largest file `/control/write-file` takes, in bytes.
 const WRITE_CAP: usize = 8 * 1024 * 1024;
+/// Largest `/control/write-file` request: the content JSON-escaped (quotes and newlines take two
+/// bytes) and the rest of the body. Without it axum's default, 2 MiB, would refuse a file well
+/// under [`WRITE_CAP`].
+const WRITE_BODY_CAP: usize = 2 * WRITE_CAP + 64 * 1024;
 /// Output kept per command when the request names no limit, in bytes; also the most a request
 /// may ask for, since the agent picks the limit and every byte of it is held in memory.
 const DEFAULT_OUTPUT_LIMIT: usize = 1024 * 1024;
@@ -53,8 +60,12 @@ const DRAIN_AFTER_EXIT: Duration = Duration::from_secs(2);
 
 pub(crate) fn routes() -> Router<Arc<Relay>> {
     Router::new()
-        .route("/control/write-file", post(write_file))
+        .route(
+            "/control/write-file",
+            post(write_file).layer(DefaultBodyLimit::max(WRITE_BODY_CAP)),
+        )
         .route("/control/terminal/create", post(create))
+        .route("/control/terminal/started", post(started))
         .route("/control/terminal/output", post(output))
         .route("/control/terminal/wait", post(wait))
         .route("/control/terminal/kill", post(kill))
@@ -65,9 +76,15 @@ pub(crate) fn routes() -> Router<Arc<Relay>> {
 struct WriteRequest {
     path: String,
     content: String,
+    /// The [version](crate::version) the content was edited against (the Files panel's edits;
+    /// `""`: there must be no file yet). Absent: the file is written whatever is there, as an
+    /// agent's `fs/write_text_file` is.
+    if_version: Option<String>,
 }
 
-/// `POST /control/write-file {path, content}`: write the file, creating its directories.
+/// `POST /control/write-file {path, content, if_version?}`: write the file, creating its
+/// directories. Without `if_version`, `204`. With it, `200 {"version"}` (the new version), or
+/// `409 {"error": "version_mismatch", "current_version"}` when the file is no longer at it.
 async fn write_file(
     State(relay): State<Arc<Relay>>,
     headers: HeaderMap,
@@ -82,8 +99,29 @@ async fn write_file(
     let Some(path) = confine_any(&relay.handshake().roots(), &req.path) else {
         return (StatusCode::BAD_REQUEST, "path is outside the workspace").into_response();
     };
-    match write(&path, &req.content).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+    let Some(if_version) = req.if_version else {
+        return match write(&path, &req.content).await {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        };
+    };
+    write_edit(Edit {
+        path,
+        content: req.content,
+        if_version,
+    })
+    .await
+}
+
+/// Apply `edit`: `200` with the file's new version, or `409` with the version it is at now.
+async fn write_edit(edit: Edit) -> Response {
+    match edit.apply().await {
+        Ok(EditOutcome::Written { version }) => Json(json!({ "version": version })).into_response(),
+        Ok(EditOutcome::Conflict { current_version }) => (
+            StatusCode::CONFLICT,
+            Json(json!({ "error": "version_mismatch", "current_version": current_version })),
+        )
+            .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -110,6 +148,10 @@ struct CreateRequest {
     env: Vec<EnvVar>,
     cwd: Option<String>,
     output_byte_limit: Option<u64>,
+    /// Names the agent's request (its JSON-RPC id): the shim hands a request it never saw answered
+    /// to the next client too, and a request asked twice starts one command.
+    #[serde(default)]
+    once_key: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -136,6 +178,14 @@ async fn create(
         },
         None => mount,
     };
+    // A request id is the harness child's own: another child may use it again.
+    let once_key = req
+        .once_key
+        .as_ref()
+        .map(|key| format!("{}:{key}", relay.handshake().generation()));
+    if let Some(terminal_id) = once_key.as_deref().and_then(|key| registry().by_key(key)) {
+        return Json(Created { terminal_id }).into_response();
+    }
     if !registry().make_room(MAX_TERMINALS, READ_AFTER_EXIT) {
         return (StatusCode::TOO_MANY_REQUESTS, "too many terminals").into_response();
     }
@@ -144,9 +194,37 @@ async fn create(
         .launch()
         .map(|launch| launch.env)
         .unwrap_or_default();
-    match start(&req, &cwd, &env, output_limit(req.output_byte_limit)) {
+    match start(
+        &req,
+        &cwd,
+        &env,
+        output_limit(req.output_byte_limit),
+        once_key,
+    ) {
         Ok(terminal_id) => Json(Created { terminal_id }).into_response(),
         Err(e) => (StatusCode::UNPROCESSABLE_ENTITY, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct StartedRequest {
+    once_key: String,
+}
+
+/// `POST /control/terminal/started`: the terminal the agent's request `once_key` (as `create` took
+/// it) started, `404` when none did, so a request handed over again is not judged or run twice.
+async fn started(
+    State(relay): State<Arc<Relay>>,
+    headers: HeaderMap,
+    Json(req): Json<StartedRequest>,
+) -> Response {
+    if !authorized(&relay, &headers) {
+        return StatusCode::UNAUTHORIZED.into_response();
+    }
+    let key = format!("{}:{}", relay.handshake().generation(), req.once_key);
+    match registry().by_key(&key) {
+        Some(terminal_id) => Json(Created { terminal_id }).into_response(),
+        None => StatusCode::NOT_FOUND.into_response(),
     }
 }
 
@@ -278,6 +356,9 @@ struct Terminal {
     exited_at: OnceLock<std::time::Instant>,
     /// The process group to signal; `None` once the command has exited.
     group: Mutex<Option<i32>>,
+    /// The request that started it, as [`CreateRequest::once_key`] names it with the child's
+    /// generation.
+    once_key: Option<String>,
 }
 
 impl Terminal {
@@ -310,6 +391,14 @@ impl Registry {
 
     fn remove(&self, id: &str) -> Option<Arc<Terminal>> {
         self.lock().remove(id)
+    }
+
+    /// The terminal the request `key` started, if it is still here.
+    fn by_key(&self, key: &str) -> Option<String> {
+        self.lock()
+            .iter()
+            .find(|(_, terminal)| terminal.once_key.as_deref() == Some(key))
+            .map(|(id, _)| id.clone())
     }
 
     /// Whether there is room for one more terminal under `max`, forgetting ones whose command
@@ -366,12 +455,13 @@ fn registry() -> &'static Registry {
     TERMINALS.get_or_init(|| Registry(Mutex::new(HashMap::new())))
 }
 
-/// Start `req` in `cwd` and register it; its id.
+/// Start `req` in `cwd` and register it, started by the request `once_key`; its id.
 fn start(
     req: &CreateRequest,
     cwd: &Path,
     env: &HashMap<String, String>,
     limit: usize,
+    once_key: Option<String>,
 ) -> std::io::Result<String> {
     let mut command = program(req);
     command.current_dir(cwd);
@@ -392,6 +482,7 @@ fn start(
         exit: watch::Sender::new(None),
         exited_at: OnceLock::new(),
         group: Mutex::new(group),
+        once_key,
     });
     let readers = [
         stdout.map(|s| tokio::spawn(read_into(s, terminal.clone(), false))),
@@ -605,6 +696,7 @@ mod tests {
                 })),
                 exited_at,
                 group: Mutex::new(None),
+                once_key: None,
             })
         };
         let long_ago = Some(READ * 2);
@@ -634,6 +726,32 @@ mod tests {
         assert_eq!(registry.lock().len(), 3);
     }
 
+    /// A terminal is found by the request that started it, so the same request asked again gets
+    /// the same terminal rather than a second command.
+    #[test]
+    fn a_terminal_is_found_by_the_request_that_started_it() {
+        let registry = Registry(Mutex::new(HashMap::new()));
+        let keyed = |key: Option<&str>| {
+            Arc::new(Terminal {
+                output: Mutex::new(Output::new(16)),
+                exit: watch::Sender::new(None),
+                exited_at: OnceLock::new(),
+                group: Mutex::new(None),
+                once_key: key.map(str::to_owned),
+            })
+        };
+        registry
+            .lock()
+            .insert("term_1".into(), keyed(Some("1:\"w-term\"")));
+        registry.lock().insert("term_2".into(), keyed(None));
+        assert_eq!(registry.by_key("1:\"w-term\"").as_deref(), Some("term_1"));
+        assert_eq!(
+            registry.by_key("2:\"w-term\""),
+            None,
+            "another child's request"
+        );
+    }
+
     #[test]
     fn one_long_line_keeps_its_end() {
         let mut out = Output::new(4);
@@ -651,8 +769,9 @@ mod tests {
             env: vec![],
             cwd: None,
             output_byte_limit: None,
+            once_key: None,
         };
-        let id = start(&req, dir.path(), &HashMap::new(), 1024).unwrap();
+        let id = start(&req, dir.path(), &HashMap::new(), 1024, None).unwrap();
         let terminal = registry().get(&id).unwrap();
         let exit = terminal
             .exit
@@ -680,8 +799,9 @@ mod tests {
             env: vec![],
             cwd: None,
             output_byte_limit: None,
+            once_key: None,
         };
-        let id = start(&req, dir.path(), &HashMap::new(), 1024).unwrap();
+        let id = start(&req, dir.path(), &HashMap::new(), 1024, None).unwrap();
         let terminal = registry().get(&id).unwrap();
         let exit = terminal
             .exit
@@ -711,8 +831,9 @@ mod tests {
             env: vec![],
             cwd: None,
             output_byte_limit: None,
+            once_key: None,
         };
-        let id = start(&req, dir.path(), &HashMap::new(), 1024).unwrap();
+        let id = start(&req, dir.path(), &HashMap::new(), 1024, None).unwrap();
         let terminal = registry().get(&id).unwrap();
         terminal.kill();
         let exit = terminal

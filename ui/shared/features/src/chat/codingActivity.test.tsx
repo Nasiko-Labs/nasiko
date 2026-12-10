@@ -1,6 +1,7 @@
 /**
- * The pieces that show a harness turn by mode: the split/unified diff, the changed files, the mode notes, folded
- * thoughts, the turn summary, and how the calls and panels are laid out for `plan`, `ask`, `auto_edit` and `auto`.
+ * A harness turn's work log (one layout for every mode): the split/unified diff, the changed files with their counts,
+ * the mode line and notices, folded thoughts, a call's row and a group's, and how the log is laid out with the plan,
+ * the notices and a pending approval in their places.
  */
 import { render, screen, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
@@ -14,14 +15,12 @@ import {
   type CodingTool,
   type FileDiff,
 } from './codingEvents'
-import { summarize } from './codingSummary'
 import { ChangedFiles } from './components/ChangedFiles'
 import { CodingActivity } from './components/CodingActivity'
 import { FileDiffView } from './components/FileDiffView'
-import { ModeNotes } from './components/ModeNotes'
+import { ModeLine, ModeNotice } from './components/ModeNotes'
 import { Thoughts } from './components/Thoughts'
-import { ToolCallList } from './components/ToolCallList'
-import { TurnSummary } from './components/TurnSummary'
+import { ToolGroup, ToolRow } from './components/ToolCallList'
 
 const fold = (events: CodingEvent[], from = emptyCoding()): CodingState =>
   events.reduce(applyCoding, from)
@@ -118,17 +117,25 @@ describe('a diff, unified or side by side', () => {
 
 describe('the changed files', () => {
   const state = fold([
-    changes(file('src/a.rs'), file('src/b.rs', { added: 5, removed: 0, op: 'add' })),
+    changes(
+      file('/workspace/src/a.rs'),
+      file('/workspace/src/b.rs', { added: 5, removed: 0, op: 'add' }),
+    ),
   ])
 
-  it('names each file with its change and counts, and totals them', () => {
+  it('names each file in the workspace with its change and its +/- counts, and totals them', () => {
     render(<ChangedFiles files={changedFiles(state)} />)
-    expect(screen.getByText('2 files · +7 −1')).toBeInTheDocument()
+    const region = screen.getByRole('region', { name: 'Changed files' })
+    expect(within(region).getByText('2 files')).toBeInTheDocument()
     const rows = screen.getAllByTestId('changed-file')
     expect(rows).toHaveLength(2)
     expect(within(rows[0]!).getByText('src/a.rs')).toBeInTheDocument()
-    expect(within(rows[0]!).getByText('2 added')).toBeInTheDocument()
+    expect(within(rows[0]!).getByText('+2')).toHaveClass('text-success')
+    expect(within(rows[0]!).getByText('+2').parentElement).toHaveClass('font-mono')
+    expect(within(rows[0]!).getByText('−1')).toHaveClass('text-destructive')
+    expect(within(rows[0]!).getByText('2 added, 1 removed')).toBeInTheDocument()
     expect(within(rows[1]!).getByText('New file')).toBeInTheDocument()
+    expect(within(region).getAllByText('+7')).toHaveLength(1)
   })
 
   it('opens a file onto its diff', async () => {
@@ -142,7 +149,7 @@ describe('the changed files', () => {
 
   it('can start closed, with its totals still showing', () => {
     render(<ChangedFiles files={changedFiles(state)} defaultOpen={false} />)
-    expect(screen.getByText('2 files · +7 −1')).toBeInTheDocument()
+    expect(screen.getByText('2 files')).toBeInTheDocument()
     expect(screen.queryByTestId('changed-file')).not.toBeInTheDocument()
   })
 
@@ -152,7 +159,7 @@ describe('the changed files', () => {
   })
 })
 
-describe('the mode notes', () => {
+describe('the mode line and notices', () => {
   it('say the mode the turn runs in, in the picker’s names', () => {
     for (const [canonical, label] of [
       ['plan', 'Plan mode'],
@@ -160,29 +167,26 @@ describe('the mode notes', () => {
       ['auto_edit', 'Auto-edit mode'],
       ['auto', 'Auto mode'],
     ] as const) {
-      const { unmount } = render(<ModeNotes coding={fold([inMode(canonical)])} />)
+      const { unmount } = render(<ModeLine mode={fold([inMode(canonical)]).mode} />)
       expect(screen.getByText(label)).toBeInTheDocument()
       unmount()
     }
   })
 
   it('say why the mode is not what was asked, and the agent’s own mode', () => {
-    render(
-      <ModeNotes
-        coding={fold([
-          {
-            kind: 'mode',
-            frame: {
-              event: 'applied',
-              canonical: 'ask',
-              agent_mode_id: 'default',
-              by: 'nasiko',
-              warning: 'this agent allows at most ask, so auto runs as ask',
-            },
-          },
-        ])}
-      />,
-    )
+    const { mode } = fold([
+      {
+        kind: 'mode',
+        frame: {
+          event: 'applied',
+          canonical: 'ask',
+          agent_mode_id: 'default',
+          by: 'nasiko',
+          warning: 'this agent allows at most ask, so auto runs as ask',
+        },
+      },
+    ])
+    render(<ModeLine mode={mode} />)
     expect(screen.getByText('Ask mode')).toBeInTheDocument()
     expect(screen.getByText("the agent's “default” mode")).toBeInTheDocument()
     expect(
@@ -192,43 +196,41 @@ describe('the mode notes', () => {
 
   it('tell of a switch the agent made and of a call the mode refused', () => {
     render(
-      <ModeNotes
-        coding={fold([
-          inMode('plan'),
-          { kind: 'mode', frame: { event: 'switched', agent_mode_id: 'acceptEdits', by: 'agent' } },
-          {
-            kind: 'mode',
-            frame: {
-              event: 'denied',
-              tool_call_id: 'c1',
-              tool_kind: 'edit',
-              reason: 'plan mode never edits',
-            },
-          },
-        ])}
-      />,
+      <>
+        <ModeNotice notice={{ kind: 'switched', agentModeId: 'acceptEdits', by: 'agent' }} />
+        <ModeNotice
+          notice={{
+            kind: 'denied',
+            toolId: 'c1',
+            toolKind: 'edit',
+            reason: 'plan mode never edits',
+          }}
+        />
+      </>,
     )
     expect(screen.getByText('The agent switched to its “acceptEdits” mode.')).toBeInTheDocument()
     expect(screen.getByText('Refused edit: plan mode never edits')).toBeInTheDocument()
   })
 
   it('are not a live region: the page’s announcer is the only one', () => {
-    render(<ModeNotes coding={fold([inMode('plan')])} />)
+    render(<ModeLine mode={fold([inMode('plan')]).mode} />)
     expect(screen.queryByRole('alert')).not.toBeInTheDocument()
     expect(screen.queryByRole('status')).not.toBeInTheDocument()
   })
 
   it('draw nothing for a turn that has said nothing of its mode', () => {
-    const { container } = render(<ModeNotes coding={emptyCoding()} />)
+    const { container } = render(<ModeLine mode={null} />)
     expect(container).toBeEmptyDOMElement()
   })
 })
 
 describe('what the agent thought', () => {
-  it('is folded until opened', async () => {
-    render(<Thoughts text="First I will read the file." />)
+  it('is folded until opened, as "Thinking" while the turn runs and "Thought" after', async () => {
+    const { rerender } = render(<Thoughts text="First I will read the file." running />)
     expect(screen.queryByText('First I will read the file.')).not.toBeInTheDocument()
-    await userEvent.click(screen.getByRole('button', { name: /Thinking/ }))
+    expect(screen.getByRole('button', { name: 'Thinking' })).toBeInTheDocument()
+    rerender(<Thoughts text="First I will read the file." />)
+    await userEvent.click(screen.getByRole('button', { name: 'Thought' }))
     expect(screen.getByText('First I will read the file.')).toBeInTheDocument()
   })
 
@@ -238,186 +240,141 @@ describe('what the agent thought', () => {
   })
 })
 
-describe('the turn summary', () => {
-  it('names the files changed and the commands run, with the failures', () => {
-    const coding = fold([
-      changes(file('src/a.rs'), file('src/b.rs', { added: 5, removed: 0 })),
-      tool('c1', { kind: 'execute', title: 'Run tests', status: 'completed' }),
-      tool('c2', { kind: 'execute', title: 'Deploy', status: 'failed' }),
-      tool('c3', { kind: 'edit', status: 'completed' }),
-    ])
-    render(<TurnSummary summary={summarize(coding)} />)
-    const summary = screen.getByTestId('turn-summary')
-    expect(within(summary).getByText('Changed 2 files (+7 −1)')).toBeInTheDocument()
-    expect(within(summary).getByText('src/a.rs')).toBeInTheDocument()
-    expect(within(summary).getByText('Ran 2 commands, 1 failed')).toBeInTheDocument()
-    expect(within(summary).getByText('Run tests')).toBeInTheDocument()
-    expect(within(summary).getByText('Deploy')).toBeInTheDocument()
-    expect(within(summary).getByText('3 tool calls, 1 failed')).toBeInTheDocument()
+describe('a call’s row and a group’s', () => {
+  const call = (over: Partial<CodingTool>): CodingTool => ({
+    id: 'c1',
+    status: 'completed',
+    ...over,
   })
 
-  it('says so when nothing changed and nothing ran', () => {
-    render(<TurnSummary summary={summarize(emptyCoding())} />)
-    expect(screen.getByText('No files changed')).toBeInTheDocument()
-    expect(screen.getByText('Ran no commands')).toBeInTheDocument()
+  it('says what the call did, and is a plain line when there is nothing more to show', () => {
+    render(<ToolRow tool={call({ kind: 'execute', title: 'npm test' })} />)
+    const row = screen.getByTestId('tool-call')
+    expect(row).toHaveTextContent('Ran npm test')
+    expect(row).toHaveAttribute('data-status', 'completed')
+    expect(within(row).queryByRole('button')).not.toBeInTheDocument()
   })
 
-  it('names the first few and counts the rest', () => {
-    const many = Array.from({ length: 13 }, (_, i) => file(`f${i}.rs`))
-    render(<TurnSummary summary={summarize(fold([changes(...many)]))} />)
-    expect(screen.getByText('…and 3 more')).toBeInTheDocument()
-    expect(screen.queryByText('f12.rs')).not.toBeInTheDocument()
-  })
-})
-
-describe('the calls, by mode', () => {
-  const calls = fold([
-    tool('r', { kind: 'read', title: 'Read lib.rs', locations: [{ path: 'src/lib.rs', line: 4 }] }),
-    tool('s', { kind: 'search', title: 'Search TODO' }),
-    tool('e', { kind: 'edit', title: 'Edit lib.rs' }),
-  ])
-  const list = (mode: string | null, coding = calls) => (
-    <ToolCallList tools={Object.values(coding.tools)} mode={mode} />
-  )
-
-  it('in plan, shows a call that only reads or searches as one quiet line and the rest as rows', () => {
-    render(list('plan'))
-    const quiet = screen.getAllByTestId('tool-call-compact')
-    expect(quiet.map((row) => row.textContent)).toEqual([
-      expect.stringContaining('Read lib.rs'),
-      expect.stringContaining('Search TODO'),
-    ])
-    expect(within(quiet[0]!).getByText('src/lib.rs:4')).toBeInTheDocument()
-    expect(screen.getAllByTestId('tool-call')).toHaveLength(1)
-    expect(within(screen.getByTestId('tool-call')).getByText('Edit lib.rs')).toBeInTheDocument()
+  it('tints a failed call in the destructive color', () => {
+    render(<ToolRow tool={call({ kind: 'execute', title: 'npm test', status: 'failed' })} />)
+    expect(screen.getByText('Failed npm test')).toHaveClass('text-destructive')
   })
 
-  it('in plan, still gives a quiet call a full row when it failed, is risky or was refused', () => {
-    const coding = fold([
-      tool('f', { kind: 'read', title: 'Read secrets', status: 'failed' }),
-      tool('k', {
-        kind: 'search',
-        title: 'Search outside',
-        risk: { severity: 'high', reasons: [] },
-      }),
-      tool('d', {
-        kind: 'read',
-        title: 'Read denied',
-        authorization: { decision: 'deny', mode: 'plan', decided_by: 'mode_gate', enforced: true },
-      }),
-      tool('w', { kind: 'read', title: 'Read waiting', status: 'awaiting_approval' }),
-    ])
-    render(list('plan', coding))
-    expect(screen.queryByTestId('tool-call-compact')).not.toBeInTheDocument()
-    expect(screen.getAllByTestId('tool-call')).toHaveLength(4)
+  it('opens onto what the call does when the stream said more', async () => {
+    render(
+      <ToolRow
+        tool={call({
+          kind: 'read',
+          locations: [{ path: '/workspace/src/a.rs', line: 4 }],
+        })}
+      />,
+    )
+    const toggle = screen.getByRole('button', { name: /Read src\/a\.rs/ })
+    expect(toggle).toHaveAttribute('aria-expanded', 'false')
+    await userEvent.click(toggle)
+    expect(screen.getByText('src/a.rs:4')).toBeInTheDocument()
   })
 
-  it('in other modes, every call is a row', () => {
-    for (const mode of ['ask', 'auto_edit', null]) {
-      const { unmount } = render(list(mode))
-      expect(screen.getAllByTestId('tool-call')).toHaveLength(3)
-      expect(screen.queryByTestId('tool-call-compact')).not.toBeInTheDocument()
-      unmount()
-    }
-  })
-
-  it('in auto, folds them into one timeline that says how many, how many failed and what is going', async () => {
-    const coding = fold([
-      tool('a', { title: 'Edit a', status: 'completed' }),
-      tool('b', { title: 'Deploy', status: 'failed' }),
-      tool('c', { title: 'Run suite', status: 'in_progress' }),
-    ])
-    render(list('auto', coding))
-    const timeline = screen.getByTestId('tool-timeline')
+  it('counts a group’s calls in one sentence, says how many failed, and opens onto each', async () => {
+    const step = (tool: CodingTool) => ({ kind: 'tool' as const, key: tool.id, tool })
+    render(
+      <ToolGroup
+        steps={[
+          step(call({ id: 'a', kind: 'read', title: 'Read a.rs' })),
+          { kind: 'thought', key: 't', text: 'Now the tests.' },
+          step(call({ id: 'b', kind: 'read', title: 'Read b.rs' })),
+          step(call({ id: 'c', kind: 'execute', title: 'cargo test', status: 'failed' })),
+        ]}
+      />,
+    )
+    const group = screen.getByTestId('tool-group')
+    const toggle = within(group).getByRole('button')
+    expect(toggle).toHaveTextContent('Read 2 files, ran 1 command')
+    expect(toggle).toHaveTextContent('1 failed')
+    expect(within(group).queryByTestId('tool-call')).not.toBeInTheDocument()
+    await userEvent.click(toggle)
     expect(
-      within(timeline).getByText('3 tool calls · 1 failed · running: Run suite'),
-    ).toBeInTheDocument()
-    expect(within(timeline).queryByTestId('tool-call')).not.toBeInTheDocument()
-    await userEvent.click(within(timeline).getByRole('button', { name: /Timeline/ }))
-    expect(within(timeline).getAllByTestId('tool-call')).toHaveLength(3)
-  })
-
-  it('draws nothing for no calls in any mode', () => {
-    for (const mode of ['plan', 'auto', null]) {
-      const { container, unmount } = render(<ToolCallList tools={[]} mode={mode} />)
-      expect(container).toBeEmptyDOMElement()
-      unmount()
-    }
+      within(group)
+        .getAllByTestId('tool-call')
+        .map((row) => row.textContent),
+    ).toEqual(['Read a.rs', 'Read b.rs', 'Failed cargo test'])
+    // What the agent thought between them sits in its place, folded like any thought.
+    expect(
+      before(within(group).getByTestId('thoughts'), within(group).getAllByTestId('tool-call')[1]!),
+    ).toBe(true)
   })
 })
 
-describe('a harness turn laid out for its mode', () => {
+describe('a harness turn’s work log', () => {
   const events = (mode: string | null): CodingEvent[] => [
     ...(mode ? [inMode(mode)] : []),
-    { kind: 'plan', entries: [{ content: 'Fix it', status: 'in_progress', priority: 'high' }] },
+    { kind: 'message', text: 'Looking first.', final: false },
     { kind: 'thought', text: 'Let me look.' },
+    { kind: 'plan', entries: [{ content: 'Fix it', status: 'in_progress', priority: 'high' }] },
     tool('r', { kind: 'read', title: 'Read lib.rs' }),
     tool('e', { kind: 'edit', title: 'Edit lib.rs' }),
-    tool('x', { kind: 'execute', title: 'Run tests' }),
-    changes(file('src/lib.rs')),
+    {
+      kind: 'mode',
+      frame: { event: 'denied', tool_call_id: 'x', tool_kind: 'execute', reason: 'no commands' },
+    },
+    tool('x', { kind: 'execute', title: 'Run npm test', status: 'rejected' }),
+    { kind: 'message', text: 'Done: npm test was refused.', final: false },
+    changes(file('/workspace/src/lib.rs')),
   ]
-  const show = (mode: string | null, turnOver = true) =>
-    render(<CodingActivity coding={fold(events(mode))} turnOver={turnOver} />)
   const at = (id: string) => screen.getByTestId(id)
 
-  it('plan: the checklist first, then the calls, the quiet ones compact', () => {
-    show('plan')
-    expect(before(at('plan-checklist'), at('tool-calls'))).toBe(true)
-    expect(screen.getAllByTestId('tool-call-compact')).toHaveLength(1)
-    expect(screen.queryByTestId('turn-summary')).not.toBeInTheDocument()
-  })
-
-  it('ask: every call as a row, then the changed files', () => {
-    show('ask')
-    expect(screen.getAllByTestId('tool-call')).toHaveLength(3)
-    expect(before(at('tool-calls'), at('changed-files'))).toBe(true)
-    expect(screen.queryByTestId('turn-summary')).not.toBeInTheDocument()
-  })
-
-  it('auto_edit: the changed files first, open, then the calls', () => {
-    show('auto_edit')
-    expect(before(at('changed-files'), at('tool-calls'))).toBe(true)
-    expect(screen.getAllByTestId('changed-file')).toHaveLength(1)
-    expect(screen.queryByTestId('turn-summary')).not.toBeInTheDocument()
-  })
-
-  it('auto: one folded timeline, the changed files folded, and a summary once the turn is over', () => {
-    show('auto')
-    expect(screen.getByTestId('tool-timeline')).toBeInTheDocument()
-    expect(screen.queryByTestId('tool-calls')).not.toBeInTheDocument()
-    expect(screen.queryByTestId('changed-file')).not.toBeInTheDocument()
-    expect(within(at('changed-files')).getByText('1 file · +2 −1')).toBeInTheDocument()
-    const summary = at('turn-summary')
-    expect(within(summary).getByText('Changed 1 file (+2 −1)')).toBeInTheDocument()
-    expect(within(summary).getByText('Run tests')).toBeInTheDocument()
-  })
-
-  it('auto: no summary while the turn is still going', () => {
-    show('auto', false)
-    expect(screen.queryByTestId('turn-summary')).not.toBeInTheDocument()
-    expect(screen.getByTestId('tool-timeline')).toBeInTheDocument()
-  })
-
-  it('no mode known: the calls as rows, then the changed files', () => {
-    show(null)
-    expect(screen.getAllByTestId('tool-call')).toHaveLength(3)
-    expect(before(at('tool-calls'), at('changed-files'))).toBe(true)
-    expect(screen.queryByTestId('mode-notes')).not.toBeInTheDocument()
-  })
-
-  it('every mode: the mode, the plan and the thoughts, the thoughts folded', () => {
-    for (const mode of ['plan', 'ask', 'auto_edit', 'auto']) {
-      const { unmount } = show(mode)
-      expect(screen.getByTestId('mode-notes')).toBeInTheDocument()
-      expect(screen.getByTestId('plan-checklist')).toBeInTheDocument()
-      expect(screen.getByTestId('thoughts')).toBeInTheDocument()
+  it('is laid out the same in every mode, in the order things happened: mode, message, thinking, plan, the calls with the notice between, the files', () => {
+    for (const mode of ['plan', 'ask', 'auto_edit', 'auto', null]) {
+      const { unmount } = render(<CodingActivity coding={fold(events(mode))} running={false} />)
+      const message = screen.getByText('Looking first.')
+      if (mode) expect(before(at('mode-line'), message)).toBe(true)
+      else expect(screen.queryByTestId('mode-line')).not.toBeInTheDocument()
+      expect(before(message, at('thoughts'))).toBe(true)
+      expect(before(at('thoughts'), at('plan-checklist'))).toBe(true)
+      expect(before(at('plan-checklist'), at('tool-group'))).toBe(true)
+      expect(before(at('tool-group'), at('mode-notice'))).toBe(true)
+      expect(before(at('mode-notice'), at('tool-call'))).toBe(true)
+      expect(before(at('tool-call'), at('changed-files'))).toBe(true)
+      expect(at('tool-group')).toHaveTextContent('Read 1 file, edited 1 file')
+      expect(at('tool-call')).toHaveTextContent('Declined npm test')
+      expect(screen.getAllByTestId('changed-file')).toHaveLength(1)
       expect(screen.queryByText('Let me look.')).not.toBeInTheDocument()
+      // The message the turn ended on is its answer, shown as the reply, not in the log.
+      expect(screen.queryByText('Done: npm test was refused.')).not.toBeInTheDocument()
       unmount()
     }
+  })
+
+  it('leaves thinking at the end of a running turn to the live activity row', () => {
+    const coding = fold([tool('r', { kind: 'read' }), { kind: 'thought', text: 'Hmm.' }])
+    const { unmount } = render(<CodingActivity coding={coding} running />)
+    expect(screen.queryByTestId('thoughts')).not.toBeInTheDocument()
+    unmount()
+    render(<CodingActivity coding={coding} running={false} />)
+    expect(at('thoughts')).toHaveTextContent('Thought')
+  })
+
+  it('draws a pending approval in its call’s place, breaking the group', () => {
+    render(
+      <CodingActivity
+        coding={fold([
+          tool('a', { kind: 'read' }),
+          tool('b', { kind: 'edit', status: 'awaiting_approval' }),
+          tool('c', { kind: 'read' }),
+        ])}
+        running
+        approvals={new Map([['b', <p key="b">Approve b?</p>]])}
+      />,
+    )
+    const [first, second] = screen.getAllByTestId('tool-call')
+    const approval = screen.getByText('Approve b?')
+    expect(before(first!, approval)).toBe(true)
+    expect(before(approval, second!)).toBe(true)
+    expect(screen.queryByTestId('tool-group')).not.toBeInTheDocument()
   })
 
   it('says its mode on the block, for whoever styles or tests it', () => {
-    show('auto_edit')
+    render(<CodingActivity coding={fold(events('auto_edit'))} running />)
     expect(at('coding-activity')).toHaveAttribute('data-mode', 'auto_edit')
   })
 })

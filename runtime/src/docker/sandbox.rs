@@ -3,8 +3,9 @@
 //!
 //! Everything a later call needs (first port, transport, key) is recorded as
 //! container labels at creation, because `attach`/`list` only get a handle and
-//! not the spec. A resumed container is never recreated, so those labels are
-//! also what "resumed keeps the original spec" means in practice.
+//! not the spec. A resumed container is recreated only when it is stopped and
+//! the spec's image is now another (a tag moved to a newer build); otherwise
+//! those labels are also what "resumed keeps the original spec" means in practice.
 //!
 //! Not hardened yet: no read-only rootfs, tmpfs or capability drop. The harness images
 //! still write outside `/workspace`, so confining them would break them until they are
@@ -59,6 +60,9 @@ const LABEL_WORKLOAD: &str = "nasiko.com/workload";
 const WORKLOAD_SANDBOX: &str = "sandbox";
 const POLL_INTERVAL: Duration = Duration::from_millis(250);
 const CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long an accepted connection must stay open for a listener to be behind it. Docker's
+/// forwarding closes one with nothing behind it within milliseconds.
+const HELD_OPEN: Duration = Duration::from_millis(200);
 const STOP_GRACE_SECS: i64 = 10;
 
 /// Docker-backed [`SandboxProvider`]: container `nasiko-sbx-<key name>` per sandbox.
@@ -149,6 +153,14 @@ impl DockerSandboxProvider {
     ) -> Result<Option<T>> {
         let budget = self.config().operation_timeout;
         self.timed(budget, what, call, tolerated).await
+    }
+
+    /// The id of the image `image` names on this daemon; `None` when it has none by that name or
+    /// did not answer in time.
+    async fn image_id(&self, image: &str) -> Option<String> {
+        let call = self.client().inspect_image(image);
+        let found = tokio::time::timeout(self.config().operation_timeout, call).await;
+        found.ok()?.ok()?.id
     }
 
     /// `None` when the container does not exist.
@@ -299,6 +311,16 @@ impl DockerSandboxProvider {
             self.remove(&name).await?;
             existing = None;
         }
+        // A stopped container from another image than the spec names now (a rebuilt harness
+        // image) is recreated from it, as a first acquire would create it: the workspace and the
+        // scratch volume outlive the container, so its files stay. A running one is left alone.
+        if let Some(info) = existing.as_ref().filter(|info| is_stopped(info)) {
+            let current = self.image_id(&spec.image).await;
+            if runs_another_image(info, current.as_deref()) {
+                self.remove(&name).await?;
+                existing = None;
+            }
+        }
         let created = existing.is_none();
         let outcome = self.bring_up(spec, &name, existing).await;
         // A first acquire that fails leaves nothing behind: a container this call created and
@@ -316,7 +338,7 @@ impl DockerSandboxProvider {
         outcome
     }
 
-    /// Create (or resume) the container and wait until it accepts TCP.
+    /// Create (or resume) the container and wait until a server listens on its first port.
     async fn bring_up(
         &self,
         spec: &SandboxSpec,
@@ -328,7 +350,8 @@ impl DockerSandboxProvider {
                 self.create(spec).await?;
                 self.start(name).await?
             }
-            // A resumed sandbox keeps its original spec: resume it, never recreate it.
+            // A resumed sandbox keeps its original spec (one whose image moved while it was
+            // stopped was recreated above).
             Some(info) => {
                 warn_on_drift(name, &info, spec);
                 self.resume(name, &info).await?
@@ -340,9 +363,8 @@ impl DockerSandboxProvider {
         }
     }
 
-    /// Polls until the container runs and accepts TCP on its first port, or times out.
-    /// "Running" for this provider therefore means "accepting TCP", not just "process
-    /// started". A container seen exited or dead fails at once instead of timing out.
+    /// Polls until the container runs and a server listens on its first port, or times out.
+    /// "Running" for this provider therefore means "listening", not just "process started". A container seen exited or dead fails at once instead of timing out.
     async fn wait_ready(&self, name: &str) -> Result<()> {
         let deadline = tokio::time::Instant::now() + self.config().operation_timeout;
         loop {
@@ -353,7 +375,7 @@ impl DockerSandboxProvider {
             fail_if_exited(name, &info)?;
             if state_of(&info) == SandboxState::Running
                 && let Some(addr) = self.address(&info)?
-                && accepts_tcp(&addr).await
+                && is_listening(&addr).await
             {
                 return Ok(());
             }
@@ -400,12 +422,25 @@ struct Addr {
     port: String,
 }
 
-async fn accepts_tcp(addr: &Addr) -> bool {
+/// Whether a server listens at `addr`: a connection is accepted and stays open for [`HELD_OPEN`]
+/// (or the server speaks first). An accepted connection is not enough on its own: Docker's port
+/// forwarding accepts one to a published port while nothing in the container listens yet, then
+/// closes it at once.
+async fn is_listening(addr: &Addr) -> bool {
     let target = format!("{}:{}", addr.host, addr.port);
-    matches!(
-        tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(target)).await,
-        Ok(Ok(_))
-    )
+    let Ok(Ok(stream)) =
+        tokio::time::timeout(CONNECT_ATTEMPT_TIMEOUT, TcpStream::connect(target)).await
+    else {
+        return false;
+    };
+    let mut first = [0u8; 1];
+    match tokio::time::timeout(HELD_OPEN, stream.peek(&mut first)).await {
+        // Still open and waiting for us to speak.
+        Err(_elapsed) => true,
+        // Zero bytes is the forwarder closing; anything else is a server that speaks first.
+        Ok(Ok(read)) => read > 0,
+        Ok(Err(_reset)) => false,
+    }
 }
 
 /// Errors when a container we just started is already exited or dead.
@@ -607,6 +642,23 @@ fn require_running_for_stats(state: Option<SandboxState>, handle: &SandboxHandle
 
 fn is_dead(info: &ContainerInspectResponse) -> bool {
     info.state.as_ref().and_then(|s| s.status) == Some(ContainerStateStatusEnum::DEAD)
+}
+
+/// Created and never started, or exited: nothing runs in it.
+fn is_stopped(info: &ContainerInspectResponse) -> bool {
+    matches!(
+        info.state.as_ref().and_then(|s| s.status),
+        Some(ContainerStateStatusEnum::EXITED | ContainerStateStatusEnum::CREATED)
+    )
+}
+
+/// Whether the container runs another image than `current`, the id of the image its spec names
+/// now. Nothing to compare (the daemon has no image by that name) is not a difference.
+fn runs_another_image(info: &ContainerInspectResponse, current: Option<&str>) -> bool {
+    match (info.image.as_deref(), current) {
+        (Some(ran), Some(current)) => ran != current,
+        _ => false,
+    }
 }
 
 fn state_of(info: &ContainerInspectResponse) -> SandboxState {
@@ -1404,6 +1456,37 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_container_from_an_older_image_is_recreated_a_running_one_is_not() {
+        let container = |status, image: &str| ContainerInspectResponse {
+            image: Some(image.to_owned()),
+            state: Some(ContainerState {
+                status: Some(status),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let exited = container(ContainerStateStatusEnum::EXITED, "sha256:old");
+        assert!(is_stopped(&exited));
+        assert!(runs_another_image(&exited, Some("sha256:new")));
+        assert!(!runs_another_image(&exited, Some("sha256:old")));
+        assert!(
+            !runs_another_image(&exited, None),
+            "no image by that name: resume"
+        );
+        assert!(is_stopped(&container(
+            ContainerStateStatusEnum::CREATED,
+            "sha256:old"
+        )));
+        for live in [
+            ContainerStateStatusEnum::RUNNING,
+            ContainerStateStatusEnum::PAUSED,
+            ContainerStateStatusEnum::RESTARTING,
+        ] {
+            assert!(!is_stopped(&container(live, "sha256:old")), "{live:?}");
+        }
+    }
+
+    #[test]
     fn exited_container_fails_fast_with_its_status() {
         let info = ContainerInspectResponse {
             state: Some(ContainerState {
@@ -1416,5 +1499,54 @@ mod tests {
         let err = fail_if_exited("sbx", &info).unwrap_err();
         assert!(err.to_string().contains("exited with status 3"));
         assert!(fail_if_exited("sbx", &inspect(None, None)).is_ok());
+    }
+
+    /// A port on loopback served by `serve`, which gets each accepted connection.
+    async fn local_port(
+        serve: impl Fn(tokio::net::TcpStream) + Send + 'static,
+    ) -> (Addr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port().to_string();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                serve(stream);
+            }
+        });
+        let addr = Addr {
+            host: "127.0.0.1".to_owned(),
+            port,
+        };
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn a_port_that_closes_each_connection_at_once_has_nothing_listening_behind_it() {
+        // Docker's port forwarding accepts a connection to a published port even while nothing
+        // in the container listens, then closes it: right after `docker start`, before the
+        // sandbox's server is up.
+        let (addr, task) = local_port(drop).await;
+        assert!(!is_listening(&addr).await);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_port_that_holds_the_connection_open_is_served() {
+        let (addr, task) = local_port(|stream| {
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                drop(stream);
+            });
+        })
+        .await;
+        assert!(is_listening(&addr).await);
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_port_is_not_served() {
+        let (addr, task) = local_port(drop).await;
+        task.abort();
+        let _ = task.await;
+        assert!(!is_listening(&addr).await);
     }
 }

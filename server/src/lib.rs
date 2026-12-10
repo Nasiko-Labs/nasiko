@@ -204,19 +204,27 @@ where
             state.clone(),
             auth::require_auth,
         ));
-    build_app_with_user_router(state.clone(), fallback, users::router())
+    let app = build_app_with_user_router(state.clone(), fallback, users::router())
         .nest("/api", grant_routes.with_state(state.clone()))
         .merge(
             auth::login::public_router(rate_limit::SignInLimiter::per_minute(
                 &RateLimitStore::Redis(state.redis.clone()),
             ))
-            .with_state(state),
-        )
+            .with_state(state.clone()),
+        );
+    // Outermost: a request for an app preview's host is answered by the preview alone and never
+    // reaches a route, layer or page of the dashboard (`sessions::preview`).
+    sessions::preview::route_preview_hosts(app, &state)
 }
 
 /// Build the full control plane Axum application with a custom user orchestrator.
 /// EE server passes its own org-aware user orchestrator (which merges management_router
 /// and provides EE list/get handlers); OSS `build_app` passes `users::orchestrator()`.
+///
+/// The caller wraps the app it finishes from this one in
+/// [`sessions::preview::route_preview_hosts`], last, after its own routes and layers: those
+/// layers run after routing (they read `MatchedPath`), so the preview hosts cannot be split off
+/// in here without running them before it.
 pub fn build_app_with_user_router<F, T>(
     state: AppState,
     fallback: F,
@@ -242,8 +250,6 @@ where
                     .unwrap_or_default(),
             },
             ledger: state.usage_tracker.ledger(),
-            // The shared cell, so a sink a distribution installs later is the one used.
-            signals: state.signals.clone(),
             // Platform-key calls go through the in-process router, so any configured
             // provider (OpenAI, Vertex, Anthropic, ...) serves them and the router alone
             // writes their usage.
@@ -398,6 +404,13 @@ where
     let change_password_limiter = RateLimiter::new(&rate_limits, "change-password", 10, minute);
     // Each assessment is an S3 write; a human submits the form once or twice.
     let assessment_limiter = RateLimiter::new(&rate_limits, "assessments", 5, minute);
+    // Per caller: each stop of a subagent publishes to every replica.
+    let subagent_stop_limiter = RateLimiter::new(
+        &rate_limits,
+        "subagent-stop",
+        sessions::routes::subagent_stop::STOPS_PER_MINUTE,
+        minute,
+    );
     // Starting a MAF run is the single most expensive authenticated action in
     // the product: the executor makes 4 LLM calls minimum (plan, per-step
     // placeholder fill, per-step extraction, final synthesis) plus one agent
@@ -443,7 +456,7 @@ where
         .merge(assessment::router(assessment_limiter))
         .merge(overview::router(state.clone()))
         .merge(coding_agent_onboarding::router())
-        .merge(sessions::router())
+        .merge(sessions::router(subagent_stop_limiter))
         .merge(coding_agent_telemetry::router(state.clone()))
         .merge(evals::router())
         .merge(maf::router(maf_run_limiter, maf_read_limiter))

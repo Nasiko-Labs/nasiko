@@ -1,0 +1,433 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@agentclientprotocol/claude-agent-acp@0.115.1",
+    "agent_info": {
+      "name": "@agentclientprotocol/claude-agent-acp",
+      "title": "Claude Agent",
+      "version": "0.115.1"
+    },
+    "image": "nasiko/harness-claude-code:0.1.0",
+    "image_id": "sha256:c69e2886291b7e949671bc4b0ec8a906524f5c3ba30b6887d0b6b6271fe05be7",
+    "host_install": null,
+    "recorded": "2026-12-08",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_IMAGE=nasiko/harness-claude-code:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 subagent_frames_from_claude_code_image",
+    "model": "scripted"
+  },
+  "scenario": "subagent",
+  "root_session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+  "frames": [
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "_meta": {
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "abbe201a14bda5273",
+        "title": "Scout the host",
+        "description": "general-purpose",
+        "capabilities": {
+          "cancel": {}
+        },
+        "state": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "session_message",
+        "messageId": "toolu_launch",
+        "senderSessionId": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+        "recipientSessionId": "abbe201a14bda5273",
+        "content": [
+          {
+            "type": "text",
+            "text": "SCOUT-TASK: read /etc/hostname and report what it says."
+          }
+        ],
+        "recipientMessageId": "toolu_launch"
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "sessionUpdate": "session_message",
+        "messageId": "toolu_launch",
+        "senderSessionId": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+        "recipientSessionId": "abbe201a14bda5273",
+        "content": [
+          {
+            "type": "text",
+            "text": "SCOUT-TASK: read /etc/hostname and report what it says."
+          }
+        ],
+        "senderMessageId": "toolu_launch"
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+          {
+            "id": "agent",
+            "name": "Agent",
+            "description": "Subagent type",
+            "type": "select",
+            "currentValue": "general-purpose",
+            "options": [
+              {
+                "value": "general-purpose",
+                "name": "general-purpose"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+          {
+            "id": "effort",
+            "name": "Effort",
+            "description": "Current reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": [
+              {
+                "value": "medium",
+                "name": "Medium"
+              }
+            ]
+          },
+          {
+            "id": "mode",
+            "name": "Mode",
+            "description": "Session permission mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "default",
+            "options": [
+              {
+                "value": "default",
+                "name": "Manual",
+                "description": "Always ask before making changes"
+              }
+            ]
+          },
+          {
+            "id": "agent",
+            "name": "Agent",
+            "description": "Subagent type",
+            "type": "select",
+            "currentValue": "general-purpose",
+            "options": [
+              {
+                "value": "general-purpose",
+                "name": "general-purpose"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "sessionUpdate": "config_option_update",
+        "configOptions": [
+          {
+            "id": "model",
+            "name": "Model",
+            "category": "model",
+            "type": "select",
+            "currentValue": "claude-test",
+            "options": [
+              {
+                "value": "claude-test",
+                "name": "claude-test"
+              }
+            ]
+          },
+          {
+            "id": "effort",
+            "name": "Effort",
+            "description": "Current reasoning effort",
+            "category": "thought_level",
+            "type": "select",
+            "currentValue": "medium",
+            "options": [
+              {
+                "value": "medium",
+                "name": "Medium"
+              }
+            ]
+          },
+          {
+            "id": "mode",
+            "name": "Mode",
+            "description": "Session permission mode",
+            "category": "mode",
+            "type": "select",
+            "currentValue": "default",
+            "options": [
+              {
+                "value": "default",
+                "name": "Manual",
+                "description": "Always ask before making changes"
+              }
+            ]
+          },
+          {
+            "id": "agent",
+            "name": "Agent",
+            "description": "Subagent type",
+            "type": "select",
+            "currentValue": "general-purpose",
+            "options": [
+              {
+                "value": "general-purpose",
+                "name": "general-purpose"
+              }
+            ]
+          }
+        ],
+        "_meta": {
+          "claudeCode": {
+            "parentToolUseId": "toolu_launch"
+          }
+        }
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_read",
+        "sessionUpdate": "tool_call",
+        "name": "Read",
+        "rawInput": {
+          "file_path": "/etc/hostname"
+        },
+        "status": "pending",
+        "title": "Read /etc/hostname",
+        "kind": "read",
+        "content": [],
+        "locations": [
+          {
+            "path": "/etc/hostname",
+            "line": 1
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "abbe201a14bda5273",
+        "state": {
+          "state": "requires_action"
+        }
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "permission_request": {
+        "toolCall": {
+          "toolCallId": "toolu_scout_read",
+          "name": "Read",
+          "status": "pending",
+          "rawInput": {
+            "file_path": "/etc/hostname"
+          },
+          "title": "Read /etc/hostname",
+          "kind": "read",
+          "content": [],
+          "locations": [
+            {
+              "path": "/etc/hostname",
+              "line": 1
+            }
+          ],
+          "_meta": {
+            "claudeCode": {
+              "toolName": "Read",
+              "parentToolUseId": "toolu_launch"
+            }
+          }
+        },
+        "options": [
+          {
+            "optionId": "allow-once",
+            "name": "Yes",
+            "kind": "allow_once"
+          },
+          {
+            "optionId": "allow-with-updates",
+            "name": "Yes, allow reading from etc/ during this session",
+            "kind": "allow_always"
+          },
+          {
+            "optionId": "reject",
+            "name": "No",
+            "kind": "reject_once"
+          }
+        ],
+        "sessionId": "abbe201a14bda5273"
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "abbe201a14bda5273",
+        "state": {
+          "state": "running"
+        }
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolResponse": {
+              "type": "text",
+              "file": {
+                "filePath": "/etc/hostname",
+                "content": "a3f3e232d32b\n",
+                "numLines": 2,
+                "startLine": 1,
+                "totalLines": 2
+              }
+            },
+            "toolName": "Read",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_read",
+        "sessionUpdate": "tool_call_update"
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Read",
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "toolCallId": "toolu_scout_read",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "1\ta3f3e232d32b\n2\t",
+        "content": [
+          {
+            "type": "content",
+            "content": {
+              "type": "text",
+              "text": "```\n1\ta3f3e232d32b\n2\t\n```"
+            }
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "abbe201a14bda5273",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "SCOUT-REPORT: the hostname file was read."
+        },
+        "_meta": {
+          "claudeCode": {
+            "parentToolUseId": "toolu_launch"
+          }
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "subagent_update",
+        "sessionId": "abbe201a14bda5273",
+        "state": {
+          "state": "idle",
+          "stopReason": "end_turn"
+        }
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "session_message",
+        "messageId": "toolu_launch:reply",
+        "senderSessionId": "abbe201a14bda5273",
+        "recipientSessionId": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+        "content": [
+          {
+            "type": "text",
+            "text": "SCOUT-REPORT: the hostname file was read."
+          }
+        ]
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "done"
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "b7c32c97-0951-481d-89cc-7c05d5ad661a",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "cost": {
+          "amount": 0.00012,
+          "currency": "USD"
+        },
+        "_meta": {
+          "_claude/origin": {
+            "kind": "human"
+          },
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "turn_end": "end_turn"
+    }
+  ]
+}

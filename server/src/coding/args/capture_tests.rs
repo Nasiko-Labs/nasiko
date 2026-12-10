@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use nasiko_acp_client::sdk::schema::v1::SessionUpdate;
+use nasiko_acp_client::sdk::v1::schema::SessionUpdate;
 use serde_json::Value;
 
 use super::*;
@@ -83,12 +83,14 @@ fn dir_name(path: &Path) -> String {
 }
 
 /// What a client is left holding for the capture's one tool call: the last `args` it was sent, and
-/// the last `risk`, after every frame is replayed in the order the adapter wrote them.
+/// the last `risk`, after every frame is replayed in the order the adapter wrote them. A permission
+/// request gives the call the files it names when its updates named none, as the ACP client does
+/// (`nasiko_acp_client`'s `tool_calls`).
 fn replay(capture: &Capture) -> (Option<Value>, Option<Value>) {
     let mut stream = EventStream::new("sess".into(), "turn".into(), capture.adapter.clone());
     let (mut args, mut risk) = (None, None);
-    for update in capture.doc["session_updates"].as_array().unwrap() {
-        let update: SessionUpdate = serde_json::from_value(update.clone()).unwrap_or_else(|e| {
+    for update in frames(capture) {
+        let update: SessionUpdate = serde_json::from_value(update).unwrap_or_else(|e| {
             panic!(
                 "{}/{}: not an ACP update: {e}",
                 capture.adapter, capture.scenario
@@ -105,6 +107,40 @@ fn replay(capture: &Capture) -> (Option<Value>, Option<Value>) {
         risk = event.get("risk").cloned().or(risk);
     }
     (args, risk)
+}
+
+/// The capture's updates in the order the adapter wrote them, each permission request standing for
+/// the update the client makes of it: the files it names, when no update before it named any.
+fn frames(capture: &Capture) -> Vec<Value> {
+    let mut updates = capture.doc["session_updates"].as_array().unwrap().iter();
+    let mut requests = capture.doc["permission_requests"]
+        .as_array()
+        .unwrap()
+        .iter();
+    let mut located = false;
+    let mut frames = Vec::new();
+    for kind in capture.doc["wire_order"].as_array().unwrap() {
+        let frame = match kind.as_str() {
+            Some("update") => updates.next().cloned(),
+            _ => requests
+                .next()
+                .map(|request| &request["toolCall"])
+                .filter(|call| {
+                    !located && call["locations"].as_array().is_some_and(|l| !l.is_empty())
+                })
+                .map(|call| {
+                    serde_json::json!({
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": call["toolCallId"],
+                        "locations": call["locations"],
+                    })
+                }),
+        };
+        let Some(frame) = frame else { continue };
+        located |= frame["locations"].as_array().is_some_and(|l| !l.is_empty());
+        frames.push(frame);
+    }
+    frames
 }
 
 /// One file of a card, as the checks below compare it: its operation, its file name, and why it is
@@ -165,26 +201,30 @@ fn expected(adapter: &str, scenario: &str) -> (&'static str, Vec<Shown>) {
             acp,
             vec![shown("add", "builtin_write_new.txt", "base_unread")],
         ),
-        ("codex", "apply_patch_add") => {
-            (parsed, vec![shown("add", "codex_patch_add.txt", "exact")])
-        }
+        // Codex 2.13 streams a patch as ACP diffs, its own kind of each in `_meta.kind`, a move's
+        // only under the path it ends up at; its permission request names where each starts.
+        ("codex", "apply_patch_add") => (
+            acp,
+            vec![shown("add", "codex_patch_add.txt", "base_unread")],
+        ),
         ("codex", "apply_patch_delete") => (
-            parsed,
-            vec![shown("delete", "codex_patch_delete.txt", "exact")],
+            acp,
+            vec![shown("delete", "codex_patch_delete.txt", "base_unread")],
         ),
         ("codex", "apply_patch_update") => (
-            parsed,
-            vec![shown("modify", "codex_patch_update.txt", "exact")],
+            acp,
+            vec![shown("modify", "codex_patch_update.txt", "snippet_only")],
         ),
-        ("codex", "apply_patch_update_move") => {
-            (parsed, vec![shown("move", "codex_patch_to.txt", "exact")])
-        }
+        ("codex", "apply_patch_update_move") => (
+            acp,
+            vec![shown("move", "codex_patch_to.txt", "snippet_only")],
+        ),
         ("codex", "apply_patch_multi_file") => (
-            parsed,
+            acp,
             vec![
-                shown("add", "codex_multi_new.txt", "exact"),
-                shown("delete", "codex_multi_gone.txt", "exact"),
-                shown("modify", "codex_multi_old.txt", "exact"),
+                shown("add", "codex_multi_new.txt", "base_unread"),
+                shown("delete", "codex_multi_gone.txt", "base_unread"),
+                shown("modify", "codex_multi_old.txt", "snippet_only"),
             ],
         ),
         ("opencode", "edit") => (
@@ -279,7 +319,7 @@ fn the_captures_are_the_ones_the_readme_lists() {
     let count = |adapter: &str| captures().iter().filter(|c| c.adapter == adapter).count();
     assert_eq!(
         (count("opencode"), count("claude-code"), count("codex")),
-        (9, 8, 5),
+        (9, 7, 5),
         "a capture was added or removed: update the README table and `expected`"
     );
 }
@@ -291,15 +331,6 @@ fn every_capture_is_the_card_its_adapters_shape_gets() {
         let args =
             args.unwrap_or_else(|| panic!("{}/{}: no card", capture.adapter, capture.scenario));
         let name = format!("{}/{}", capture.adapter, capture.scenario);
-        if capture.scenario == "builtin_notebook_edit" {
-            // Claude Code's `NotebookEdit` sends a cell's text, not a diff.
-            assert_eq!(args["view"], "raw", "{name}");
-            assert_eq!(
-                args["note"], "Notebook cell edit: no diff for notebooks.",
-                "{name}"
-            );
-            continue;
-        }
         let (source, files) = expected(&capture.adapter, &capture.scenario);
         assert_eq!(args["view"], "diff", "{name}: {args}");
         assert_eq!(args["diff_source"], source, "{name}");
@@ -309,7 +340,8 @@ fn every_capture_is_the_card_its_adapters_shape_gets() {
 
 #[test]
 fn a_move_shows_the_file_it_moves_from() {
-    // The ACP diff Codex sends names only the new path; the card must still say what is removed.
+    // The ACP diff Codex sends names only the new path, and its permission request the old one;
+    // the card must still say what is removed.
     for capture in captures()
         .iter()
         .filter(|c| c.scenario == "apply_patch_update_move")
@@ -379,6 +411,7 @@ fn reading_the_file_gives_the_diff_opencode_computed_for_a_replace_all() {
         title: None,
         raw_input: Some(&input),
         diffs: &[],
+        declared: &[],
         meta: None,
         locations: &[],
         mcp: None,

@@ -2,9 +2,26 @@
 //!
 //! Delivery is pull-based: the [`FrameBuffer`] is the only outbound queue. Whichever client is
 //! current pops from it, so a takeover or a dead socket never strands frames in a per-client
-//! channel. Without client-side acks the one in-flight frame is the floor of what can go wrong:
-//! it may be delivered twice, delivered only to the replaced client, or (after a send timeout)
-//! re-queued behind frames the new client already received.
+//! channel. Notifications and responses go to one client at most: whichever pops them.
+//!
+//! An agent-to-client request (a frame with both `method` and `id`: a permission prompt, a file
+//! or terminal call) is delivered at least once: the shim gives it out again until an answer to it
+//! reaches the shim, because the adapter waits for that answer however long it takes. A request
+//! given to a client that detaches or is replaced before its answer arrives goes to the next
+//! client, first: ahead of every frame no client has been given, in the order the requests were
+//! first delivered. So a client may be given a request it already acted on, when its answer never
+//! reached the shim (the socket died, or the client went away between acting and answering), and
+//! must expect that. A takeover also gives the new client a request the replaced one may still be
+//! receiving. A response carrying the request's id, from any client, settles it and is forwarded
+//! as usual; when two clients answer the same request, the adapter receives a second answer for
+//! an id it no longer waits on. A response for an id the shim does not track is forwarded too.
+//!
+//! Requests belong to their child. Once it exits they are no longer tracked (one still buffered is
+//! delivered once, like any frame), and a new child starts with none.
+//!
+//! Without client-side acks the one in-flight notification or response is the floor of what can
+//! go wrong: it may be delivered twice, delivered only to the replaced client, or (after a send
+//! timeout) re-queued behind frames the new client already received.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,7 +41,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-use crate::buffer::{FrameBuffer, PushOutcome};
+use crate::buffer::{Frame, FrameBuffer, PushOutcome, Unanswered, response_id};
 use crate::child::{self, Shutdown, Signalled, SpawnedChild, StdoutEnd};
 use crate::control::{self, child_state};
 use crate::handshake::{Handshake, Launch, Mode, NO_COMMAND_MESSAGE};
@@ -77,6 +94,9 @@ pub struct Config {
     pub files: Vec<crate::files::FileSpec>,
     /// Whether the session is configured by environment or by `POST /control/configure`.
     pub mode: Mode,
+    /// Ports besides its own that the shim never lists nor proxies a preview to: the
+    /// supervisor's, in a harness agent's pod.
+    pub reserved_ports: Vec<u16>,
 }
 
 #[derive(Clone)]
@@ -94,16 +114,54 @@ struct InitializeCache {
 
 struct Inner {
     buffer: FrameBuffer,
+    /// How many notifications the buffer has dropped since the shim started, full while no client
+    /// read: a client that reconnects can tell that it missed some.
+    evicted: u64,
+    /// Requests the agent sent that a client was given and has not answered.
+    unanswered: Unanswered,
     current: Option<u64>,
     exit: Option<Exit>,
     initialize: InitializeCache,
 }
 
+/// A frame on its way to a client.
+struct Outbound {
+    text: Arc<str>,
+    /// An agent-to-client request tracked in [`Unanswered`] until a client answers it.
+    tracked: bool,
+}
+
 impl Inner {
-    /// Buffers a frame, warning once when the buffer must grow past its limit.
-    fn buffer_frame(&mut self, frame: String) {
-        if let PushOutcome::OverLimit { first: true } = self.buffer.push(frame) {
-            tracing::warn!("frame buffer over limit with only id-bearing frames; growing");
+    /// The next frame for `client`: a request an earlier client left unanswered, else the oldest
+    /// buffered frame. While the child lives, a request is tracked as given to `client` until it
+    /// is answered; once it has exited, a buffered request goes out once like any other frame.
+    fn take_next(&mut self, client: u64) -> Option<Outbound> {
+        if let Some(text) = self.unanswered.redeliver_to(client) {
+            return Some(Outbound {
+                text,
+                tracked: true,
+            });
+        }
+        let (text, request_id) = self.buffer.pop_front()?.into_parts();
+        let tracked = match request_id {
+            Some(id) if self.exit.is_none() => {
+                self.unanswered.track(client, id, text.clone());
+                true
+            }
+            _ => false,
+        };
+        Some(Outbound { text, tracked })
+    }
+
+    /// Buffers a frame, counting a notification it drops, and warning once when the buffer must
+    /// grow past its limit.
+    fn buffer_frame(&mut self, frame: Frame) {
+        match self.buffer.push(frame) {
+            PushOutcome::EvictedNotification => self.evicted += 1,
+            PushOutcome::OverLimit { first: true } => {
+                tracing::warn!("frame buffer over limit with only id-bearing frames; growing");
+            }
+            PushOutcome::Stored | PushOutcome::OverLimit { first: false } => {}
         }
     }
 
@@ -148,10 +206,15 @@ pub(crate) struct Relay {
     workspace_notice: Mutex<Option<String>>,
     handshake: Handshake,
     sampler: Sampler,
+    /// Names this run of the shim: a fresh random id each time the process starts, reported on
+    /// `/control/status` beside `child_generation`, so a caller that saw the same pair before knows
+    /// it reaches the very harness process it talked to then (the counter starts over with the
+    /// process).
+    boot_id: String,
 }
 
 enum Next {
-    Frame(String),
+    Frame(Outbound),
     Idle,
     Replaced,
     Exited(Exit),
@@ -168,6 +231,8 @@ impl Relay {
         Self {
             inner: Mutex::new(Inner {
                 buffer: FrameBuffer::new(buffer_lines),
+                evicted: 0,
+                unanswered: Unanswered::default(),
                 current: None,
                 exit: None,
                 initialize: InitializeCache::default(),
@@ -182,11 +247,22 @@ impl Relay {
             workspace_notice: Mutex::new(None),
             handshake,
             sampler: Sampler::default(),
+            boot_id: new_boot_id(),
         }
     }
 
     pub(crate) fn handshake(&self) -> &Handshake {
         &self.handshake
+    }
+
+    /// This run of the shim's id (see the field).
+    pub(crate) fn boot_id(&self) -> &str {
+        &self.boot_id
+    }
+
+    /// How many of the harness's notifications the shim has dropped since it started.
+    pub(crate) fn evicted_notifications(&self) -> u64 {
+        self.lock().evicted
     }
 
     pub(crate) fn sampler(&self) -> &Sampler {
@@ -237,8 +313,8 @@ impl Relay {
     }
 
     /// Starts over with a new child: its stdin replaces the old one, and everything the old child
-    /// left behind (buffered frames, the cached `initialize` answer, a client attached to it) is
-    /// dropped, since none of it means anything to the new one.
+    /// left behind (buffered frames, its unanswered requests, the cached `initialize` answer, a
+    /// client attached to it) is dropped, since none of it means anything to the new one.
     fn reset_for_new_child(&self, stdin: mpsc::Sender<String>) {
         *self
             .stdin
@@ -246,6 +322,7 @@ impl Relay {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = stdin;
         let mut inner = self.lock();
         inner.buffer = FrameBuffer::new(self.buffer_lines);
+        inner.unanswered = Unanswered::default();
         inner.initialize = InitializeCache::default();
         inner.current = None;
         inner.exit = None;
@@ -255,27 +332,37 @@ impl Relay {
 
     /// Queues one child stdout line for whichever client is (or later becomes) current.
     fn on_child_line(&self, line: String) {
+        // Classified before the lock is taken: a line can carry a whole file.
+        let frame = Frame::new(line);
         let mut inner = self.lock();
-        inner.capture_initialize_response(&line);
-        inner.buffer_frame(line);
+        inner.capture_initialize_response(frame.text());
+        inner.buffer_frame(frame);
         drop(inner);
         self.wake.notify_waiters();
     }
 
-    /// Makes a new client current; the previous one notices and closes itself with 1012.
+    /// Makes a new client current; the previous one notices and closes itself with 1012. The
+    /// requests the previous one was given and did not answer are released in the same step, so
+    /// the new client is given them before anything else.
     fn attach(&self) -> u64 {
         let id = self.next_client_id.fetch_add(1, Ordering::Relaxed);
-        self.lock().current = Some(id);
+        let mut inner = self.lock();
+        if let Some(replaced) = inner.current.replace(id) {
+            inner.unanswered.release(replaced);
+        }
+        drop(inner);
         self.wake.notify_waiters();
         id
     }
 
-    /// Releases the client slot if `id` still holds it. Undelivered frames stay buffered.
+    /// Releases the client slot if `id` still holds it, and the requests `id` was given and did
+    /// not answer, for the next client. Undelivered frames stay buffered.
     fn detach(&self, id: u64) {
         let mut inner = self.lock();
         if inner.current == Some(id) {
             inner.current = None;
         }
+        inner.unanswered.release(id);
     }
 
     /// What client `id` should do next: send a frame, wait, or finish.
@@ -284,7 +371,7 @@ impl Relay {
         if inner.current != Some(id) {
             return Next::Replaced;
         }
-        if let Some(frame) = inner.buffer.pop_front() {
+        if let Some(frame) = inner.take_next(id) {
             return Next::Frame(frame);
         }
         match &inner.exit {
@@ -293,15 +380,21 @@ impl Relay {
         }
     }
 
-    /// Returns a popped-but-undelivered frame to the head of the queue.
-    fn return_frame(&self, frame: String) {
+    /// Takes back a frame whose send failed. A tracked request stays tracked, so the sender's
+    /// detach releases it for the next client; anything else returns to the head of the queue.
+    fn return_unsent(&self, frame: Outbound) {
+        if frame.tracked {
+            return;
+        }
+        let frame = Frame::new(frame.text);
         self.lock().buffer.push_front(frame);
         self.wake.notify_waiters();
     }
 
     /// Decides what to do with a frame from the client: `Some` is forwarded to the child.
     ///
-    /// A repeated `initialize` (a fresh client after a sandbox resume) is answered from the
+    /// An answer to a request the child sent settles that request, so no later client is given it
+    /// again. A repeated `initialize` (a fresh client after a sandbox resume) is answered from the
     /// cached first response instead, because the child is already initialised.
     ///
     /// Known race: a second `initialize` that arrives before the first response is cached is
@@ -309,6 +402,7 @@ impl Relay {
     /// not cached, so a failed `initialize` is retried against the child.
     fn route_inbound(&self, text: String) -> Option<String> {
         self.announce_workspace_failure(&text);
+        self.settle_answered_request(&text);
         let Some(id) = initialize_request(&text) else {
             return Some(text);
         };
@@ -319,10 +413,23 @@ impl Relay {
         };
         tracing::debug!("replaying cached initialize response");
         let reply = json!({"jsonrpc": "2.0", "id": id, "result": result});
-        inner.buffer_frame(reply.to_string());
+        inner.buffer_frame(Frame::new(reply.to_string()));
         drop(inner);
         self.wake.notify_waiters();
         None
+    }
+
+    /// When `text` is a response, stops tracking the request it answers, whichever client that
+    /// request was given to. A response for an id nobody tracks changes nothing.
+    fn settle_answered_request(&self, text: &str) {
+        // Read only while a request waits, and outside the lock: a client frame can be large.
+        if self.lock().unanswered.is_empty() {
+            return;
+        }
+        let Some(id) = response_id(text) else {
+            return;
+        };
+        self.lock().unanswered.answer(&id);
     }
 
     /// When `text` is a `session/prompt` and the workspace clone failed, queues an agent message
@@ -351,19 +458,22 @@ impl Relay {
                 }
             }
         });
+        let frame = Frame::new(update.to_string());
         let mut inner = self.lock();
-        inner.buffer_frame(update.to_string());
+        inner.buffer_frame(frame);
         drop(inner);
         self.wake.notify_waiters();
     }
 
-    /// Records the child's exit. Returns whether a client is attached to be told.
+    /// Records the child's exit and forgets its unanswered requests: nothing is left to answer
+    /// them. Returns whether a client is attached to be told.
     fn mark_exited(&self, code: u16, reason: &str) -> bool {
         let mut inner = self.lock();
         inner.exit = Some(Exit {
             code,
             reason: reason.to_owned(),
         });
+        inner.unanswered = Unanswered::default();
         let attached = inner.current.is_some();
         drop(inner);
         self.wake.notify_waiters();
@@ -374,10 +484,23 @@ impl Relay {
         self.lock().exit.is_some()
     }
 
-    fn snapshot(&self) -> (bool, usize) {
+    fn occupancy(&self) -> Occupancy {
         let inner = self.lock();
-        (inner.current.is_some(), inner.buffer.len())
+        Occupancy {
+            attached: inner.current.is_some(),
+            buffered: inner.buffer.len(),
+            unanswered: inner.unanswered.len(),
+        }
     }
+}
+
+/// What `/healthz` reports about the relay while the child runs.
+struct Occupancy {
+    attached: bool,
+    /// Frames no client has been given yet.
+    buffered: usize,
+    /// Requests the child sent that wait for a client's answer.
+    unanswered: usize,
 }
 
 /// The session id of a `session/prompt` request.
@@ -395,6 +518,23 @@ fn prompt_session_id(text: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// A random id for one run of the shim: 128 bits from the standard library's per-process random
+/// hasher keys (seeded from the operating system), mixed with the clock and the pid. An identity,
+/// not a secret.
+fn new_boot_id() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_nanos());
+    let half = || {
+        let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+        hasher.write_u128(nanos);
+        hasher.write_u32(std::process::id());
+        hasher.finish()
+    };
+    format!("{:016x}{:016x}", half(), half())
+}
+
 /// Returns the request id when `text` is an `initialize` request.
 fn initialize_request(text: &str) -> Option<Value> {
     if !text.contains(METHOD_INITIALIZE) {
@@ -407,17 +547,23 @@ fn initialize_request(text: &str) -> Option<Value> {
     frame.get("id").cloned()
 }
 
-/// Builds the router: `/healthz`, `/acp`, `POST /control/restart`, the control routes and the
-/// workspace reads (`/control/file`, `/control/git-diff`).
-fn router(relay: Arc<Relay>) -> Router {
+/// Builds the router: `/healthz`, `/acp`, `POST /control/restart`, the control routes, the
+/// workspace reads (`/control/file`, `/control/git-diff`, `/control/list`, `/control/file-raw`),
+/// the writes and commands run for the agent (`/control/write-file`, `/control/terminal/*`) and
+/// the previews (`/control/ports`, `/preview/{port}/*`), which never reach `closed_ports`.
+fn router(relay: Arc<Relay>, closed_ports: Vec<u16>) -> Router {
+    let previews = crate::preview::routes(relay.clone(), closed_ports);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/acp", get(acp_upgrade))
         .route("/control/restart", post(restart_child))
         .merge(control::routes())
         .merge(crate::inspect::routes())
+        .merge(crate::listing::routes())
+        .merge(crate::download::routes())
         .merge(crate::terminal::routes())
         .with_state(relay)
+        .merge(previews)
 }
 
 /// `POST /control/restart`: replace the harness child with a fresh one, same bearer as `/acp`.
@@ -456,7 +602,7 @@ async fn restart_child(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> R
 }
 
 async fn healthz(State(relay): State<Arc<Relay>>) -> Response {
-    let (attached, buffered) = relay.snapshot();
+    let occupancy = relay.occupancy();
     let state = child_state(&relay);
     // A gone child fails the probe in env mode, where the shim is about to exit. A handshake
     // shim stays up for the server to reconfigure, so its actor is alive and healthy.
@@ -468,8 +614,13 @@ async fn healthz(State(relay): State<Arc<Relay>>) -> Response {
             .into_response();
     }
     if state == control::ChildState::Running {
-        return axum::Json(json!({"child": "running", "attached": attached, "buffered": buffered}))
-            .into_response();
+        return axum::Json(json!({
+            "child": "running",
+            "attached": occupancy.attached,
+            "buffered": occupancy.buffered,
+            "unanswered": occupancy.unanswered,
+        }))
+        .into_response();
     }
     axum::Json(json!({"child": state.as_str()})).into_response()
 }
@@ -560,8 +711,8 @@ async fn pump(relay: &Relay, id: u64, socket: &mut WebSocket) -> Step {
         match relay.next_for(id) {
             Next::Idle => return Step::Continue,
             Next::Frame(frame) => {
-                if !send(socket, Message::Text(frame.clone().into())).await {
-                    relay.return_frame(frame);
+                if !send(socket, Message::Text(frame.text.as_ref().into())).await {
+                    relay.return_unsent(frame);
                     return Step::End;
                 }
             }
@@ -854,7 +1005,11 @@ pub async fn run(config: Config, bound: Option<oneshot::Sender<SocketAddr>>) -> 
         let _ = bound.send(addr);
     }
     // Detached on purpose: in env mode `/healthz` answers 503 until the process exits.
-    tokio::spawn(axum::serve(listener, router(relay.clone())).into_future());
+    let closed_ports = [addr.port()]
+        .into_iter()
+        .chain(config.reserved_ports)
+        .collect();
+    tokio::spawn(axum::serve(listener, router(relay.clone(), closed_ports)).into_future());
 
     loop {
         let Some(mut running) = live.take() else {
@@ -948,6 +1103,20 @@ mod tests {
         )
     }
 
+    /// The text of the next frame for `client`, or a panic naming what came instead.
+    fn next_text(relay: &Relay, client: u64) -> String {
+        match relay.next_for(client) {
+            Next::Frame(frame) => frame.text.to_string(),
+            Next::Idle => panic!("expected a frame, the queue is empty"),
+            Next::Replaced => panic!("expected a frame, the client was replaced"),
+            Next::Exited(_) => panic!("expected a frame, the child exited"),
+        }
+    }
+
+    fn request(id: &str) -> String {
+        format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"session/request_permission"}}"#)
+    }
+
     #[test]
     fn bearer_comparison_requires_the_same_bytes() {
         assert!(constant_time_eq(b"s3cret", b"s3cret"));
@@ -968,10 +1137,7 @@ mod tests {
         let second = relay.attach();
         assert!(matches!(relay.next_for(first), Next::Replaced));
         for n in 0..20 {
-            let Next::Frame(frame) = relay.next_for(second) else {
-                panic!("frame {n} missing");
-            };
-            assert!(frame.contains(&format!("n{n}\"")));
+            assert!(next_text(&relay, second).contains(&format!("n{n}\"")));
         }
         assert!(matches!(relay.next_for(second), Next::Idle));
     }
@@ -985,11 +1151,9 @@ mod tests {
         let Next::Frame(head) = relay.next_for(id) else {
             panic!()
         };
-        relay.return_frame(head.clone());
-        let Next::Frame(again) = relay.next_for(id) else {
-            panic!()
-        };
-        assert_eq!(head, again);
+        let head_text = head.text.to_string();
+        relay.return_unsent(head);
+        assert_eq!(next_text(&relay, id), head_text);
     }
 
     #[test]
@@ -1001,14 +1165,100 @@ mod tests {
         relay.on_child_line(r#"{"jsonrpc":"2.0","id":1,"result":{"v":1}}"#.into());
         let second = r#"{"jsonrpc":"2.0","id":7,"method":"initialize","params":{}}"#;
         assert!(relay.route_inbound(second.into()).is_none());
-        let Next::Frame(_original) = relay.next_for(id) else {
-            panic!()
-        };
-        let Next::Frame(replay) = relay.next_for(id) else {
-            panic!()
-        };
-        let replay: Value = serde_json::from_str(&replay).unwrap();
+        let _original = next_text(&relay, id);
+        let replay: Value = serde_json::from_str(&next_text(&relay, id)).unwrap();
         assert_eq!(replay["id"], 7);
         assert_eq!(replay["result"], json!({"v": 1}));
+    }
+
+    #[test]
+    fn unanswered_requests_go_to_the_next_client_ahead_of_undelivered_frames() {
+        let relay = relay();
+        let first = relay.attach();
+        relay.on_child_line(request(r#""p1""#));
+        relay.on_child_line(r#"{"jsonrpc":"2.0","method":"n1"}"#.into());
+        relay.on_child_line(request("2"));
+        for _ in 0..3 {
+            next_text(&relay, first);
+        }
+        relay.detach(first);
+        relay.on_child_line(r#"{"jsonrpc":"2.0","method":"late"}"#.into());
+
+        let second = relay.attach();
+        assert_eq!(next_text(&relay, second), request(r#""p1""#));
+        assert_eq!(next_text(&relay, second), request("2"));
+        assert!(next_text(&relay, second).contains("late"));
+        assert!(matches!(relay.next_for(second), Next::Idle));
+    }
+
+    #[test]
+    fn a_request_whose_send_failed_is_given_to_the_next_client_once() {
+        let relay = relay();
+        let first = relay.attach();
+        relay.on_child_line(request(r#""p1""#));
+        let Next::Frame(unsent) = relay.next_for(first) else {
+            panic!()
+        };
+        relay.return_unsent(unsent);
+        relay.detach(first);
+
+        let second = relay.attach();
+        assert_eq!(next_text(&relay, second), request(r#""p1""#));
+        assert!(matches!(relay.next_for(second), Next::Idle));
+    }
+
+    #[test]
+    fn a_late_answer_from_a_replaced_client_settles_its_request() {
+        let relay = relay();
+        let first = relay.attach();
+        relay.on_child_line(request("4"));
+        next_text(&relay, first);
+        let second = relay.attach();
+        // The replaced client's answer was already on its way when the takeover happened.
+        let answer = r#"{"jsonrpc":"2.0","id":4,"result":{}}"#;
+        assert_eq!(relay.route_inbound(answer.into()).as_deref(), Some(answer));
+        assert!(matches!(relay.next_for(second), Next::Idle));
+    }
+
+    #[test]
+    fn an_answer_for_an_unknown_id_is_forwarded_and_settles_nothing() {
+        let relay = relay();
+        let client = relay.attach();
+        relay.on_child_line(request(r#""p1""#));
+        next_text(&relay, client);
+        let stray = r#"{"jsonrpc":"2.0","id":"p9","result":{}}"#;
+        assert_eq!(relay.route_inbound(stray.into()).as_deref(), Some(stray));
+        assert_eq!(relay.occupancy().unanswered, 1);
+    }
+
+    #[test]
+    fn an_exited_childs_requests_are_not_given_out_again() {
+        let relay = relay();
+        let first = relay.attach();
+        relay.on_child_line(request(r#""p1""#));
+        relay.on_child_line(request("2"));
+        next_text(&relay, first);
+        relay.mark_exited(CLOSE_INTERNAL_ERROR, "harness failed to start");
+
+        // A request still buffered at the exit goes out once, like any frame, and is not tracked.
+        assert_eq!(next_text(&relay, first), request("2"));
+        relay.detach(first);
+        assert_eq!(relay.occupancy().unanswered, 0);
+        let second = relay.attach();
+        assert!(matches!(relay.next_for(second), Next::Exited(_)));
+    }
+
+    #[test]
+    fn a_new_child_forgets_unanswered_requests() {
+        let relay = relay();
+        let first = relay.attach();
+        relay.on_child_line(request(r#""p1""#));
+        next_text(&relay, first);
+        relay.detach(first);
+        relay.reset_for_new_child(mpsc::channel(1).0);
+
+        let second = relay.attach();
+        assert!(matches!(relay.next_for(second), Next::Idle));
+        assert_eq!(relay.occupancy().unanswered, 0);
     }
 }
