@@ -131,10 +131,14 @@ fn err_json_with_code(status: StatusCode, message: &str, code: &str) -> axum::re
 }
 
 /// The planner's failure as a response: a missing or refused key is the provider's refusal
-/// (`502`, code `llm_key_rejected`, naming whose key), anything else is a plan the model could
-/// not produce (`422`).
+/// (`502`, code `llm_key_rejected`, naming whose key), a call the workflow call gate refused is
+/// `403` with code `workflow_call_refused` and the gate's reason as it is, anything else is a plan
+/// the model could not produce (`422`).
 fn planning_failed(error: &LlmError) -> axum::response::Response {
     match error {
+        LlmError::Refused(reason) => {
+            err_json_with_code(StatusCode::FORBIDDEN, reason, "workflow_call_refused")
+        }
         LlmError::KeyRejected(_) | LlmError::NoKey => err_json_with_code(
             StatusCode::BAD_GATEWAY,
             &format!("AI drafting failed: {error}"),
@@ -2754,7 +2758,10 @@ async fn generate_maf(
             state.config.openai_base_url.clone(),
             crate::state::explicit_openai_model(&state.config.openai_model).unwrap_or_default(),
         )
-        .with_backend(std::sync::Arc::clone(&state.llm_backend))
+        .with_backend(crate::workflow_call_gate::GatedLlmBackend::wrap(
+            std::sync::Arc::clone(&state.llm_backend),
+            state.workflow_call_gate.clone(),
+        ))
         .with_call(nasiko_orchestrator::llm_backend::LlmCallContext {
             user_id,
             component: nasiko_orchestrator::llm_backend::PlatformComponent::MafPlanner.to_string(),
@@ -2957,6 +2964,15 @@ mod tests {
         assert!(body["data"].is_null());
         let message = body["message"].as_str().expect("message");
         assert!(message.contains("your saved API key"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_planner_call_the_gate_refused_is_a_403_with_its_reason_as_it_is() {
+        let response = planning_failed(&LlmError::Refused("no more calls today".into()));
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = body_json(response).await;
+        assert_eq!(body["code"], "workflow_call_refused");
+        assert_eq!(body["message"], "no more calls today");
     }
 
     #[tokio::test]

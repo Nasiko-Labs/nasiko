@@ -1155,7 +1155,7 @@ pub async fn execute_step(
                 step_results[i].status = "failed".to_string();
                 step_results[i].error = Some(err.clone());
                 persist_step(db, execution_id, step_results, i, 0).await;
-                return StepLoopOutcome::Failed(err.into());
+                return StepLoopOutcome::Failed(e.run_error(err));
             }
         }
     };
@@ -1651,7 +1651,7 @@ async fn finish_step(
                 step_results[i].latency_ms = latency_ms;
                 step_results[i].error = Some(err.clone());
                 persist_step(db, execution_id, step_results, i, 0).await;
-                return StepLoopOutcome::Failed(err.into());
+                return StepLoopOutcome::Failed(e.run_error(err));
             }
         }
     };
@@ -1814,7 +1814,7 @@ pub async fn finish_run_with_context(
         generate_final_output(context, guidelines, llm, outbound, outbound_prefix),
     )
     .await
-    .map_err(|e| final_output_failure(&e))?;
+    .map_err(|e| e.run_error(final_output_failure(&e)))?;
     total_tokens += output_usage.total_tokens;
 
     // Report what the platform recorded, not what MAF counted.
