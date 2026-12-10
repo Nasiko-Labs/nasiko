@@ -366,7 +366,7 @@ pub(crate) async fn by_skill(
                   a.version, a.status, a.tags, a.created_at
            FROM agents a
            WHERE ({access})
-             AND NOT a.is_internal
+             AND (NOT a.is_internal OR a.listed)
              AND EXISTS (
                  SELECT 1 FROM agent_skills s
                  WHERE s.agent_id = a.id AND s.tags @> ARRAY[$1]::text[]
@@ -720,7 +720,7 @@ impl ListScope {
         format!(
             r#"FROM agents
                WHERE deleted_at IS NULL
-                 AND NOT is_internal
+                 AND (NOT is_internal OR listed)
                  AND ($1::uuid IS NULL OR owner_id = $1)
                  AND ({access})
                  AND ($2::text IS NULL OR status = $2)"#,

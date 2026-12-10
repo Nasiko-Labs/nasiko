@@ -39,7 +39,7 @@ pub struct HarnessModes {
 /// Claude Code behind `@agentclientprotocol/claude-agent-acp` 0.115.1, which advertises `default`
 /// "Manual", `acceptEdits` "Accept edits" and `plan` "Plan": the image's managed settings turn its
 /// `auto` and `bypassPermissions` off. "Bypass permissions" therefore keeps Claude in `acceptEdits`
-/// and Nasiko's gate approves the rest (`oss/migrations/0133_claude_agent_acp.sql`).
+/// and Nasiko's gate approves the rest (`oss/migrations/0140_claude_agent_acp.sql`).
 static CLAUDE_CODE_ROWS: [HarnessMode; 4] = [
     HarnessMode {
         id: "plan",

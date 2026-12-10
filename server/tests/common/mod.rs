@@ -28,7 +28,14 @@ fn s3_endpoint() -> String {
 
 /// Rate limits are counted in Redis, which every test server shares, so without this a test
 /// would start on whatever budget the tests before it spent (30 logins a minute, run-wide).
-async fn clear_rate_limits(redis: &nasiko_redis::SharedRedis) {
+///
+/// A test that points its server at another Redis (one that is down, to test that case) is left
+/// alone: its server does not count in the shared one, and there is nothing to connect to.
+async fn clear_rate_limits(state: &AppState) {
+    if state.config.redis_url != redis_url() {
+        return;
+    }
+    let redis = &state.redis;
     let mut connection = redis
         .connection()
         .await
@@ -797,7 +804,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state.redis).await;
+        clear_rate_limits(&state).await;
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
         let handle_state = state.clone();
@@ -901,7 +908,7 @@ impl TestServer {
             sandbox.clone(),
         )
         .await;
-        clear_rate_limits(&state.redis).await;
+        clear_rate_limits(&state).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
         }

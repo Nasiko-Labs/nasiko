@@ -561,7 +561,7 @@ is opened or loaded and when its commands change.[^codex-commands] A list sent w
 latest one only (`acp-client/src/connection.rs`); one sent during a turn is reported as it arrives.
 
 - **Stored.** The turn driver keeps the latest list on the session row, `chat_sessions.available_commands`
-  (migration `0132`, JSON), written only when it differs from the stored one and only while the turn holds
+  (migration `0139`, JSON), written only when it differs from the stored one and only while the turn holds
   the session (`server/src/coding/commands.rs`). An adapter that lists its commands only when a session
   opens is still known on every later turn and after a reload.
 - **API.** `GET /api/sessions/{id}` and `GET /api/sessions` carry it as `available_commands`, a list of
@@ -1524,7 +1524,7 @@ their id), Claude Code's Bypass permissions aside: its adapter does not offer it
 Claude's `auto_edit` is its own `acceptEdits`, as TECH-2026-019 §4 maps it: edits inside the
 workspace go through without anyone being asked, and commands still ask. A write outside the
 workspace is asked about, and `auto_edit` puts it to a person. Claude's Bypass permissions (`auto`) is `acceptEdits` too
-(migration `0133`; it was `bypassPermissions`): the image turns off `bypassPermissions` and Claude
+(migration `0140`; it was `bypassPermissions`): the image turns off `bypassPermissions` and Claude
 Code's own `auto`, and in Nasiko's `auto` the gate approves whatever Claude Code still asks about. Codex's
 Read-only and Workspace access behave alike inside Codex (both ask, as patched); what differs is the
 level the gate holds them to. Its Auto review (`agent`) is advertised but not offered, and not
