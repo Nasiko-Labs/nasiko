@@ -489,6 +489,14 @@ mod tests {
         let r = router_usage(&u);
         assert_eq!(r.usage.cache_write, 1);
         assert_eq!(r.worst_price, PriceQuality::Family);
+        let model_only = AttemptUsage {
+            worst_price_source: "ModelOnly".into(),
+            ..u.clone()
+        };
+        assert_eq!(
+            router_usage(&model_only).worst_price,
+            PriceQuality::ModelOnly
+        );
         let unknown = AttemptUsage {
             worst_price_source: "Nonsense".into(),
             ..u
