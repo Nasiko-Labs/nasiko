@@ -64,13 +64,19 @@ const isLong = (text: string) =>
   text.split('\n').length > tuning.SUBAGENT_PROMPT_FOLD_LINES
 
 /** The task it was given, as written; a long one folded to its first lines until Show all. */
-export function Task({ text }: { text: string }) {
+export function Task({ text, roomy = false }: { text: string; roomy?: boolean }) {
   const [all, setAll] = useState(false)
   const long = isLong(text)
   return (
     <div className="space-y-1" data-testid="subagent-prompt">
       <p className="text-xs font-medium text-muted-foreground">{copy.coding.subagentTask}</p>
-      <p className={cn('text-xs break-words whitespace-pre-wrap', long && !all && 'line-clamp-4')}>
+      <p
+        className={cn(
+          'break-words whitespace-pre-wrap',
+          roomy ? 'text-sm' : 'text-xs',
+          long && !all && (roomy ? 'line-clamp-6' : 'line-clamp-4'),
+        )}
+      >
         {text}
       </p>
       {long ? (

@@ -46,6 +46,7 @@ export function SubagentTranscript({
   title,
   onBack,
   closeButton,
+  roomy = false,
 }: {
   sessionId: string
   subagentId: string
@@ -53,6 +54,8 @@ export function SubagentTranscript({
   onBack(): void
   /** The anchored agent map's close button, at the header's end. */
   closeButton?: ReactNode
+  /** In the overlay: larger type and more room. */
+  roomy?: boolean
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -112,11 +115,17 @@ export function SubagentTranscript({
         </Button>
         {closeButton}
       </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-2.5">
+      <div
+        className={cn(
+          'min-h-0 flex-1 overflow-y-auto overscroll-contain',
+          roomy ? 'space-y-4 px-6 py-5' : 'space-y-3 px-3 py-2.5',
+        )}
+        data-slot="agent-map-body"
+      >
         <h2
           ref={headingRef}
           tabIndex={-1}
-          className="text-sm font-semibold break-words outline-none"
+          className={cn('font-semibold break-words outline-none', roomy ? 'text-lg' : 'text-sm')}
         >
           {agentCopy.agentMap.transcriptOf(title)}
         </h2>

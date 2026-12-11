@@ -15,13 +15,11 @@ import { codingTools } from '../codingEvents'
 import { announce } from '../announce'
 import { copy } from '../copy'
 import { agentCopy, stopSubagentFailure } from '../coding/agentCopy'
-import type { AgentMapProps } from './AgentMap'
+import type { AgentMapProps, MapNav, MapView } from './AgentMap'
 import { Markdown } from './Markdown'
 import { SubagentTranscript } from './SubagentTranscript'
 import { PhaseIcon, Task } from './SubagentRow'
 import { ToolRow } from './ToolCallList'
-
-type View = { kind: 'list' } | { kind: 'detail'; key: string } | { kind: 'transcript'; key: string }
 
 const HEADING = 'text-sm font-semibold outline-none'
 const SECTION_TITLE = 'text-xs font-medium text-muted-foreground'
@@ -35,17 +33,17 @@ export function AgentMapPanel({
   ended,
   headingRef,
   closeButton,
+  nav: given,
+  roomy = false,
 }: AgentMapProps) {
-  const [view, setView] = useState<View>({ kind: 'list' })
-  /** The row a detail was opened from: focus goes back to it. */
-  const [cameFrom, setCameFrom] = useState<string | null>(null)
+  const own = useOwnNav()
+  const nav = given ?? own
+  const { view, cameFrom } = nav
+  const setView = nav.go
   const selected = view.kind === 'list' ? undefined : entries.find((e) => e.key === view.key)
   // An agent that left the map (its session was rewritten) takes its view with it.
   if (view.kind !== 'list' && !selected) setView({ kind: 'list' })
-  const open = (key: string) => {
-    setCameFrom(key)
-    setView({ kind: 'detail', key })
-  }
+  const open = nav.open
   if (view.kind === 'transcript' && selected?.kind === 'subagent')
     return (
       <SubagentTranscript
@@ -54,6 +52,7 @@ export function AgentMapPanel({
         title={selected.card.title}
         onBack={() => setView({ kind: 'detail', key: selected.key })}
         closeButton={closeButton}
+        roomy={roomy}
       />
     )
   if (view.kind === 'detail' && selected)
@@ -66,6 +65,7 @@ export function AgentMapPanel({
         onBack={() => setView({ kind: 'list' })}
         onTranscript={() => setView({ kind: 'transcript', key: selected.key })}
         closeButton={closeButton}
+        roomy={roomy}
       />
     )
   return (
@@ -80,6 +80,21 @@ export function AgentMapPanel({
       closeButton={closeButton}
     />
   )
+}
+
+/** The map's view when nobody holds it for the panel (a test, a story): its own. */
+function useOwnNav(): MapNav {
+  const [view, setView] = useState<MapView>({ kind: 'list' })
+  const [cameFrom, setCameFrom] = useState<string | null>(null)
+  return {
+    view,
+    cameFrom,
+    open: (key) => {
+      setCameFrom(key)
+      setView({ kind: 'detail', key })
+    },
+    go: setView,
+  }
 }
 
 /** Focus `el` when focus is in the map or nowhere: a view that opens never takes it from the page. */
@@ -264,6 +279,7 @@ function AgentDetail({
   onBack,
   onTranscript,
   closeButton,
+  roomy = false,
 }: {
   sessionId: string
   entry: AgentEntry
@@ -272,6 +288,8 @@ function AgentDetail({
   onBack(): void
   onTranscript(): void
   closeButton?: ReactNode
+  /** In the overlay: larger type and more room. */
+  roomy?: boolean
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null)
   useFocusOnMount(headingRef)
@@ -299,9 +317,19 @@ function AgentDetail({
         </Button>
         {closeButton}
       </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-2.5">
+      <div
+        className={cn(
+          'min-h-0 flex-1 overflow-y-auto overscroll-contain',
+          roomy ? 'space-y-5 px-6 py-5 text-sm' : 'space-y-3 px-3 py-2.5',
+        )}
+        data-slot="agent-map-body"
+      >
         <div className="space-y-1">
-          <h2 ref={headingRef} tabIndex={-1} className={cn(HEADING, 'break-words')}>
+          <h2
+            ref={headingRef}
+            tabIndex={-1}
+            className={cn(HEADING, 'break-words', roomy && 'text-lg')}
+          >
             {card.title}
           </h2>
           <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
@@ -319,7 +347,7 @@ function AgentDetail({
           transcripts={transcripts}
           onTranscript={onTranscript}
         />
-        {card.prompt ? <Task text={card.prompt} /> : null}
+        {card.prompt ? <Task text={card.prompt} roomy={roomy} /> : null}
         {entry.kind === 'subagent' ? (
           <section className="space-y-1">
             <h3 className={SECTION_TITLE}>{agentCopy.agentMap.calls}</h3>
