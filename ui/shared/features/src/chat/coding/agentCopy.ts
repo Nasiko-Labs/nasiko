@@ -25,6 +25,9 @@ export const agentCopy = {
     title: 'Agents',
     /** The anchored map's own close button (the phone sheet has its own). */
     close: 'Close the agent map',
+    /** The overlay an agent opens in, to and from the whole window. */
+    fullScreen: 'Full screen',
+    exitFullScreen: 'Exit full screen',
     description: 'The subagents this session started, and what each did.',
     /** An entry's turn, when several turns started agents. */
     fromTurn: (label: string) => `From “${label}”`,

@@ -127,7 +127,7 @@ const subagentPhases = () => screen.getAllByTestId('subagent').map((s) => s.data
 
 describe('a turn whose subagents work on after its answer', () => {
   it(
-    'closes the map from its own close button, from the list and from an agent',
+    'opens an agent as an overlay that goes full screen, and closes from the list and from the agent',
     { timeout: 60_000 },
     async () => {
       await launch()
@@ -136,10 +136,22 @@ describe('a turn whose subagents work on after its answer', () => {
       await waitFor(() => expect(screen.queryByTestId('agent-map')).toBeNull())
       map = await openMap()
       await userEvent.click((await map.findAllByTestId('agent-map-row'))[0]!)
-      await userEvent.click(
-        within(await map.findByTestId('agent-map-detail')).getByTestId('agent-map-close'),
-      )
+      // The agent opens in an overlay of its own (the list's panel closes), its heading focused.
+      const overlay = await screen.findByRole('dialog')
+      expect(overlay).toHaveAttribute('data-testid', 'agent-map')
+      expect(within(overlay).getByTestId('agent-map-detail')).toBeInTheDocument()
+      // Full screen, and back.
+      const full = within(overlay).getByTestId('agent-map-full-screen')
+      expect(full).toHaveAttribute('aria-pressed', 'false')
+      await userEvent.click(full)
+      expect(full).toHaveAttribute('aria-pressed', 'true')
+      expect(overlay).toHaveAttribute('data-full', 'true')
+      expect(full).toHaveAccessibleName(agentCopy.agentMap.exitFullScreen)
+      await userEvent.click(within(overlay).getByTestId('agent-map-close'))
       await waitFor(() => expect(screen.queryByTestId('agent-map')).toBeNull())
+      // Reopened, it starts at the list again.
+      map = await openMap()
+      expect(map.getByTestId('agent-map-list')).toBeInTheDocument()
     },
   )
 

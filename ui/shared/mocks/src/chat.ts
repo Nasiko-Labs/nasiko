@@ -278,6 +278,7 @@ export type CodingScenario =
   | 'coding-plain'
   | 'coding-subagents'
   | 'coding-background'
+  | 'coding-background-long'
   | 'coding-background-approval'
   | 'coding-background-carried'
   | 'coding-background-commands'
@@ -948,6 +949,126 @@ const codingBackground: MockFrame[] = [
   backgroundNamed(),
   codingCompleted(CODING_BG_REPLY, { background_task_id: CODING_BG_TASK }),
 ]
+
+/** `coding-background-long`'s third subagent: real-session sizes, for stress-testing the work log and the agent map. */
+export const CODING_LONG_SUBAGENT = `${CODING_SESSION}:subagent:9`
+export const CODING_LONG_TITLE = 'UI prettier check'
+const longCommands = [
+  'ls /workspace/nasiko-cloud-rs/ui',
+  'cat /workspace/nasiko-cloud-rs/ui/package.json | grep -n prettier',
+  'cat /workspace/nasiko-cloud-rs/ui/.prettierrc.json',
+  'cat /workspace/nasiko-cloud-rs/ui/.prettierignore',
+  'node --version && npm --version && npx --version',
+  'mkdir -p /tmp/prettier-check && cd /tmp/prettier-check && npm init -y',
+  'cd /tmp/prettier-check && npm install prettier@3.9.9 prettier-plugin-tailwindcss@0.8.1 tailwindcss@4.3.3',
+  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --version',
+  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --check . --plugin prettier-plugin-tailwindcss',
+  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --check "shared/**/*.{ts,tsx,css,md}"',
+  'cd /workspace/nasiko-cloud-rs/ui && git status --short',
+  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "apps/**/*.{ts,tsx}"',
+  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "oss/**/*.{ts,tsx}"',
+  'cd /workspace/nasiko-cloud-rs/ui && cat .nvmrc',
+  'rm -rf /tmp/prettier-check',
+  'cd /workspace/nasiko-cloud-rs/ui && git status --short && git diff --stat',
+]
+const longTask = [
+  'Run the frontend formatting check (Prettier) for the UI at /workspace/nasiko-cloud-rs/ui and report the result. CHECK ONLY: do not modify any file in the repo (never `prettier --write` or `npm run format`).',
+  '',
+  "The repo's check is `format:check` in ui/package.json: `prettier --check .`, run from ui/. package.json pins `prettier` 3.9.9 and `prettier-plugin-tailwindcss` 0.8.1. Find and read the Prettier config and .prettierignore so you know which plugins and ignores apply.",
+  '',
+  'Environment constraints:',
+  '- ui/node_modules does not exist. Installing the whole pnpm workspace is heavy; prefer installing only what the check needs into a separate temp dir such as /tmp/prettier-check, and run that prettier against ui/ with the repo config.',
+  '- Node here is v22 (ui/.nvmrc asks for 24) and there is no python. npm and npx are available.',
+  "- A long cargo build is running in the background in this repo. Don't touch target/ or run cargo.",
+  '',
+  'Report back: pass or fail, the exact command you ran, the prettier version and which plugins loaded; if it fails, the count of files flagged and their paths (just the list, not diffs); any caveat that might make your result differ from CI.',
+].join('\n')
+export const CODING_LONG_REPORT = [
+  '**Result: pass.** `prettier --check .` from ui/ reports every file formatted.',
+  '',
+  '- Command: `/tmp/prettier-check/node_modules/.bin/prettier --check .` run from `/workspace/nasiko-cloud-rs/ui`',
+  '- Prettier 3.9.9 with `prettier-plugin-tailwindcss` 0.8.1 (loaded from `.prettierrc.json`); `.prettierignore` skips `dist/`, `storybook-static/` and the generated route tree.',
+  '- 2,131 files checked, 0 flagged.',
+  '',
+  'Caveats: Node 22 here, 24 in CI (Prettier does not depend on it); the temp install resolved `tailwindcss` 4.3.3, the version the plugin reads the stylesheet with. Nothing in the repo was changed: `git status` is clean, and /tmp/prettier-check was removed.',
+].join('\n')
+const longFacts = {
+  id: CODING_LONG_SUBAGENT,
+  parent_id: null,
+  parent_tool_id: 'toolu_bg_long',
+  title: CODING_LONG_TITLE,
+  role: 'general-purpose',
+  model: { id: 'claude-opus-5-5', name: 'Opus 5.5' },
+}
+/** The long subagent from start to its report: 16 shell calls titled "Bash" as Claude Code names them, one failing. */
+const longSubagentFrames = (seq: number): MockFrame[] => [
+  {
+    data: subagentEvent(seq, { ...longFacts, state: 'running', tool_calls: 0, prompt: longTask }),
+    delayMs: 30,
+  },
+  ...longCommands.map((cmd, i) => ({
+    data: childEvent(seq + 1 + i, CODING_LONG_SUBAGENT, {
+      event: 'tool',
+      tool_id: `${CODING_LONG_SUBAGENT}:call-${i + 1}`,
+      tool_kind: 'execute',
+      title: 'Bash',
+      status: i === 6 ? 'failed' : 'completed',
+      args: { view: 'command', cmd },
+    }),
+    delayMs: 15,
+  })),
+  {
+    data: childEvent(
+      seq + 1 + longCommands.length,
+      CODING_LONG_SUBAGENT,
+      { event: 'message', text: CODING_LONG_REPORT },
+      CODING_LONG_REPORT,
+    ),
+    delayMs: 20,
+  },
+  {
+    data: subagentEvent(seq + 2 + longCommands.length, {
+      ...longFacts,
+      state: 'idle',
+      stop_reason: 'end_turn',
+      ended_at: codingTsAfter(17 * 60_000 + 57_000),
+      tool_calls: longCommands.length,
+      report: CODING_LONG_REPORT,
+    }),
+    delayMs: 20,
+  },
+]
+/**
+ * `coding-background`'s turn with a third subagent the size of a real one (a long task, 16 calls, a long report), for
+ * stress-testing the work log and the agent map; its phase is `coding-background`'s.
+ */
+const codingBackgroundLong: MockFrame[] = (() => {
+  const head = codingBackground.slice(0, 3)
+  const extra = longSubagentFrames(3)
+  const next = 3 + extra.length
+  return [
+    ...head,
+    ...extra,
+    {
+      data: childEvent(next, CODING_BG_MAPPER, {
+        event: 'tool',
+        tool_id: `${CODING_BG_MAPPER}:call-1`,
+        tool_kind: 'search',
+        title: 'Search for router definitions',
+        status: 'completed',
+        args: { view: 'paths', op: 'search', paths: [], count: 0, query: 'router.' },
+      }),
+      delayMs: 40,
+    },
+    {
+      data: codingEvent(next + 1, { event: 'message', text: CODING_BG_REPLY }, CODING_BG_REPLY),
+      delayMs: 60,
+    },
+    { data: codingEvent(next + 2, { event: 'message', text: CODING_BG_REPLY, final: true }) },
+    backgroundNamed(),
+    codingCompleted(CODING_BG_REPLY, { background_task_id: CODING_BG_TASK }),
+  ]
+})()
 
 /** One of the background phase's frames: the same coding frames a turn sends, under the phase's own task. */
 const bgEvent = (body: { event: string } & Record<string, unknown>, text?: string) =>
@@ -1850,6 +1971,7 @@ export const CHAT_SCENARIOS: Record<ChatScenario, MockFrame[]> = {
   'coding-plain': codingPlain,
   'coding-subagents': codingSubagents,
   'coding-background': codingBackground,
+  'coding-background-long': codingBackgroundLong,
   // The same turn; its phase is `CODING_BACKGROUND_APPROVAL_PHASE` (chatStore.ts picks it by scenario).
   'coding-background-approval': codingBackground,
   'coding-background-carried': codingBackgroundCarried,
