@@ -15,7 +15,6 @@ use sqlx::PgPool;
 use tracing::Instrument as _;
 use uuid::Uuid;
 
-use super::cut_reply::{CutRecovery, CutReply, StreamStop, path_past, stream_as_received};
 use super::llm::{ChatMessage, LlmClient, LlmError, LlmUsage};
 use super::types::{
     ExecutionResult, MafDefinition, MafStep, PausedStep, RunError, StepOutcome, StepResult,
@@ -25,7 +24,7 @@ use super::types::{
 /// stop the step (and the whole run) right there instead of being treated as an oddly-worded
 /// normal reply.
 #[derive(Debug, PartialEq)]
-pub(super) enum AgentCallOutcome {
+enum AgentCallOutcome {
     Completed(String),
     Paused { task_id: String, raw_data: String },
 }
@@ -1065,7 +1064,7 @@ pub async fn run_maf_from(
 /// as the container is recreated. The snapshot is used only when the agent is routable but has no
 /// endpoint of its own to give (an empty stored URL), the one way an externally registered agent
 /// still works.
-pub(super) async fn step_endpoint(
+async fn step_endpoint(
     targets: &dyn AgentTargetResolver,
     step: &MafStep,
     user_id: Uuid,
@@ -1350,17 +1349,6 @@ pub async fn execute_step(
         }
     };
 
-    let recovery = CutRecovery {
-        client,
-        db,
-        targets,
-        step,
-        user_id,
-        execution_id,
-        flow_id: &trace_id,
-        traceparent: &traceparent,
-        deadline: step_flow_deadline(flow_guard),
-    };
     // Org policy is appended as its own part inside `call_agent`, never composed back into
     // `actual_prompt`: that value is persisted to `step_results[i].prompt` below and read back
     // verbatim on resume, so folding the policy into it in place would put the policy in the
@@ -1369,8 +1357,10 @@ pub async fn execute_step(
         "call_agent",
         execution_id,
         Some(step.step_index),
-        metered(agent_calls, step.agent_id, async {
-            let reply = call_agent(
+        metered(
+            agent_calls,
+            step.agent_id,
+            call_agent(
                 client,
                 &endpoint,
                 a2a_path.as_deref(),
@@ -1380,11 +1370,8 @@ pub async fn execute_step(
                 outbound_prefix,
                 clock,
                 &traceparent,
-            )
-            .await;
-            // Before the flow is closed below: the resumed agent's calls need it `running`.
-            recovery.settle(reply).await
-        }),
+            ),
+        ),
     )
     .instrument(step_span)
     .await;
@@ -1395,7 +1382,31 @@ pub async fn execute_step(
     // legitimate call to the same agent.
     flow_guard.record_return(&flow_ctx).await;
 
-    close_step_flow(db, &trace_id).await;
+    // Close the flow now the agent call has returned.
+    //
+    // MAF was the only dispatch path that never did this — it only ever
+    // INSERTed. Two consequences it fixes: the MCP gateway authorises any
+    // caller presenting this trace id for as long as the row is `running`
+    // and younger than `flow_timeout_secs`, so leaving it open held the
+    // window open for the full 120s no matter when the call actually
+    // ended; and the rows accumulated permanently in `running`, polluting
+    // `/api/flows/*`. Closed on failure too — a failed step's window
+    // should shut at least as promptly as a successful one's.
+    if let Err(e) = sqlx::query(
+        r#"UPDATE flows SET status = 'completed',
+           duration_ms = EXTRACT(EPOCH FROM (now() - created_at))::bigint * 1000,
+           completed_at = now()
+           WHERE flow_id = $1"#,
+    )
+    .bind(&trace_id)
+    .execute(db)
+    .await
+    {
+        tracing::warn!(
+            error = %e, flow_id = %trace_id,
+            "maf: could not close flow — its authorization window stays open until it ages out"
+        );
+    }
 
     let raw_response = match raw_response {
         Ok(AgentCallOutcome::Completed(text)) => text,
@@ -1448,39 +1459,6 @@ pub async fn execute_step(
         prompt_usage.total_tokens,
     )
     .await
-}
-
-/// When a step's flow window, opened as its agent call goes out, closes: the MCP gateway and the
-/// LLM router accept the step's agent's calls only within it, so recovering a cut reply past it
-/// would only wait on an agent whose every call is refused.
-fn step_flow_deadline(flow_guard: &FlowGuard) -> tokio::time::Instant {
-    tokio::time::Instant::now()
-        + std::time::Duration::from_secs(flow_guard.config().flow_timeout_secs)
-}
-
-/// Closes a step's flow once its agent call has returned, on failure as on success.
-///
-/// MAF was once the only dispatch path that never did this — it only ever INSERTed. Two
-/// consequences it fixes: the MCP gateway authorises any caller presenting this trace id for as
-/// long as the row is `running` and younger than `flow_timeout_secs`, so leaving it open held the
-/// window open long after the call ended; and the rows accumulated in `running`, polluting
-/// `/api/flows/*`. A failed step's window should shut at least as promptly as a successful one's.
-async fn close_step_flow(db: &PgPool, trace_id: &str) {
-    if let Err(e) = sqlx::query(
-        r#"UPDATE flows SET status = 'completed',
-           duration_ms = EXTRACT(EPOCH FROM (now() - created_at))::bigint * 1000,
-           completed_at = now()
-           WHERE flow_id = $1"#,
-    )
-    .bind(trace_id)
-    .execute(db)
-    .await
-    {
-        tracing::warn!(
-            error = %e, flow_id = %trace_id,
-            "maf: could not close flow — its authorization window stays open until it ages out"
-        );
-    }
 }
 
 /// Resumes exactly the paused step: sends the human's answer on the SAME `taskId`/`contextId`
@@ -1557,19 +1535,10 @@ pub async fn continue_paused_step(
         }
     };
 
-    let recovery = CutRecovery {
-        client,
-        db,
-        targets,
-        step,
-        user_id,
-        execution_id,
-        flow_id: &trace_id,
-        traceparent: &traceparent,
-        deadline: step_flow_deadline(flow_guard),
-    };
-    let call_result = metered(agent_calls, step.agent_id, async {
-        let reply = call_agent_continuation(
+    let call_result = metered(
+        agent_calls,
+        step.agent_id,
+        call_agent_continuation(
             client,
             &endpoint,
             context_id,
@@ -1577,13 +1546,9 @@ pub async fn continue_paused_step(
             &user_id.to_string(),
             injected_answer,
             &traceparent,
-        )
-        .await;
-        recovery.settle(reply).await
-    })
+        ),
+    )
     .await;
-    // Reopened above for this call; shut again now it has returned, as `execute_step` does.
-    close_step_flow(db, &trace_id).await;
 
     let raw_response = match call_result {
         Ok(AgentCallOutcome::Completed(text)) => text,
@@ -2659,7 +2624,7 @@ fn build_traceparent(execution_id: Uuid, step_index: i32) -> (String, String) {
 
 /// Why a call to a step's agent produced no reply.
 #[derive(Debug, PartialEq)]
-pub(super) enum AgentCallError {
+enum AgentCallError {
     /// No answer within the agent-call budget: the worker's agent client carries
     /// `AGENT_CALL_TIMEOUT_SECS` as its total timeout, streamed reply included. Holds how long the
     /// call had run.
@@ -2667,10 +2632,6 @@ pub(super) enum AgentCallError {
     /// Anything else: the agent was unreachable, refused the call, broke off its stream, or
     /// reported its task failed.
     Failed(String),
-    /// The agent's stream stopped while its task was still open. Settled by
-    /// [`CutRecovery::settle`] before the step looks at it: recovered from a durable agent, as
-    /// received from any other.
-    Cut(Box<CutReply>),
 }
 
 impl AgentCallError {
@@ -2696,13 +2657,6 @@ impl AgentCallError {
                 "step {} (agent '{}') {verb}: {e}",
                 step.step_index, step.agent_name
             )),
-            Self::Cut(cut) => match cut.into_received() {
-                Err(e) => e.into_run_error(step, verb),
-                Ok(_) => RunError::Failed(format!(
-                    "step {} (agent '{}') {verb}: the agent's reply ended mid-task",
-                    step.step_index, step.agent_name
-                )),
-            },
         }
     }
 }
@@ -2950,9 +2904,8 @@ async fn stream_call<T: serde::Serialize + ?Sized>(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.contains("text/event-stream"));
     if is_event_stream {
-        let path = path_past(&target.endpoint.url, response.url());
         return StreamAttempt::Answered(
-            read_event_stream(response, fallback_task_id, started, path).await,
+            read_event_stream(response, fallback_task_id, started).await,
         );
     }
 
@@ -2997,42 +2950,22 @@ async fn unary_call<T: serde::Serialize + ?Sized>(
 
 /// Reads an agent's event stream until an event ends the call: the task completed, failed, or
 /// needs a human. Reply text arrives in pieces and is gathered as it comes; the agent's own
-/// progress narration is not kept, as nothing shows a step's progress live. A stream that stops
-/// while a task it reported is still open is a [`CutReply`] (`path` is where it was answered);
-/// one that stops before reporting any task ends the call as received: complete with whatever
-/// text it carried when it just ends, as in the chat orchestrator, failed when it breaks off.
+/// progress narration is not kept, as nothing shows a step's progress live. A stream that just
+/// ends counts as complete with whatever text it carried, as in the chat orchestrator.
 async fn read_event_stream(
     response: reqwest::Response,
     fallback_task_id: &str,
     started: Instant,
-    path: String,
 ) -> Result<AgentCallOutcome, AgentCallError> {
     use futures::StreamExt as _;
 
     let mut collected = String::new();
-    // The task the agent last reported still open, if any: a stream that stops now was cut
-    // mid-task.
-    let mut open_task: Option<String> = None;
     // Bytes, decoded per complete line: a multibyte character split across chunks must not be
     // decoded half at a time.
     let mut buffer: Vec<u8> = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = match chunk {
-            Ok(chunk) => chunk,
-            Err(e) if e.is_timeout() => {
-                let stopped = StreamStop::TimedOut(started.elapsed());
-                return stopped_early(open_task, path, stopped, collected);
-            }
-            Err(e) => {
-                return stopped_early(
-                    open_task,
-                    path,
-                    StreamStop::Broken(e.to_string()),
-                    collected,
-                );
-            }
-        };
+        let chunk = chunk.map_err(|e| AgentCallError::from_http(e, started))?;
         buffer.extend_from_slice(&chunk);
         while let Some(end) = buffer.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buffer.drain(..=end).collect();
@@ -3044,34 +2977,12 @@ async fn read_event_stream(
             let Ok(event) = serde_json::from_str::<serde_json::Value>(data) else {
                 continue;
             };
-            if let Some((task_id, _)) = nasiko_types::a2a::task_status_of(&event) {
-                open_task = Some(task_id);
-            }
             if let Some(outcome) = read_event(&event, data, &mut collected, fallback_task_id)? {
                 return Ok(outcome);
             }
         }
     }
-    stopped_early(open_task, path, StreamStop::Closed, collected)
-}
-
-/// A stream that stopped before an event ended the call: cut mid-task when a task was still
-/// open, otherwise the call as received.
-fn stopped_early(
-    open_task: Option<String>,
-    path: String,
-    stopped: StreamStop,
-    collected: String,
-) -> Result<AgentCallOutcome, AgentCallError> {
-    let Some(task_id) = open_task else {
-        return stream_as_received(stopped, collected);
-    };
-    Err(AgentCallError::Cut(Box::new(CutReply {
-        task_id,
-        path,
-        stopped,
-        collected,
-    })))
+    Ok(AgentCallOutcome::Completed(collected))
 }
 
 /// One event of an agent's stream: `Some` when it ends the call.
@@ -3117,7 +3028,7 @@ fn read_event(
 /// Classifies a reply answered in one piece into a normal reply or a pause, via the same
 /// wire-shape parsing `classify_stream_disposition` uses for the streaming direct-chat path.
 /// `fallback_task_id` is used only if the payload carries no task id of its own (§`paused_task_id`).
-pub(super) fn read_reply(
+fn read_reply(
     json: serde_json::Value,
     fallback_task_id: &str,
 ) -> Result<AgentCallOutcome, AgentCallError> {
@@ -4243,52 +4154,6 @@ mod resume_tests {
             }
             other => panic!("expected a failure, got {other:?}"),
         }
-    }
-
-    /// A stream the agent closes while the task it reported is still open was cut mid-task:
-    /// the step settles it (recovering it from a durable agent) instead of taking it as is.
-    #[tokio::test]
-    async fn a_stream_that_stops_with_its_task_open_is_a_cut_reply() {
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", "/jsonrpc")
-            .match_body(method("SendStreamingMessage"))
-            .with_header("content-type", "text/event-stream")
-            .with_body(sse(&[
-                status_event("TASK_STATE_WORKING", "thinking"),
-                artifact_event("Half"),
-            ]))
-            .create_async()
-            .await;
-
-        let result = call(&reqwest::Client::new(), server.url()).await;
-
-        assert_eq!(
-            result,
-            Err(AgentCallError::Cut(Box::new(CutReply {
-                task_id: "task-9".into(),
-                path: "/jsonrpc".into(),
-                stopped: StreamStop::Closed,
-                collected: "Half".into(),
-            })))
-        );
-    }
-
-    /// A stream that never reported a task has nothing to recover: it ends as it always did.
-    #[tokio::test]
-    async fn a_stream_that_stops_before_reporting_a_task_is_complete_as_received() {
-        let mut server = mockito::Server::new_async().await;
-        server
-            .mock("POST", "/jsonrpc")
-            .match_body(method("SendStreamingMessage"))
-            .with_header("content-type", "text/event-stream")
-            .with_body(sse(&[artifact_event("All of it")]))
-            .create_async()
-            .await;
-
-        let result = call(&reqwest::Client::new(), server.url()).await;
-
-        assert_eq!(result, Ok(AgentCallOutcome::Completed("All of it".into())));
     }
 
     /// A 5xx is the agent failing while it worked: asked once, never a second time.

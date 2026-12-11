@@ -4,9 +4,11 @@ use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
 mod evals;
+pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
 pub use evals::EvalsConfig;
+pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -540,6 +542,17 @@ pub struct Config {
     /// Turn it on only where every such user is trusted, e.g. an on-prem
     /// install whose external agents live on internal hosts.
     pub agent_allow_private_urls: bool,
+    /// Private address ranges, each with one port, that the MCP gateway may reach
+    /// (`MCP_PRIVATE_NETWORKS`, e.g. `10.20.0.0/16:8000,10.30.1.5:443`; default empty, which
+    /// keeps the gateway public-only). For MCP servers on the operator's own network. A bad
+    /// entry, or one overlapping loopback, link-local or cloud metadata space, fails startup
+    /// (`private_networks.rs`).
+    pub mcp_private_networks: Vec<PrivateNetwork>,
+    /// Path to a PEM bundle of extra CA certificates the MCP gateway trusts for connectors on
+    /// those private networks, alongside the public roots (`MCP_EXTRA_CA_BUNDLE`, default unset):
+    /// for internal MCP servers whose certificate a corporate CA issued. Public connectors never
+    /// use it. A file that is unreadable or holds no certificate fails startup.
+    pub mcp_extra_ca_bundle: Option<String>,
     /// Whether every new message the platform hands an agent carries the current date and time
     /// as its own text part (`AGENT_CONTEXT_CURRENT_TIME`, default on;
     /// `nasiko_types::agent_clock`). Off sends agent messages exactly as before.
@@ -1117,6 +1130,11 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             agent_allow_private_urls: env_bool("AGENT_ALLOW_PRIVATE_URLS", false),
+            mcp_private_networks: parse_private_networks(
+                std::env::var("MCP_PRIVATE_NETWORKS").ok().as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?,
+            mcp_extra_ca_bundle: nonempty_env("MCP_EXTRA_CA_BUNDLE"),
             agent_current_time: env_bool("AGENT_CONTEXT_CURRENT_TIME", true),
             oidc_issuer_url: std::env::var("OIDC_ISSUER_URL")
                 .ok()
