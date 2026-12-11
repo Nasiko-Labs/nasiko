@@ -8,7 +8,9 @@ mod evals;
 pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
-pub use embedding_fallback::EmbeddingFallbackConfig;
+pub use embedding_fallback::{
+    EmbeddingFallbackConfig, STORAGE_TIME_PER_TEXT, embedding_storage_timeout,
+};
 pub use evals::EvalsConfig;
 pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};

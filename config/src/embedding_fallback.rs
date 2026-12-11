@@ -12,6 +12,10 @@ use nasiko_utils::env_parse;
 const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 10;
 /// Default time every call stays on the local model after a provider failure.
 const DEFAULT_BREAKER_OPEN_SECS: u64 = 60;
+/// Extra time a call that stores items gets for each item, on top of the provider timeout. A
+/// healthy provider took 4.6-7.8 s for a 256-text batch (about 0.03 s per text), so a full batch
+/// gets 10 s + 25.6 s = 35.6 s before the provider counts as down.
+pub const STORAGE_TIME_PER_TEXT: Duration = Duration::from_millis(100);
 /// Accepted provider timeouts: under a second fails healthy calls, and past two minutes a dead
 /// provider holds every request that long.
 const PROVIDER_TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=120;
@@ -89,6 +93,13 @@ fn switch_from(raw: Option<&str>) -> anyhow::Result<bool> {
         "EMBEDDING_FALLBACK={raw:?} is not valid: use true or false \
          (on/off, yes/no, enabled/disabled and 1/0 also work)"
     )
+}
+
+/// How long a call storing `texts` items may wait for the provider before it counts as down:
+/// `provider_timeout` plus [`STORAGE_TIME_PER_TEXT`] for each item.
+pub fn embedding_storage_timeout(provider_timeout: Duration, texts: usize) -> Duration {
+    let per_text = u32::try_from(texts).unwrap_or(u32::MAX);
+    provider_timeout.saturating_add(STORAGE_TIME_PER_TEXT.saturating_mul(per_text))
 }
 
 fn seconds_within(secs: u64, range: RangeInclusive<u64>) -> Duration {

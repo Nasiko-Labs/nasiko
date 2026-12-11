@@ -15,11 +15,12 @@
 //! with the provider down, the local vector lifted (as an item would be stored) and rotated.
 //!
 //! "Down" means the call failed or took longer than its time limit: the provider timeout for a
-//! question, plus [`STORAGE_TIME_PER_TEXT`] for each item stored, so a large batch on a healthy
-//! provider is never taken for an outage. After that, calls of the same kind (questions, or items
-//! to store) go straight to the local model for the breaker's window; each kind has its own
-//! breaker, so a slow storage batch never moves questions to the local model. With nothing
-//! installed, or for a provider the assets don't cover, every call passes through unchanged.
+//! question, plus [`nasiko_config::STORAGE_TIME_PER_TEXT`] for each item stored, so a large batch
+//! on a healthy provider is never taken for an outage. After that, calls of the same kind
+//! (questions, or items to store) go straight to the local model for the breaker's window; each
+//! kind has its own breaker, so a slow storage batch never moves questions to the local model.
+//! With nothing installed, or for a provider the assets don't cover, every call passes through
+//! unchanged.
 //!
 //! What a failure means decides what happens next ([`EmbedFailureKind`]):
 //!
@@ -37,17 +38,12 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use nasiko_config::EmbeddingFallbackConfig;
+use nasiko_config::{EmbeddingFallbackConfig, embedding_storage_timeout};
 use nasiko_embedder::{Breaker, EmbedRole, EmbeddingAssets, LocalModel, ProviderSpace};
 use nasiko_orchestrator::llm_backend::{
     EmbedFailure, EmbedFailureKind, LlmBackend, LlmCallContext, LlmError, SearchEmbeddings,
     SharedLlmBackend, StoredEmbeddings, TwoStepSearchEmbeddings,
 };
-
-/// Extra time a storage call gets for each text, on top of the provider timeout. A healthy
-/// provider took 4.6-7.8 s for a 256-text batch (about 0.03 s per text), so a full batch gets
-/// 10 s + 25.6 s = 35.6 s before the provider counts as down.
-pub const STORAGE_TIME_PER_TEXT: Duration = Duration::from_millis(100);
 
 /// Most users' keys whose breakers are kept between requests. When the map is full, keys whose
 /// breakers are idle make room first; past that, a key gets breakers for its request only.
@@ -174,9 +170,7 @@ impl EmbeddingFallback {
 
     /// How long storing `texts` items may take before the provider counts as down.
     fn storage_timeout(&self, texts: usize) -> Duration {
-        let per_text = u32::try_from(texts).unwrap_or(u32::MAX);
-        self.provider_timeout
-            .saturating_add(STORAGE_TIME_PER_TEXT.saturating_mul(per_text))
+        embedding_storage_timeout(self.provider_timeout, texts)
     }
 
     async fn ask_provider(
