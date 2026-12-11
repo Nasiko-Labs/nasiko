@@ -10,6 +10,10 @@
 //! - an item to store, provider down: the local vector lifted to the provider's width, under
 //!   the space's lifted identity, so it is never re-embedded and shrinks back to its rotation.
 //!
+//! A question for a search in two steps (a first pass over the stored vectors, then a re-rank in
+//! the 384 space) gets both forms from the same call: the provider's vector and its shrink, or,
+//! with the provider down, the local vector lifted (as an item would be stored) and rotated.
+//!
 //! "Down" means the call failed or took longer than its time limit: the provider timeout for a
 //! question, plus [`STORAGE_TIME_PER_TEXT`] for each item stored, so a large batch on a healthy
 //! provider is never taken for an outage. After that, calls of the same kind (questions, or items
@@ -37,7 +41,7 @@ use nasiko_config::EmbeddingFallbackConfig;
 use nasiko_embedder::{Breaker, EmbedRole, EmbeddingAssets, LocalModel, ProviderSpace};
 use nasiko_orchestrator::llm_backend::{
     EmbedFailure, EmbedFailureKind, LlmBackend, LlmCallContext, LlmError, SearchEmbeddings,
-    SharedLlmBackend, StoredEmbeddings,
+    SharedLlmBackend, StoredEmbeddings, TwoStepSearchEmbeddings,
 };
 
 /// Extra time a storage call gets for each text, on top of the provider timeout. A healthy
@@ -95,6 +99,13 @@ enum ProviderAnswer {
     Refused(String),
     /// It failed recently, so it wasn't asked.
     Skipped,
+}
+
+/// A question's vectors from one embedding call, before they are put into any space.
+enum QuestionVectors {
+    Provider(Vec<Vec<f32>>),
+    /// The provider was down, so the local model made them.
+    Local(Vec<Vec<f32>>),
 }
 
 impl EmbeddingFallback {
@@ -300,11 +311,49 @@ impl FallbackBackend {
         let reason = nasiko_utils::redact::redact_text(message);
         tracing::warn!(%identity, calls, %reason, "embedding provider refused the request");
     }
+
+    /// `texts` as questions, under the question breaker: the provider's vectors, or the local
+    /// model's when the provider is down. A request the provider refused is the caller's error.
+    async fn question_vectors(
+        &self,
+        fallback: &EmbeddingFallback,
+        identity: &str,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<QuestionVectors, String> {
+        match fallback
+            .ask_provider(
+                &self.breakers(fallback).search,
+                fallback.provider_timeout,
+                &*self.inner,
+                call,
+                model,
+                texts,
+            )
+            .await
+        {
+            ProviderAnswer::Vectors(vectors) => Ok(QuestionVectors::Provider(vectors)),
+            ProviderAnswer::Refused(message) => {
+                self.log_refusal(identity, "search", &message);
+                Err(message)
+            }
+            answer => {
+                if let ProviderAnswer::Failed(failure) = &answer {
+                    self.log_failure(identity, call, "search", failure);
+                }
+                Ok(QuestionVectors::Local(
+                    fallback.local_vectors(texts, role).await?,
+                ))
+            }
+        }
+    }
 }
 
 /// Applies a space operation to every vector; the first one of the wrong width fails them all.
 fn each<E: std::fmt::Display>(
-    vectors: Vec<Vec<f32>>,
+    vectors: &[Vec<f32>],
     operation: impl Fn(&[f32]) -> Result<Vec<f32>, E>,
 ) -> Result<Vec<Vec<f32>>, String> {
     vectors
@@ -362,35 +411,54 @@ impl LlmBackend for FallbackBackend {
         let space = fallback
             .space(&identity)
             .expect("covering checked the space");
-        match fallback
-            .ask_provider(
-                &self.breakers(&fallback).search,
-                fallback.provider_timeout,
-                &*self.inner,
-                call,
-                model,
-                texts,
-            )
-            .await
+        match self
+            .question_vectors(&fallback, &identity, call, model, texts, role)
+            .await?
         {
-            ProviderAnswer::Vectors(vectors) => Ok(SearchEmbeddings {
-                vectors: each(vectors, |v| space.shrink(v))?,
+            QuestionVectors::Provider(vectors) => Ok(SearchEmbeddings {
+                vectors: each(&vectors, |v| space.shrink(v))?,
                 local: false,
             }),
-            ProviderAnswer::Refused(message) => {
-                self.log_refusal(&identity, "search", &message);
-                Err(message)
-            }
-            answer => {
-                if let ProviderAnswer::Failed(failure) = &answer {
-                    self.log_failure(&identity, call, "search", failure);
-                }
-                let vectors = fallback.local_vectors(texts, role).await?;
-                Ok(SearchEmbeddings {
-                    vectors: each(vectors, |v| space.rotate(v))?,
-                    local: true,
-                })
-            }
+            QuestionVectors::Local(vectors) => Ok(SearchEmbeddings {
+                vectors: each(&vectors, |v| space.rotate(v))?,
+                local: true,
+            }),
+        }
+    }
+
+    /// The provider up: its own vectors for the first pass, shrunk for the re-rank. Down: the local
+    /// vectors lifted to the stored width for the first pass (`P⁺ · R · a`, as a lifted item is
+    /// stored), rotated for the re-rank. One call either way, under the question breaker.
+    async fn embed_for_two_step_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<TwoStepSearchEmbeddings, String> {
+        let Some((fallback, identity)) = self.covering(model) else {
+            return self
+                .inner
+                .embed_for_two_step_search(call, model, texts, role)
+                .await;
+        };
+        let space = fallback
+            .space(&identity)
+            .expect("covering checked the space");
+        match self
+            .question_vectors(&fallback, &identity, call, model, texts, role)
+            .await?
+        {
+            QuestionVectors::Provider(vectors) => Ok(TwoStepSearchEmbeddings {
+                search: Some(each(&vectors, |v| space.shrink(v))?),
+                stored: vectors,
+                local: false,
+            }),
+            QuestionVectors::Local(vectors) => Ok(TwoStepSearchEmbeddings {
+                stored: each(&vectors, |v| space.lift(v))?,
+                search: Some(each(&vectors, |v| space.rotate(v))?),
+                local: true,
+            }),
         }
     }
 
@@ -428,7 +496,7 @@ impl LlmBackend for FallbackBackend {
                 }
                 let vectors = fallback.local_vectors(texts, EmbedRole::Item).await?;
                 Ok(StoredEmbeddings {
-                    vectors: each(vectors, |v| space.lift(v))?,
+                    vectors: each(&vectors, |v| space.lift(v))?,
                     identity: space.lifted_identity().to_owned(),
                 })
             }
@@ -911,6 +979,106 @@ mod tests {
         assert_eq!(result, Err("provider is down".to_owned()));
         assert_eq!(s.backend.search_identity("m"), "vertex/text-embedding-005");
         assert!(s.local.roles.lock().unwrap().is_empty());
+    }
+
+    async fn two_step(backend: &dyn LlmBackend) -> Result<TwoStepSearchEmbeddings, String> {
+        backend
+            .embed_for_two_step_search(&call(), "m", &texts(), EmbedRole::Query)
+            .await
+    }
+
+    #[tokio::test]
+    async fn two_step_with_nothing_installed_is_the_providers_vectors_with_no_rerank() {
+        let s = setup(TINY_SOURCE_IDENTITY, false);
+        let question = two_step(&s.backend).await.unwrap();
+        assert_eq!(question.stored, vec![stored_vector(0), stored_vector(1)]);
+        assert_eq!(question.search, None);
+        assert!(!question.local);
+    }
+
+    #[tokio::test]
+    async fn two_step_provider_up_is_its_vector_and_that_vector_shrunk() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        let assets = space();
+        let tiny = assets.space_storing(TINY_SOURCE_IDENTITY).unwrap();
+        let question = two_step(&s.backend).await.unwrap();
+        assert!(!question.local);
+        assert_eq!(question.stored, vec![stored_vector(0), stored_vector(1)]);
+        let search = question.search.unwrap();
+        assert!(close(&search[1], &tiny.shrink(&stored_vector(1)).unwrap()));
+        assert_eq!(s.provider.calls(), 1);
+        assert!(s.local.roles.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_step_provider_down_is_the_local_vector_lifted_and_rotated() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        let assets = space();
+        let tiny = assets.space_storing(TINY_SOURCE_IDENTITY).unwrap();
+        let question = two_step(&s.backend).await.unwrap();
+        assert!(question.local);
+        assert_eq!(question.stored[0].len(), TINY_STORED_DIM);
+        assert!(close(
+            &question.stored[0],
+            &tiny.lift(&local_vector()).unwrap()
+        ));
+        let search = question.search.unwrap();
+        let rotated = tiny.rotate(&local_vector()).unwrap();
+        assert!(close(&search[0], &rotated));
+        // The first-pass form shrinks back to the re-rank form, as a lifted item does.
+        assert!(close(&tiny.shrink(&question.stored[0]).unwrap(), &rotated));
+        assert_eq!(*s.local.roles.lock().unwrap(), vec![EmbedRole::Query]);
+    }
+
+    #[tokio::test]
+    async fn two_step_shares_the_question_breaker_with_search() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        assert!(search(&s).await.local);
+        assert!(two_step(&s.backend).await.unwrap().local);
+        assert_eq!(
+            s.provider.calls(),
+            1,
+            "the open breaker skipped the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn two_step_a_refused_request_is_the_callers_error() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        s.provider.answer_with_status(Some(400));
+        assert!(two_step(&s.backend).await.is_err());
+        s.provider.answer_with_status(None);
+        assert!(
+            !two_step(&s.backend).await.unwrap().local,
+            "no breaker opened"
+        );
+        assert!(s.local.roles.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_step_for_a_provider_the_assets_dont_cover_passes_through() {
+        let s = setup("vertex/text-embedding-005", true);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        assert_eq!(
+            two_step(&s.backend).await,
+            Err("provider is down".to_owned())
+        );
+        assert!(s.local.roles.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn two_step_through_a_users_key_falls_back_with_that_keys_breaker() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        let users_key = FakeProvider::new(TINY_SOURCE_IDENTITY);
+        users_key.failing.store(true, Ordering::SeqCst);
+        let wrapped = s
+            .backend
+            .wrap_embeddings(Arc::clone(&users_key) as SharedLlmBackend);
+        assert!(two_step(&*wrapped).await.unwrap().local);
+        assert!(!two_step(&s.backend).await.unwrap().local);
+        assert_eq!(s.provider.calls(), 1);
     }
 
     /// The production defaults: 10 s for a question, 60 s windows.
