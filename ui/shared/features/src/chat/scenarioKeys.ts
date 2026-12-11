@@ -48,6 +48,7 @@ export const CHAT_SCENARIO_KEYS = [
   'coding-plain',
   'coding-subagents',
   'coding-background',
+  'coding-background-long',
   'coding-background-approval',
   'coding-background-carried',
   'coding-carried',

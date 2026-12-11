@@ -103,14 +103,17 @@ export function AgentMap(props: AgentMapProps) {
     )
   if (anchored)
     return (
-      <Popover open={open} onOpenChange={setOpen}>
+      // Modal: while it is open the conversation behind does not scroll, so the map never floats over a page that moved;
+      // a click outside or Esc closes it.
+      <Popover open={open} onOpenChange={setOpen} modal>
         <PopoverTrigger render={chip}>{face}</PopoverTrigger>
         <PopoverContent
           side="top"
           align="start"
           initialFocus={headingRef}
           aria-label={agentCopy.agentMap.title}
-          className="flex max-h-(--available-height) w-96 max-w-(--available-width) flex-col p-0"
+          // At most 36rem tall: a panel above its chip, never a full-height column over the page.
+          className="flex max-h-[min(var(--available-height),36rem)] w-96 max-w-(--available-width) flex-col p-0"
           data-testid="agent-map"
         >
           {panel(

@@ -2225,6 +2225,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     // Only a turn that runs starts its sandbox; one that cannot start leaves the session as it was.
     const launchesPhase =
       scenario === 'coding-background' ||
+      scenario === 'coding-background-long' ||
       scenario === 'coding-background-approval' ||
       scenario === 'coding-background-carried'
     const runs =

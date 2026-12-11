@@ -186,7 +186,7 @@ function AgentList({
       <ul
         ref={listRef}
         aria-labelledby="agent-map-title"
-        className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5"
+        className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5"
         data-testid="agent-map-list"
       >
         {entries.map((entry) => (
@@ -299,7 +299,7 @@ function AgentDetail({
         </Button>
         {closeButton}
       </div>
-      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto overscroll-contain px-3 py-2.5">
         <div className="space-y-1">
           <h2 ref={headingRef} tabIndex={-1} className={cn(HEADING, 'break-words')}>
             {card.title}
