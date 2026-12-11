@@ -41,10 +41,6 @@ pub struct EgressPolicy {
     allowed: Vec<PrivateNetwork>,
     /// Platform addresses inside an opened range, refused one by one.
     carved_out: Vec<IpRange>,
-    /// Lets `127.0.0.0/8` be opened like a private range. Only
-    /// [`Self::opening_loopback_for_tests`] sets it, and that exists only with the
-    /// `test-support` feature, which production builds never enable.
-    loopback_opened: bool,
 }
 
 impl EgressPolicy {
@@ -66,19 +62,6 @@ impl EgressPolicy {
         Self {
             allowed,
             carved_out,
-            loopback_opened: false,
-        }
-    }
-
-    /// A policy opening `allowed`, which may name `127.0.0.1` (built directly, since
-    /// `parse_private_networks` refuses loopback): integration tests run their "private" MCP
-    /// servers on loopback. Every other always-denied address stays denied.
-    #[cfg(any(test, feature = "test-support"))]
-    pub fn opening_loopback_for_tests(allowed: Vec<PrivateNetwork>) -> Self {
-        Self {
-            allowed,
-            carved_out: Vec::new(),
-            loopback_opened: true,
         }
     }
 
@@ -94,10 +77,15 @@ impl EgressPolicy {
             &config.redis_url,
             std::env::var("KUBERNETES_SERVICE_HOST").ok().as_deref(),
         );
-        let policy = Self::new(
-            config.mcp_private_networks.clone(),
-            hosts.iter().flat_map(|host| resolve(host)),
-        );
+        // A platform host that doesn't resolve can't be carved out, and an opened range might
+        // then expose it, so startup stops rather than run without the carve-out.
+        let addrs: Vec<IpAddr> = hosts
+            .iter()
+            .flat_map(|host| {
+                resolve(host).unwrap_or_else(|why| panic!("MCP_PRIVATE_NETWORKS: {why}"))
+            })
+            .collect();
+        let policy = Self::new(config.mcp_private_networks.clone(), addrs);
         let opened: Vec<String> = policy.allowed.iter().map(ToString::to_string).collect();
         let carved_out: Vec<String> = policy.carved_out.iter().map(ToString::to_string).collect();
         tracing::info!(
@@ -119,12 +107,6 @@ impl EgressPolicy {
         self.allowed.is_empty()
     }
 
-    /// Whether any opened range is opened on `port`. For a private connector whose address was
-    /// checked when it was saved: its port may have been closed since.
-    pub fn opens_port(&self, port: u16) -> bool {
-        self.allowed.iter().any(|network| network.port == port)
-    }
-
     /// Whether the gateway may connect to `ip` on `port`.
     pub fn reach(&self, ip: IpAddr, port: u16) -> Reach {
         self.decide(ip, |network, ip| network.allows(ip, port))
@@ -138,9 +120,8 @@ impl EgressPolicy {
 
     fn decide(&self, ip: IpAddr, opens: impl Fn(&PrivateNetwork, IpAddr) -> bool) -> Reach {
         let ip = unmap(ip);
-        let loopback_exempt = self.loopback_opened && ip.is_loopback() && ip.is_ipv4();
         let denied = ALWAYS_DENIED.iter().chain(&self.carved_out);
-        if !loopback_exempt && denied.into_iter().any(|range| range.contains(ip)) {
+        if denied.into_iter().any(|range| range.contains(ip)) {
             return Reach::Denied;
         }
         if !is_blocked_ip(ip) {
@@ -163,17 +144,28 @@ fn unmap(ip: IpAddr) -> IpAddr {
 }
 
 /// The hosts of the platform's own services that an opened range must not expose: the
-/// database's and Redis's (from their URLs) and the Kubernetes API's. A URL with no host (a
-/// Unix socket) names none.
+/// database's and Redis's (from their URLs, or the `host` query parameter Postgres URLs may use
+/// instead) and the Kubernetes API's. A Unix socket path names none.
 fn platform_hosts(
     database_url: &str,
     redis_url: &str,
     kubernetes_host: Option<&str>,
 ) -> Vec<String> {
+    // `postgres://user@/db?host=10.1.2.3` has an empty authority, which `Url` refuses, so the
+    // query parameter is read from the raw string.
+    let query_host = |raw: &str| {
+        raw.split_once('?')?
+            .1
+            .split('&')
+            .find_map(|pair| pair.strip_prefix("host="))
+            .filter(|host| !host.starts_with('/'))
+            .map(str::to_owned)
+    };
     let url_host = |raw: &str| {
         reqwest::Url::parse(raw)
             .ok()
-            .and_then(|url| url.host_str().map(str::to_owned))
+            .and_then(|url| url.host_str().filter(|h| !h.is_empty()).map(str::to_owned))
+            .or_else(|| query_host(raw))
     };
     [
         url_host(database_url),
@@ -192,22 +184,19 @@ fn platform_hosts(
 }
 
 /// Every address `host` resolves to (itself, for an IP literal). Runs once at startup, and
-/// only with private networks configured. A host that doesn't resolve is logged and skipped:
-/// the server already reached these services, so this is not expected.
-fn resolve(host: &str) -> Vec<IpAddr> {
+/// only with private networks configured.
+fn resolve(host: &str) -> Result<Vec<IpAddr>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return vec![ip];
+        return Ok(vec![ip]);
     }
-    match (host, 0).to_socket_addrs() {
-        Ok(addrs) => addrs.map(|sa| sa.ip()).collect(),
-        Err(e) => {
-            tracing::warn!(
-                %host, error = %e,
-                "could not resolve a platform host to keep it out of MCP_PRIVATE_NETWORKS"
-            );
-            Vec::new()
-        }
-    }
+    (host, 0)
+        .to_socket_addrs()
+        .map(|addrs| addrs.map(|sa| sa.ip()).collect())
+        .map_err(|e| {
+            format!(
+                "could not resolve the platform host {host} to keep it out of the opened ranges: {e}"
+            )
+        })
 }
 
 #[cfg(test)]
@@ -332,35 +321,6 @@ mod tests {
     }
 
     #[test]
-    fn opens_port_names_the_ports_of_every_entry() {
-        let p = policy("10.20.0.0/16:8000,[fd12::/48]:443", &[]);
-        assert!(p.opens_port(8000) && p.opens_port(443));
-        assert!(!p.opens_port(80));
-        assert!(!EgressPolicy::default().opens_port(443));
-    }
-
-    #[test]
-    fn the_test_policy_opens_ipv4_loopback_and_nothing_else_it_denies() {
-        let p = EgressPolicy::opening_loopback_for_tests(vec![PrivateNetwork {
-            range: IpRange::parse("127.0.0.1").unwrap(),
-            port: 9000,
-        }]);
-        assert_eq!(p.reach(ip("127.0.0.1"), 9000), Reach::Private);
-        assert_eq!(p.reach(ip("127.0.0.1"), 9001), Reach::Denied);
-        assert_eq!(p.reach(ip("127.0.0.2"), 9000), Reach::Denied);
-        assert_eq!(p.reach(ip("169.254.169.254"), 9000), Reach::Denied);
-        // A production policy never opens loopback, whatever its list holds.
-        let built = EgressPolicy::new(
-            vec![PrivateNetwork {
-                range: IpRange::parse("127.0.0.1").unwrap(),
-                port: 9000,
-            }],
-            [],
-        );
-        assert_eq!(built.reach(ip("127.0.0.1"), 9000), Reach::Denied);
-    }
-
-    #[test]
     fn platform_hosts_come_from_the_service_urls_and_kubernetes() {
         assert_eq!(
             platform_hosts(
@@ -378,11 +338,28 @@ mod tests {
             ),
             Vec::<String>::new()
         );
+        assert_eq!(
+            platform_hosts("postgres://user@/nasiko?host=10.1.2.3", "", None),
+            ["10.1.2.3"]
+        );
     }
 
     #[test]
     fn an_ip_literal_resolves_to_itself() {
-        assert_eq!(resolve("10.96.0.1"), [ip("10.96.0.1")]);
-        assert_eq!(resolve("fd00::5"), [ip("fd00::5")]);
+        assert_eq!(resolve("10.96.0.1").unwrap(), [ip("10.96.0.1")]);
+        assert_eq!(resolve("fd00::5").unwrap(), [ip("fd00::5")]);
+    }
+
+    #[test]
+    fn a_platform_host_that_does_not_resolve_is_an_error() {
+        let err = resolve("no-such-host.invalid").unwrap_err();
+        assert!(err.contains("no-such-host.invalid"), "{err}");
+    }
+
+    #[test]
+    fn gcp_ipv6_metadata_is_denied_inside_an_opened_range() {
+        let p = policy("[fd20::/16]:80", &[]);
+        assert_eq!(p.reach(ip("fd20:ce::254"), 80), Reach::Denied);
+        assert_eq!(p.reach(ip("fd20:ce::253"), 80), Reach::Private);
     }
 }

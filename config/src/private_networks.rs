@@ -166,7 +166,7 @@ fn same_family(a: IpAddr, b: IpAddr) -> bool {
 /// link-local (where every cloud's metadata server lives), the cloud metadata hosts outside it,
 /// unspecified, multicast and reserved space. The gateway's public-only check refuses every one
 /// of them too, so this list only ever narrows what an allowlist opens.
-pub const ALWAYS_DENIED: [IpRange; 11] = [
+pub const ALWAYS_DENIED: [IpRange; 12] = [
     // "This network": Linux connects 0.x to the host itself.
     IpRange::v4([0, 0, 0, 0], 8),
     IpRange::v4([127, 0, 0, 0], 8),
@@ -183,6 +183,8 @@ pub const ALWAYS_DENIED: [IpRange; 11] = [
     IpRange::v6([0xff00, 0, 0, 0, 0, 0, 0, 0], 8),
     // AWS metadata over IPv6.
     IpRange::v6([0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254], 128),
+    // GCP metadata over IPv6.
+    IpRange::v6([0xfd20, 0x00ce, 0, 0, 0, 0, 0, 0x0254], 128),
 ];
 
 /// IPv6 forms of IPv4 addresses. The gateway reads an IPv4-mapped address as the IPv4 address it
@@ -386,6 +388,7 @@ mod tests {
             "[::/0]:443",
             "[fe80::/64]:443",
             "[fd00:ec2::254]:80",
+            "[fd20:ce::254]:80",
         ] {
             let err = parse_one(entry).unwrap_err();
             assert!(
@@ -412,6 +415,8 @@ mod tests {
         let network = parse_one("100.64.0.0/10:443").unwrap();
         assert!(network.range.contains(ip("100.100.100.200")));
         assert!(parse_one("[fd00::/8]:443").is_ok());
+        // And GCP's IPv6 metadata host inside an opened range.
+        assert!(parse_one("[fd20::/16]:80").is_ok());
     }
 
     #[test]
