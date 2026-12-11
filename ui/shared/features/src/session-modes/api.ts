@@ -29,8 +29,9 @@ export const useNewSessionModes = (agentId: string) =>
 const sessionPath = (sessionId: string, tail: string) =>
   `/api/sessions/${encodeURIComponent(sessionId)}/${tail}`
 
-export const useSessionModes = (sessionId: string) =>
+export const useSessionModes = (sessionId: string, enabled = true) =>
   useQuery({
+    enabled,
     queryKey: sessionModeKeys.modes(sessionId),
     queryFn: ({ signal }) =>
       apiData<SessionModes>(sessionPath(sessionId, 'modes'), {

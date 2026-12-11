@@ -5,7 +5,7 @@
  * (`SubagentTranscript`). Focus follows the view: its heading when one opens, the row it came from on the way back.
  */
 import { ChevronLeft, FileText, Square } from 'lucide-react'
-import { useEffect, useRef, useState, type RefObject } from 'react'
+import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
 import { atWork, severalTurns, turnLabel, type AgentEntry } from '../agentMap'
@@ -34,6 +34,7 @@ export function AgentMapPanel({
   stoppingAll,
   ended,
   headingRef,
+  closeButton,
 }: AgentMapProps) {
   const [view, setView] = useState<View>({ kind: 'list' })
   /** The row a detail was opened from: focus goes back to it. */
@@ -52,6 +53,7 @@ export function AgentMapPanel({
         subagentId={selected.id}
         title={selected.card.title}
         onBack={() => setView({ kind: 'detail', key: selected.key })}
+        closeButton={closeButton}
       />
     )
   if (view.kind === 'detail' && selected)
@@ -63,6 +65,7 @@ export function AgentMapPanel({
         transcripts={transcripts}
         onBack={() => setView({ kind: 'list' })}
         onTranscript={() => setView({ kind: 'transcript', key: selected.key })}
+        closeButton={closeButton}
       />
     )
   return (
@@ -74,6 +77,7 @@ export function AgentMapPanel({
       stoppingAll={!!stoppingAll}
       ended={ended}
       headingRef={headingRef}
+      closeButton={closeButton}
     />
   )
 }
@@ -110,6 +114,7 @@ function AgentList({
   stoppingAll,
   ended,
   headingRef: givenRef,
+  closeButton,
 }: {
   entries: readonly AgentEntry[]
   focusKey: string | null
@@ -120,6 +125,7 @@ function AgentList({
   ended?: string | null
   /** The map's own ref for its heading, which it focuses as it opens. */
   headingRef?: RefObject<HTMLHeadingElement | null>
+  closeButton?: ReactNode
 }) {
   const several = severalTurns(entries)
   const listRef = useRef<HTMLUListElement>(null)
@@ -158,20 +164,24 @@ function AgentList({
           </h2>
           <p className="text-xs text-muted-foreground">{agentCopy.agentMap.description}</p>
         </div>
-        {stoppable ? (
-          <Button
-            type="button"
-            size="xs"
-            variant="outline"
-            className="shrink-0 pointer-coarse:min-h-11"
-            disabled={stopping}
-            onClick={() => void stopAll()}
-            data-testid="agent-map-stop-all"
-          >
-            <Square aria-hidden />
-            {stopping ? agentCopy.agentMap.stopping : agentCopy.agentMap.stopAll}
-          </Button>
-        ) : null}
+        {/* One title line tall, items centred: buttons of different heights all centre on the heading's line. */}
+        <div className="flex h-5 shrink-0 items-center gap-1">
+          {stoppable ? (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              className="shrink-0 pointer-coarse:min-h-11"
+              disabled={stopping}
+              onClick={() => void stopAll()}
+              data-testid="agent-map-stop-all"
+            >
+              <Square aria-hidden />
+              {stopping ? agentCopy.agentMap.stopping : agentCopy.agentMap.stopAll}
+            </Button>
+          ) : null}
+          {closeButton}
+        </div>
       </div>
       <ul
         ref={listRef}
@@ -253,6 +263,7 @@ function AgentDetail({
   transcripts,
   onBack,
   onTranscript,
+  closeButton,
 }: {
   sessionId: string
   entry: AgentEntry
@@ -260,6 +271,7 @@ function AgentDetail({
   transcripts: boolean
   onBack(): void
   onTranscript(): void
+  closeButton?: ReactNode
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null)
   useFocusOnMount(headingRef)
@@ -274,7 +286,7 @@ function AgentDetail({
       data-testid="agent-map-detail"
       data-phase={card.phase}
     >
-      <div className="border-b border-border px-1.5 py-1.5">
+      <div className="flex items-center justify-between gap-2 border-b border-border px-1.5 py-1.5">
         <Button
           type="button"
           size="sm"
@@ -285,6 +297,7 @@ function AgentDetail({
           <ChevronLeft aria-hidden />
           {agentCopy.agentMap.back}
         </Button>
+        {closeButton}
       </div>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
         <div className="space-y-1">

@@ -12,7 +12,8 @@ import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
-import { isHarnessAgent } from '@nasiko/features/agents/status'
+import { isHarnessAgent, isSessionAgent } from '@nasiko/features/agents/status'
+import { useNextTurnNote } from '@nasiko/features/session-modes/nextTurn'
 import { StateCard } from '@nasiko/features/observability/StateCard'
 import { ApiError } from '@nasiko/data-access/client'
 import { downloadText } from '@nasiko/ui/lib/download'
@@ -398,6 +399,12 @@ function SessionView({
     historyUpdatedAt: history.dataUpdatedAt,
   })
   const agentEntries = useAgentMap(turns, background.news, codingChat)
+  // A mode picked while a turn runs in another one: said under the composer, where the whole sentence fits.
+  const modeNote = useNextTurnNote(
+    sessionId,
+    live && isLivePhase(live.phase) ? (live.state.coding.mode?.canonical ?? null) : null,
+    !!agent && isSessionAgent(agent),
+  )
   // A subagent's question while its background phase works is answered where it shows (its row, the agent map): it
   // holds neither the turn nor the composer. A message sent meanwhile hands the session over; the new turn asks again.
   const paused =
@@ -965,7 +972,7 @@ function SessionView({
           agentName={agentName}
           label={routed ? copy.askOrchestrator : undefined}
           placeholder={routed ? copy.askOrchestrator : undefined}
-          note={routed && liveNow ? copy.routedHint : undefined}
+          note={routed && liveNow ? copy.routedHint : (modeNote ?? undefined)}
           value={draft}
           // No attachments in a coding session's turns yet.
           attachments={codingChat ? undefined : attachments}
@@ -980,15 +987,7 @@ function SessionView({
           }}
           targetSlot={
             <>
-              <SessionModeSlot
-                agent={agent}
-                sessionId={sessionId}
-                runningMode={
-                  live && isLivePhase(live.phase)
-                    ? (live.state.coding.mode?.canonical ?? null)
-                    : null
-                }
-              />
+              <SessionModeSlot agent={agent} sessionId={sessionId} />
               {codingChat ? (
                 <AgentMap
                   sessionId={sessionId}

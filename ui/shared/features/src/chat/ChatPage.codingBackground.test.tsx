@@ -114,6 +114,23 @@ const subagentPhases = () => screen.getAllByTestId('subagent').map((s) => s.data
 
 describe('a turn whose subagents work on after its answer', () => {
   it(
+    'closes the map from its own close button, from the list and from an agent',
+    { timeout: 60_000 },
+    async () => {
+      await launch()
+      let map = await openMap()
+      await userEvent.click(map.getByTestId('agent-map-close'))
+      await waitFor(() => expect(screen.queryByTestId('agent-map')).toBeNull())
+      map = await openMap()
+      await userEvent.click((await map.findAllByTestId('agent-map-row'))[0]!)
+      await userEvent.click(
+        within(await map.findByTestId('agent-map-detail')).getByTestId('agent-map-close'),
+      )
+      await waitFor(() => expect(screen.queryByTestId('agent-map')).toBeNull())
+    },
+  )
+
+  it(
     'is followed to its end: the chip, the header, the launching turn’s rows and the agent’s own messages agree',
     { timeout: 60_000 },
     async () => {

@@ -17,6 +17,7 @@ import type { ReactNode } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { emptyTurn, type TurnState } from './a2aReducer'
 import { TurnView, type TurnHandlers } from './components/TurnView'
+import { TurnTimer } from './components/TurnTimer'
 import {
   applyCoding,
   emptyCoding,
@@ -250,14 +251,14 @@ describe('a running coding turn’s activity row', () => {
   it('sweeps a light band across its words while it works, still under reduced motion', async () => {
     await show(running({ tools: call('in_progress'), order: ['call_1'], latest: 'tool' }))
     expect(within(screen.getByTestId('turn-working')).getByText('Running pwd; ls -a')).toHaveClass(
-      'animate-shimmer',
-      'motion-reduce:animate-none',
+      // The shared `shimmer` utility stops itself under reduced motion (index.css).
+      'shimmer',
     )
   })
 
   it('holds the band still while it waits for a person', async () => {
     await show(running({ tools: call('awaiting_approval'), order: ['call_1'], latest: 'tool' }))
-    expect(screen.getByText(copy.coding.nowAsking)).not.toHaveClass('animate-shimmer')
+    expect(screen.getByText(copy.coding.nowAsking)).not.toHaveClass('shimmer')
   })
 
   it('says Working once the reply started and nothing else is known', async () => {
@@ -318,6 +319,19 @@ describe('a coding turn that ended right after the mode refused a call', () => {
 })
 
 describe('a coding turn’s timer row', () => {
+  it('says its agents still work, not "Worked", while its background phase runs', () => {
+    render(
+      <TurnTimer time="done" ms={4_000} open={false} onOpenChange={() => {}} stillWorking={2}>
+        <p>log</p>
+      </TurnTimer>,
+    )
+    const row = screen.getByTestId('turn-timer')
+    expect(row).toHaveTextContent('2 agents still working')
+    expect(row).toHaveTextContent('Replied in 4s')
+    expect(row).not.toHaveTextContent('Worked')
+    expect(row).toHaveAttribute('data-time', 'agents')
+  })
+
   const read: CodingTool = {
     id: 'c1',
     kind: 'read',
@@ -346,7 +360,7 @@ describe('a coding turn’s timer row', () => {
   it('is a plain line while the turn has done nothing yet', async () => {
     await showTurn({ live: liveTurn() }, { now: 5_000 })
     expect(timer()).toHaveTextContent('Working for 5s')
-    expect(timer().tagName).toBe('P')
+    expect(timer().tagName).not.toBe('BUTTON')
   })
 
   it('once the turn ends, says how long it worked and folds the log, which opens', async () => {

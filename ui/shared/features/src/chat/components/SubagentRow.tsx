@@ -7,12 +7,12 @@
  * and is held open while one of its calls waits for a person's approval, which is drawn inside it (and stays open after
  * the answer).
  *
- * Modelled on the work log's group row (`ToolCallList.tsx` `ToolGroup`).
+ * AI Elements' Subagent on the shared `Trace`, like the work log's group row (`ToolCallList.tsx` `ToolGroup`): its title
+ * shimmers while it runs.
  */
 import { useState, type ReactNode } from 'react'
 import {
   Bot,
-  ChevronRight,
   CircleCheck,
   CircleSlash,
   CircleX,
@@ -23,10 +23,13 @@ import {
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@nasiko/ui/primitives/collapsible'
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceLine,
+  TraceTitle,
+} from '@nasiko/ui/primitives/trace'
 import { cn } from '@nasiko/ui/lib/utils'
 import { cardFacts, type SubagentCard, type SubagentPhase } from '../codingLog'
 import { copy } from '../copy'
@@ -101,45 +104,34 @@ export function SubagentRow({
   if (asking && !open) setOpen(true)
   const facts = cardFacts(card)
   return (
-    <Collapsible
+    <TraceCollapsible
       open={asking || open}
       onOpenChange={setOpen}
-      className="text-sm"
       data-testid="subagent"
       data-phase={card.phase}
     >
-      <CollapsibleTrigger
-        render={
-          <Button
-            variant="ghost"
-            className="group/row h-auto min-h-8 w-full justify-start gap-2 rounded-md px-2 py-1 text-left font-normal pointer-coarse:min-h-11"
-          />
-        }
-      >
-        <PhaseIcon phase={card.phase} />
-        <span className="min-w-0 flex-1 truncate" data-testid="subagent-title">
-          {card.title}
-        </span>
-        {card.role ? (
-          <Badge variant="muted" className="max-w-32 truncate max-sm:hidden">
-            {card.role}
-          </Badge>
-        ) : null}
-        {facts ? (
-          <span className="shrink-0 text-xs text-muted-foreground tabular-nums max-sm:hidden">
-            {facts}
-          </span>
-        ) : null}
-        <ChevronRight
-          className="size-4 shrink-0 text-muted-foreground transition-transform group-data-panel-open/row:rotate-90 motion-reduce:transition-none"
-          aria-hidden
-        />
-      </CollapsibleTrigger>
-      <CollapsibleContent>
+      <TraceCollapsibleTrigger>
+        <TraceLine
+          status={
+            card.phase === 'running' ? 'running' : card.phase === 'failed' ? 'error' : undefined
+          }
+        >
+          {/* Not in a TraceIcon: that is hidden from a screen reader, and the icon says its status in words. */}
+          <PhaseIcon phase={card.phase} />
+          <TraceTitle data-testid="subagent-title">{card.title}</TraceTitle>
+          {card.role ? (
+            <Badge variant="muted" className="max-w-32 truncate max-sm:hidden">
+              {card.role}
+            </Badge>
+          ) : null}
+          {facts ? <TraceDescription className="max-sm:hidden">{facts}</TraceDescription> : null}
+        </TraceLine>
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>
         <div
           role="group"
           aria-label={copy.coding.subagentWork(card.title)}
-          className="ml-4 space-y-2 border-l py-1 pl-3"
+          className="space-y-2 py-1"
         >
           {card.role || facts ? (
             // The type and facts the row drops on a phone.
@@ -163,7 +155,7 @@ export function SubagentRow({
             </div>
           ) : null}
         </div>
-      </CollapsibleContent>
-    </Collapsible>
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
   )
 }

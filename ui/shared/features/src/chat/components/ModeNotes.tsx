@@ -17,7 +17,7 @@ export function ModeLine({ mode }: { mode: ModeState | null }) {
   if (!mode) return null
   const level = copy.coding.modeLabel(mode.canonical)
   return (
-    <p className="flex flex-wrap items-center gap-2 px-2 text-xs" data-testid="mode-line">
+    <p className="flex flex-wrap items-center gap-2 py-1 text-xs" data-testid="mode-line">
       <Badge variant="muted">{mode.modeName ?? level}</Badge>
       {mode.modeName ? (
         <span className="text-muted-foreground">{copy.coding.countsAs(level)}</span>
@@ -32,7 +32,7 @@ export function ModeLine({ mode }: { mode: ModeState | null }) {
 export function ModeNotice({ notice }: { notice: CodingNotice }) {
   return (
     <p
-      className="flex min-h-8 items-start gap-2 px-2 py-1 text-sm text-muted-foreground"
+      className="flex min-h-8 items-start gap-2 py-1.5 text-sm text-muted-foreground"
       data-testid="mode-notice"
       data-notice={notice.kind}
     >

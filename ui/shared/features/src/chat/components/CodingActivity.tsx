@@ -64,7 +64,7 @@ function Entry({
   switch (entry.kind) {
     case 'text':
       return (
-        <div className="px-2 py-1">
+        <div className="py-1 text-foreground">
           <Markdown text={entry.text} />
         </div>
       )
@@ -136,7 +136,7 @@ export function CodingActivity({
   return (
     <section
       aria-label={copy.coding.workLog}
-      className="space-y-1"
+      className="space-y-0.5"
       data-testid="coding-activity"
       data-mode={coding.mode?.canonical}
     >

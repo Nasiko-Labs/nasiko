@@ -5,16 +5,27 @@
  * Only its time ticks (`useNow`), never the turn around it.
  *
  * After T3 Code's working row and folded turn (MIT, Copyright (c) 2026 T3 Tools Inc.; `TimelineWorkGroupRows.tsx`),
- * rebuilt on this app's primitives.
+ * drawn as AI Elements' Chain of Thought on the shared `Trace`: an icon for how it ended (a clock while it runs: the
+ * live activity line below carries the spinner), the work log indented under a hairline.
  */
 import type { ReactNode } from 'react'
-import { ChevronRight } from 'lucide-react'
-import { Button } from '@nasiko/ui/primitives/button'
 import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@nasiko/ui/primitives/collapsible'
+  CircleAlert,
+  CircleCheck,
+  CircleSlash,
+  Clock,
+  Loader2,
+  type LucideIcon,
+} from 'lucide-react'
+import {
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from '@nasiko/ui/primitives/trace'
 import { turnTimeLabel, type TurnTime } from '../codingLog'
 import { copy } from '../copy'
 import { useNow } from '../hooks'
@@ -48,6 +59,14 @@ function TimeLabel({
   )
 }
 
+const TIME_ICON: Record<TurnTime, LucideIcon> = {
+  running: Clock,
+  done: CircleCheck,
+  stopped: CircleSlash,
+  stoppedHere: CircleSlash,
+  failed: CircleAlert,
+}
+
 export function TurnTimer({
   time,
   since,
@@ -55,6 +74,7 @@ export function TurnTimer({
   now,
   open,
   onOpenChange,
+  stillWorking,
   children,
 }: {
   time: TurnTime
@@ -66,41 +86,49 @@ export function TurnTimer({
   now?: number
   open: boolean
   onOpenChange(open: boolean): void
+  /**
+   * The reply is in but its subagents still work (a background phase): how many (0 when unknown). The row then says
+   * that, spinning, with the reply's time beside it, instead of a "Worked" that reads as finished.
+   */
+  stillWorking?: number
   /** The turn's work log; without one the row is a plain line. */
   children?: ReactNode
 }) {
-  const label = <TimeLabel time={time} since={since} ms={ms} now={now} />
+  const working = stillWorking !== undefined && time === 'done'
+  const Icon = TIME_ICON[time]
+  const line = working ? (
+    <TraceLine status="running">
+      <TraceIcon>
+        <Loader2 className="animate-spin motion-reduce:animate-none" />
+      </TraceIcon>
+      <TraceTitle>{copy.coding.stillWorking(stillWorking)}</TraceTitle>
+      <TraceDescription>
+        {/* Under a second reads as "Replied": "Replied in 0s" says nothing. */}
+        {copy.coding.repliedIn(ms === undefined || ms < 1000 ? null : copy.coding.clock(ms))}
+      </TraceDescription>
+    </TraceLine>
+  ) : (
+    <TraceLine status={time === 'failed' ? 'error' : undefined}>
+      <TraceIcon>
+        <Icon />
+      </TraceIcon>
+      <TraceTitle>
+        <TimeLabel time={time} since={since} ms={ms} now={now} />
+      </TraceTitle>
+    </TraceLine>
+  )
   if (!children)
     return (
-      <p
-        className="flex min-h-8 items-center px-2 text-sm text-muted-foreground"
-        data-testid="turn-timer"
-        data-time={time}
-      >
-        {label}
-      </p>
+      <div data-testid="turn-timer" data-time={working ? 'agents' : time}>
+        {line}
+      </div>
     )
   return (
-    <Collapsible open={open} onOpenChange={onOpenChange}>
-      <CollapsibleTrigger
-        render={
-          <Button
-            variant="ghost"
-            className="group/row h-auto min-h-8 justify-start gap-1 px-2 py-1 text-sm font-normal text-muted-foreground pointer-coarse:min-h-11"
-            data-testid="turn-timer"
-            data-time={time}
-          />
-        }
-      >
-        {label}
-        <ChevronRight
-          className="size-4 shrink-0 transition-transform group-data-panel-open/row:rotate-90 motion-reduce:transition-none"
-          aria-hidden
-        />
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <div className="pt-1">{children}</div>
-      </CollapsibleContent>
-    </Collapsible>
+    <TraceCollapsible open={open} onOpenChange={onOpenChange}>
+      <TraceCollapsibleTrigger data-testid="turn-timer" data-time={working ? 'agents' : time}>
+        {line}
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>{children}</TraceCollapsibleContent>
+    </TraceCollapsible>
   )
 }

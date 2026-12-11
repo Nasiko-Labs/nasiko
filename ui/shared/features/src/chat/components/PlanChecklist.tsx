@@ -5,23 +5,57 @@
  * time it changes, so this draws whatever it is given. Each step says its state in words (for a screen reader) as well
  * as by icon.
  *
- * After T3 Code's task list (MIT, Copyright (c) 2026 T3 Tools Inc.; `ThreadDetailsTasks.tsx`), rebuilt on this app's
- * primitives.
+ * After T3 Code's task list (MIT, Copyright (c) 2026 T3 Tools Inc.; `ThreadDetailsTasks.tsx`), drawn as AI Elements'
+ * Plan on the shared `Trace`: folded, the step it is on sits under the same hairline the open list does.
  */
 import { useState } from 'react'
-import { ChevronRight, Check, Circle, CircleDot } from 'lucide-react'
+import { Check, Circle, CircleDot, ListTodo } from 'lucide-react'
 import { Badge } from '@nasiko/ui/primitives/badge'
-import { Button } from '@nasiko/ui/primitives/button'
+import {
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from '@nasiko/ui/primitives/trace'
 import { cn } from '@nasiko/ui/lib/utils'
 import type { PlanEntry } from '../codingEvents'
 import { copy } from '../copy'
 import { keyed } from '../keyed'
 
 function EntryIcon({ status }: { status: string }) {
-  if (status === 'completed') return <Check className="size-4 text-success" aria-hidden />
-  if (status === 'in_progress') return <CircleDot className="size-4 text-foreground" aria-hidden />
-  return <Circle className="size-4 text-muted-foreground" aria-hidden />
+  if (status === 'completed') return <Check className="text-success" />
+  if (status === 'in_progress') return <CircleDot className="text-foreground" />
+  return <Circle />
 }
+
+/** One step: its state by icon and in words; the one in progress in the text colour, the ones to come faded. */
+function Step({ entry, priority }: { entry: PlanEntry; priority: boolean }) {
+  return (
+    <li>
+      <TraceLine
+        status={entry.status === 'pending' ? 'pending' : undefined}
+        className={cn('items-start py-1.5', entry.status === 'in_progress' && 'text-foreground')}
+      >
+        <TraceIcon className="mt-0.5">
+          <EntryIcon status={entry.status} />
+        </TraceIcon>
+        <span className="min-w-0 flex-1 break-words">
+          <span className="sr-only">{copy.coding.planStatus[entry.status] ?? entry.status}: </span>
+          {entry.content}
+        </span>
+        {priority && entry.priority === 'high' ? (
+          <Badge variant="warning">{copy.coding.highPriority}</Badge>
+        ) : null}
+      </TraceLine>
+    </li>
+  )
+}
+
+/** The hairline-indented list a step hangs from, as `TraceCollapsibleContent` draws it. */
+const HANGING = 'mb-1 ml-[calc(--spacing(2)-1px)] border-l pl-4'
 
 export function PlanChecklist({ entries }: { entries: PlanEntry[] }) {
   const [open, setOpen] = useState(false)
@@ -32,63 +66,41 @@ export function PlanChecklist({ entries }: { entries: PlanEntry[] }) {
   const current =
     steps.find((entry) => entry.status === 'in_progress') ??
     steps.find((entry) => entry.status === 'pending')
-  const shown = open ? steps : current ? [current] : []
   return (
-    <section
-      aria-label={copy.coding.tasks}
-      className="rounded-lg border bg-card text-sm"
-      data-testid="plan-checklist"
-    >
-      <Button
-        variant="ghost"
-        className="h-auto min-h-8 w-full justify-start gap-2 rounded-lg px-3 py-1.5 text-left pointer-coarse:min-h-11"
-        aria-expanded={open}
-        aria-label={`${copy.coding.tasks}, ${copy.coding.planProgress(done, entries.length)}`}
-        onClick={() => setOpen(!open)}
-      >
-        <span className="font-medium">{copy.coding.tasks}</span>
-        <span
-          className={cn(
-            'flex-1 text-xs tabular-nums',
-            allDone ? 'text-success' : 'text-muted-foreground',
-          )}
+    <section aria-label={copy.coding.tasks} data-testid="plan-checklist">
+      <TraceCollapsible open={open} onOpenChange={setOpen}>
+        <TraceCollapsibleTrigger
+          aria-label={`${copy.coding.tasks}, ${copy.coding.planProgress(done, entries.length)}`}
         >
-          {copy.coding.tasksCount(done, entries.length)}
-        </span>
-        <ChevronRight
-          className={cn(
-            'size-4 shrink-0 text-muted-foreground transition-transform motion-reduce:transition-none',
-            open && 'rotate-90',
+          <TraceLine>
+            <TraceIcon>
+              <ListTodo />
+            </TraceIcon>
+            <TraceTitle>{copy.coding.tasks}</TraceTitle>
+            <TraceDescription className={cn(allDone && 'text-success')}>
+              {copy.coding.tasksCount(done, entries.length)}
+            </TraceDescription>
+          </TraceLine>
+        </TraceCollapsibleTrigger>
+        <TraceCollapsibleContent>
+          <ul>
+            {steps.map((entry) => (
+              <Step key={entry.key} entry={entry} priority />
+            ))}
+          </ul>
+        </TraceCollapsibleContent>
+      </TraceCollapsible>
+      {open ? null : (
+        <ul className={HANGING}>
+          {current ? (
+            <Step entry={current} priority={false} />
+          ) : (
+            <li>
+              <TraceLine>{copy.coding.allDone}</TraceLine>
+            </li>
           )}
-          aria-hidden
-        />
-      </Button>
-      <ul className="space-y-1 px-3 pb-2">
-        {!open && !current ? (
-          <li className="pl-6 text-muted-foreground">{copy.coding.allDone}</li>
-        ) : null}
-        {shown.map((entry) => (
-          <li key={entry.key} className="flex items-start gap-2">
-            <span className="mt-0.5 shrink-0">
-              <EntryIcon status={entry.status} />
-            </span>
-            <span
-              className={cn(
-                'min-w-0 flex-1 break-words',
-                entry.status === 'completed' && 'text-muted-foreground',
-              )}
-            >
-              <span className="sr-only">
-                {copy.coding.planStatus[entry.status] ?? entry.status}:{' '}
-              </span>
-              {entry.content}
-            </span>
-            {open && entry.priority === 'high' ? (
-              <Badge variant="warning">{copy.coding.highPriority}</Badge>
-            ) : null}
-          </li>
-        ))}
-      </ul>
+        </ul>
+      )}
     </section>
   )
 }

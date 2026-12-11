@@ -4,11 +4,23 @@
  * time it opens): a panel anchored on the chip, or a sheet on a narrow screen (as the Files panel's sheet). The entries
  * are the page's (`agentMap.ts`), read from the same state as each turn's own subagent rows, so the two always agree.
  */
-import { Bot, Loader2 } from 'lucide-react'
-import { useEffect, useRef, useState, type ComponentType, type RefObject } from 'react'
+import { Bot, Loader2, X } from 'lucide-react'
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ComponentType,
+  type ReactNode,
+  type RefObject,
+} from 'react'
 import { deferred } from '@nasiko/app-core/deferred'
 import { Button } from '@nasiko/ui/primitives/button'
-import { Popover, PopoverContent, PopoverTrigger } from '@nasiko/ui/primitives/popover'
+import {
+  Popover,
+  PopoverClose,
+  PopoverContent,
+  PopoverTrigger,
+} from '@nasiko/ui/primitives/popover'
 import { Sheet, SheetContent, SheetTitle, SheetTrigger } from '@nasiko/ui/primitives/sheet'
 import { useMediaQuery } from '@nasiko/ui/lib/useMediaQuery'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -37,6 +49,8 @@ export interface AgentMapProps {
   ended?: string | null
   /** The map's heading, which takes focus when it opens (set by the map; the panel draws it). */
   headingRef?: RefObject<HTMLHeadingElement | null>
+  /** A close button for the end of each view's header (the anchored panel's; the phone sheet draws its own). */
+  closeButton?: ReactNode
 }
 
 export function AgentMap(props: AgentMapProps) {
@@ -81,11 +95,12 @@ export function AgentMap(props: AgentMapProps) {
       <span className="truncate tabular-nums">{text}</span>
     </>
   )
-  const panel = Panel ? (
-    <Panel {...props} headingRef={headingRef} />
-  ) : (
-    <DeferredPanel {...props} headingRef={headingRef} />
-  )
+  const panel = (closeButton?: ReactNode) =>
+    Panel ? (
+      <Panel {...props} headingRef={headingRef} closeButton={closeButton} />
+    ) : (
+      <DeferredPanel {...props} headingRef={headingRef} closeButton={closeButton} />
+    )
   if (anchored)
     return (
       <Popover open={open} onOpenChange={setOpen}>
@@ -98,7 +113,22 @@ export function AgentMap(props: AgentMapProps) {
           className="flex max-h-(--available-height) w-96 max-w-(--available-width) flex-col p-0"
           data-testid="agent-map"
         >
-          {panel}
+          {panel(
+            <PopoverClose
+              render={
+                <Button
+                  type="button"
+                  size="icon-sm"
+                  variant="ghost"
+                  className="shrink-0 text-muted-foreground pointer-coarse:size-11"
+                  aria-label={agentCopy.agentMap.close}
+                  data-testid="agent-map-close"
+                />
+              }
+            >
+              <X aria-hidden />
+            </PopoverClose>,
+          )}
         </PopoverContent>
       </Popover>
     )
@@ -113,7 +143,7 @@ export function AgentMap(props: AgentMapProps) {
       >
         <SheetTitle className="sr-only">{agentCopy.agentMap.title}</SheetTitle>
         {/* The sheet's close button sits top-right: the map starts below it. */}
-        <div className="flex min-h-0 flex-1 flex-col pt-10">{panel}</div>
+        <div className="flex min-h-0 flex-1 flex-col pt-10">{panel()}</div>
         {/* The sheet is modal: the page's announcer is hidden while it is open. */}
         <ModalAnnouncer />
       </SheetContent>

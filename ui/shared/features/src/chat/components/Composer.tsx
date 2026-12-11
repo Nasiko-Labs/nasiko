@@ -446,7 +446,9 @@ export function Composer({
             {targetSlot}
             <span
               id="chat-composer-keys"
-              className="ml-auto hidden truncate text-xs text-muted-foreground md:inline"
+              // The first to give way when the row is crowded (a session's mode picker, agent chip and Stop), so the
+              // controls keep their words and only the key hint truncates.
+              className="ml-auto hidden shrink-100 truncate text-xs text-muted-foreground md:inline"
             >
               {copy.composerHint}
             </span>

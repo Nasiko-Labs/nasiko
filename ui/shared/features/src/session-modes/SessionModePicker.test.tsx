@@ -15,7 +15,14 @@ import { Announcer } from '@nasiko/ui/composites/announcer'
 import { Toaster } from '@nasiko/ui/primitives/sonner'
 import { copy } from './copy'
 import { sessionModeKeys } from './api'
+import { useNextTurnNote } from './nextTurn'
 import { SessionModePicker } from './SessionModePicker'
+
+/** The note as the page shows it, under the composer. */
+function NextTurnNote({ sessionId, runningMode }: { sessionId: string; runningMode?: string }) {
+  const note = useNextTurnNote(sessionId, runningMode, true)
+  return note ? <p data-testid="mode-next-turn">{note}</p> : null
+}
 
 function renderPicker(sessionId: string, runningMode?: string) {
   const qc = trackQueryClient(
@@ -24,7 +31,8 @@ function renderPicker(sessionId: string, runningMode?: string) {
   render(
     <QueryClientProvider client={qc}>
       <Announcer testId="live">
-        <SessionModePicker sessionId={sessionId} runningMode={runningMode} />
+        <SessionModePicker sessionId={sessionId} />
+        <NextTurnNote sessionId={sessionId} runningMode={runningMode} />
       </Announcer>
       <Toaster />
     </QueryClientProvider>,
@@ -44,7 +52,9 @@ describe('a pick made while a turn runs', () => {
     await user.click(await row('agent:plan'))
 
     expect(await trigger('Plan')).toBeInTheDocument()
-    expect(screen.getByTestId('mode-next-turn')).toHaveTextContent(copy.nextTurn('Plan', 'Manual'))
+    expect(await screen.findByTestId('mode-next-turn')).toHaveTextContent(
+      copy.nextTurn('Plan', 'Manual'),
+    )
   })
 })
 

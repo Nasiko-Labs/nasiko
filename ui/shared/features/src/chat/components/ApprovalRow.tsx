@@ -6,10 +6,12 @@
  * rest the card offers (decline with a reason, dismiss) behind ⋯. Presentational: `RequestCard` owns the answer (its
  * resolve and cancel, and the coding rules: approve once, or tell the agent no), so both draw the same request alike.
  *
- * After T3 Code's pending approval row (MIT, Copyright (c) 2026 T3 Tools Inc.; `TimelinePendingApprovalRow.tsx`),
- * rebuilt on this app's primitives.
+ * After T3 Code's pending approval row (MIT, Copyright (c) 2026 T3 Tools Inc.; `TimelinePendingApprovalRow.tsx`), laid
+ * out as AI Elements' Confirmation: the question as a card in the log (a prompt, not activity), its answers in a footer,
+ * the primary one last.
  */
 import type { ReactNode } from 'react'
+import { cn } from '@nasiko/ui/lib/utils'
 import { Ellipsis, ShieldQuestion, TriangleAlert } from 'lucide-react'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
@@ -25,7 +27,7 @@ import { keyed } from '../keyed'
 import { McpFacts } from './CodingAction'
 import { RiskBanner } from './RiskBanner'
 import { KindIcon } from './ToolCallList'
-import { ToolArgs } from './ToolArgs'
+import { PROMPT, ToolArgs } from './ToolArgs'
 
 const PRE =
   'max-h-40 overflow-auto rounded-md border bg-background/60 px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap'
@@ -36,7 +38,7 @@ function Asked({ tool, preview }: { tool: CodingTool; preview: string | null }) 
   if (args?.view === 'command')
     return (
       <div className="space-y-1">
-        <pre className={PRE}>{args.cmd}</pre>
+        <pre className={cn(PRE, PROMPT)}>{args.cmd}</pre>
         {args.cwd ? (
           <p className="text-xs text-muted-foreground">{copy.coding.runsIn(args.cwd)}</p>
         ) : null}
@@ -93,20 +95,24 @@ export function ApprovalRow({
       id={id}
       tabIndex={-1}
       aria-label={copy.request.header}
-      className="rounded-lg border border-warning/40 bg-warning/5 px-2 py-2 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+      className="rounded-lg border border-warning/40 bg-card p-3 text-sm shadow-xs outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
       data-testid="approval-row"
     >
-      <div className="flex items-start gap-2">
-        <KindIcon kind={toolKind(tool)} className="mt-0.5 text-warning" />
+      <div className="flex items-start gap-3">
+        <span className="flex size-8 shrink-0 items-center justify-center rounded-md bg-warning/10">
+          <KindIcon kind={toolKind(tool)} className="text-warning" />
+        </span>
         <div className="min-w-0 flex-1 space-y-2">
-          <p className="font-medium">{approvalWhat(tool)}</p>
-          {askedBy ? (
-            <p className="text-xs text-muted-foreground" data-testid="asked-by">
-              {copy.coding.askedBy(askedBy.title)}
-            </p>
-          ) : null}
+          <div className="space-y-0.5">
+            <p className="font-medium">{approvalWhat(tool)}</p>
+            {askedBy ? (
+              <p className="text-xs text-muted-foreground" data-testid="asked-by">
+                {copy.coding.askedBy(askedBy.title)}
+              </p>
+            ) : null}
+            {reason ? <p className="text-xs text-muted-foreground">{reason}</p> : null}
+          </div>
           <Asked tool={tool} preview={preview} />
-          {reason ? <p className="text-xs text-muted-foreground">{reason}</p> : null}
           {tool.mcp ? <McpFacts mcp={tool.mcp} /> : null}
           {tool.risk ? <RiskBanner risk={tool.risk} /> : null}
           {warnings.length ? (
@@ -119,62 +125,65 @@ export function ApprovalRow({
               ))}
             </ul>
           ) : null}
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="inline-flex items-center gap-1 text-xs text-warning">
-              <ShieldQuestion className="size-3.5 shrink-0" aria-hidden />
-              {copy.coding.waitingForApproval}
-            </span>
-            <Button
-              size="sm"
-              className="pointer-coarse:min-h-11"
-              disabled={!!busy}
-              onClick={onApprove}
+        </div>
+      </div>
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t pt-3">
+        <span className="inline-flex items-center gap-1.5 text-xs text-warning">
+          <ShieldQuestion className="size-3.5 shrink-0" aria-hidden />
+          {copy.coding.waitingForApproval}
+        </span>
+        <div className="flex items-center gap-2">
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  className="pointer-coarse:size-11"
+                  disabled={!!busy}
+                  aria-label={copy.coding.moreAnswers}
+                />
+              }
             >
-              {copy.coding.approve}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="pointer-coarse:min-h-11"
-              disabled={!!busy}
-              onClick={onDecline}
-            >
-              {copy.coding.decline}
-            </Button>
-            <DropdownMenu>
-              <DropdownMenuTrigger
-                render={
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    className="pointer-coarse:size-11"
-                    disabled={!!busy}
-                    aria-label={copy.coding.moreAnswers}
-                  />
-                }
-              >
-                <Ellipsis aria-hidden />
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                <DropdownMenuItem
-                  className="pointer-coarse:min-h-11"
-                  onClick={onDeclineWithFeedback}
-                >
-                  {copy.coding.declineWithFeedback}
+              <Ellipsis aria-hidden />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem className="pointer-coarse:min-h-11" onClick={onDeclineWithFeedback}>
+                {copy.coding.declineWithFeedback}
+              </DropdownMenuItem>
+              {canCancel ? (
+                <DropdownMenuItem className="pointer-coarse:min-h-11" onClick={onDismiss}>
+                  {copy.request.dismiss}
                 </DropdownMenuItem>
-                {canCancel ? (
-                  <DropdownMenuItem className="pointer-coarse:min-h-11" onClick={onDismiss}>
-                    {copy.request.dismiss}
-                  </DropdownMenuItem>
-                ) : null}
-              </DropdownMenuContent>
-            </DropdownMenu>
-          </div>
+              ) : null}
+            </DropdownMenuContent>
+          </DropdownMenu>
+          <Button
+            size="sm"
+            variant="outline"
+            className="pointer-coarse:min-h-11"
+            disabled={!!busy}
+            onClick={onDecline}
+          >
+            {copy.coding.decline}
+          </Button>
+          <Button
+            size="sm"
+            className="pointer-coarse:min-h-11"
+            disabled={!!busy}
+            onClick={onApprove}
+          >
+            {copy.coding.approve}
+          </Button>
+        </div>
+      </div>
+      {feedback || error || note ? (
+        <div className="mt-2 space-y-2">
           {feedback}
           {error ? <p className="text-xs text-destructive">{error}</p> : null}
           {note ? <p className="text-xs text-muted-foreground">{note}</p> : null}
         </div>
-      </div>
+      ) : null}
     </section>
   )
 }

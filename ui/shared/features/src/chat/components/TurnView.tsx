@@ -42,7 +42,7 @@ import {
   type CodingApprovalView,
   type CodingState,
 } from '../codingEvents'
-import { turnLog, withAnswers, type TurnTime } from '../codingLog'
+import { subagentPhase, turnLog, withAnswers, type TurnTime } from '../codingLog'
 import { rememberClock, rememberCoding, useRecalledClock, useRecalledCoding } from '../codingMemory'
 import { isCodingApproval } from '../serverContract'
 import { turnCoding, type BackgroundNews } from '../shownCoding'
@@ -489,6 +489,13 @@ function TurnViewBody({
   })
   // A subagent of a turn that is over still works while its background phase runs.
   const subagentsLive = liveNow || !!background?.live
+  // The reply is in and its background phase runs: how many of its subagents still work, for the timer row.
+  const stillWorking =
+    !liveNow && background?.live && coding
+      ? Object.values(coding.subagents).filter((sub) =>
+          ['running', 'asking'].includes(subagentPhase(sub, true)),
+        ).length
+      : undefined
   const liveEnd = live && !liveNow ? (now ?? phaseChangedAt) : undefined
   const endedAt = (clock?.startedAt === startedAt ? clock?.endedAt : undefined) ?? liveEnd
   const savedMs = saved.findLast((m) => typeof m.duration_ms === 'number')?.duration_ms ?? undefined
@@ -710,6 +717,7 @@ function TurnViewBody({
           now={now}
           open={foldOpen}
           onOpenChange={setFoldChoice}
+          stillWorking={stillWorking}
         >
           {logCoding ? (
             <CodingActivity

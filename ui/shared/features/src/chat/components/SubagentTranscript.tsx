@@ -14,7 +14,7 @@ import {
   CircleX,
   Loader2,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
   Collapsible,
@@ -45,11 +45,14 @@ export function SubagentTranscript({
   subagentId,
   title,
   onBack,
+  closeButton,
 }: {
   sessionId: string
   subagentId: string
   title: string
   onBack(): void
+  /** The anchored agent map's close button, at the header's end. */
+  closeButton?: ReactNode
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null)
   useEffect(() => {
@@ -96,17 +99,18 @@ export function SubagentTranscript({
   }
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="subagent-transcript">
-      <div className="border-b border-border px-1.5 py-1.5">
+      <div className="flex items-center justify-between gap-2 border-b border-border px-1.5 py-1.5">
         <Button
           type="button"
           size="sm"
           variant="ghost"
-          className="max-w-full pointer-coarse:min-h-11"
+          className="max-w-full min-w-0 pointer-coarse:min-h-11"
           onClick={onBack}
         >
           <ChevronLeft aria-hidden />
           <span className="truncate">{agentCopy.agentMap.backTo(title)}</span>
         </Button>
+        {closeButton}
       </div>
       <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
         <h2

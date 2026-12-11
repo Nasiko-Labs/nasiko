@@ -14,17 +14,14 @@ import { announce } from '../announce'
 export function SessionModeSlot({
   agent,
   sessionId,
-  runningMode,
 }: {
   agent: Agent | undefined
   sessionId: string
-  /** The mode the session's running turn runs in, so a pick made during it says it waits for the next message. */
-  runningMode?: string | null
 }) {
   if (!agent || !isSessionAgent(agent)) return null
   return (
     <AnnounceContext.Provider value={announce}>
-      <SessionModePicker sessionId={sessionId} className="min-w-0" runningMode={runningMode} />
+      <SessionModePicker sessionId={sessionId} className="min-w-0" />
     </AnnounceContext.Provider>
   )
 }

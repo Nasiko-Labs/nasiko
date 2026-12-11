@@ -5,6 +5,7 @@
  * caps here only keep a draw from growing without bound if it did not.
  */
 import { Badge } from '@nasiko/ui/primitives/badge'
+import { cn } from '@nasiko/ui/lib/utils'
 import type { ArgsView } from '../codingEvents'
 import { copy } from '../copy'
 import { keyed } from '../keyed'
@@ -18,6 +19,9 @@ const RAW_CHARS = 4000
 
 const PRE =
   'max-h-48 overflow-auto rounded-md border bg-muted/40 p-2 font-mono text-xs whitespace-pre-wrap'
+
+/** A command as a terminal shows it: a muted `$` prompt before it (drawn by CSS, so copying takes the command alone). */
+export const PROMPT = "before:text-muted-foreground before:content-['$_'] before:select-none"
 
 function cut(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text
@@ -53,7 +57,7 @@ export function ToolArgs({ args }: { args: ArgsView }) {
       const env = args.env_changes ?? []
       return (
         <div className="space-y-1" data-testid="args-command">
-          <pre className={PRE}>{args.cmd}</pre>
+          <pre className={cn(PRE, PROMPT)}>{args.cmd}</pre>
           {args.cwd ? (
             <p className="text-xs text-muted-foreground">{copy.coding.runsIn(args.cwd)}</p>
           ) : null}

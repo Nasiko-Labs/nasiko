@@ -5,13 +5,12 @@
  * and who decided it could run and whether Nasiko could have stopped it. Every row starts closed (user, 2026-12-07).
  * Consecutive calls fold into one group row under a sentence ("Read 3 files, ran 2 commands"), opening onto each call
  * and what the agent thought between them. A call the stream said nothing more about (a saved one, after a reload) is
- * a plain row. Everything shown has been masked and cut by the server.
+ * a plain row. Everything shown has been masked and cut by the server. AI Elements' Tool, on the shared `Trace`.
  */
 import type { ReactNode } from 'react'
 import {
   ArrowRightLeft,
   Brain,
-  ChevronRight,
   Eye,
   Globe,
   Pencil,
@@ -23,12 +22,16 @@ import {
   type LucideIcon,
 } from 'lucide-react'
 import { Badge } from '@nasiko/ui/primitives/badge'
-import { Button } from '@nasiko/ui/primitives/button'
 import {
-  Collapsible,
-  CollapsibleContent,
-  CollapsibleTrigger,
-} from '@nasiko/ui/primitives/collapsible'
+  Trace,
+  TraceCollapsible,
+  TraceCollapsibleContent,
+  TraceCollapsibleTrigger,
+  TraceDescription,
+  TraceIcon,
+  TraceLine,
+  TraceTitle,
+} from '@nasiko/ui/primitives/trace'
 import { cn } from '@nasiko/ui/lib/utils'
 import type { CodingTool } from '../codingEvents'
 import {
@@ -107,7 +110,7 @@ function ToolDetails({ tool }: { tool: CodingTool }) {
   const locations = keyed(tool.locations ?? [], 'l')
   const decision = tool.authorization
   return (
-    <div className="space-y-3 py-2 pr-2 pl-8 text-sm">
+    <div className="space-y-3 py-2 text-foreground">
       {path.length ? (
         <Fact label={copy.coding.statusPath}>
           <p className="text-xs">{path.join(' → ')}</p>
@@ -144,59 +147,44 @@ function ToolDetails({ tool }: { tool: CodingTool }) {
   )
 }
 
-const ROW =
-  'h-auto min-h-8 w-full justify-start gap-2 rounded-md px-2 py-1 text-left font-normal pointer-coarse:min-h-11'
-
-/** The icon and words of a row, tinted when the call failed. */
-function RowFace({ tool }: { tool: CodingTool }) {
+/** A call's line: its kind's icon (a shield while it waits for a person) and its words, in the destructive tone when it failed. */
+function ToolLine({ tool }: { tool: CodingTool }) {
   const phase = toolPhase(tool.status)
-  const failed = phase === 'failed'
   const risk = tool.risk ? RISK_VARIANT[tool.risk.severity] : undefined
   return (
-    <>
-      {phase === 'asking' ? (
-        <ShieldQuestion className="size-4 shrink-0 text-warning" aria-hidden />
-      ) : (
-        <KindIcon
-          kind={toolKind(tool)}
-          className={failed ? 'text-destructive' : 'text-muted-foreground'}
-        />
-      )}
-      <span className={cn('min-w-0 flex-1 truncate', failed && 'text-destructive')}>
-        {toolLabel(tool)}
-      </span>
+    <TraceLine status={phase === 'failed' ? 'error' : undefined}>
+      <TraceIcon>
+        {phase === 'asking' ? (
+          <ShieldQuestion className="text-warning" />
+        ) : (
+          <KindIcon kind={toolKind(tool)} />
+        )}
+      </TraceIcon>
+      <TraceTitle>{toolLabel(tool)}</TraceTitle>
       {risk && tool.risk ? (
         <Badge variant={risk}>{word(copy.coding.risk, tool.risk.severity)}</Badge>
       ) : null}
-    </>
+    </TraceLine>
   )
 }
 
-/** One call: its words, opening onto its details when it has any. */
+/** One call: its line, opening onto its details when it has any. */
 export function ToolRow({ tool }: { tool: CodingTool }) {
   if (!hasDetails(tool))
     return (
-      <div
-        className="flex min-h-8 items-center gap-2 px-2 py-1 text-sm pointer-coarse:min-h-11"
-        data-testid="tool-call"
-        data-status={tool.status}
-      >
-        <RowFace tool={tool} />
+      <div data-testid="tool-call" data-status={tool.status}>
+        <ToolLine tool={tool} />
       </div>
     )
   return (
-    <Collapsible className="text-sm" data-testid="tool-call" data-status={tool.status}>
-      <CollapsibleTrigger render={<Button variant="ghost" className={cn('group/row', ROW)} />}>
-        <RowFace tool={tool} />
-        <ChevronRight
-          className="size-4 shrink-0 text-muted-foreground transition-transform group-data-panel-open/row:rotate-90 motion-reduce:transition-none"
-          aria-hidden
-        />
-      </CollapsibleTrigger>
-      <CollapsibleContent>
+    <TraceCollapsible data-testid="tool-call" data-status={tool.status}>
+      <TraceCollapsibleTrigger>
+        <ToolLine tool={tool} />
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>
         <ToolDetails tool={tool} />
-      </CollapsibleContent>
-    </Collapsible>
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
   )
 }
 
@@ -205,32 +193,31 @@ export function ToolGroup({ steps }: { steps: readonly GroupStep[] }) {
   const tools = groupTools(steps)
   const failed = tools.filter((tool) => toolPhase(tool.status) === 'failed').length
   return (
-    <Collapsible className="text-sm" data-testid="tool-group">
-      <CollapsibleTrigger render={<Button variant="ghost" className={cn('group/row', ROW)} />}>
-        <KindIcon
-          kind={mainKind(tools)}
-          className={failed ? 'text-destructive' : 'text-muted-foreground'}
-        />
-        <span className="min-w-0 flex-1 truncate">{groupSentence(tools)}</span>
-        {failed ? (
-          <span className="shrink-0 text-xs text-destructive tabular-nums">
-            {copy.coding.groupFailed(failed)}
-          </span>
-        ) : null}
-        <ChevronRight
-          className="size-4 shrink-0 text-muted-foreground transition-transform group-data-panel-open/row:rotate-90 motion-reduce:transition-none"
-          aria-hidden
-        />
-      </CollapsibleTrigger>
-      <CollapsibleContent>
-        <ul className="ml-4 border-l pl-2">
-          {steps.map((step) => (
-            <li key={step.key}>
-              {step.kind === 'tool' ? <ToolRow tool={step.tool} /> : <Thoughts text={step.text} />}
-            </li>
-          ))}
-        </ul>
-      </CollapsibleContent>
-    </Collapsible>
+    <TraceCollapsible data-testid="tool-group">
+      <TraceCollapsibleTrigger>
+        <TraceLine>
+          <TraceIcon>
+            <KindIcon kind={mainKind(tools)} className={cn(failed && 'text-destructive')} />
+          </TraceIcon>
+          <TraceTitle>{groupSentence(tools)}</TraceTitle>
+          {failed ? (
+            <TraceDescription className="text-destructive">
+              {copy.coding.groupFailed(failed)}
+            </TraceDescription>
+          ) : null}
+        </TraceLine>
+      </TraceCollapsibleTrigger>
+      <TraceCollapsibleContent>
+        <Trace>
+          {steps.map((step) =>
+            step.kind === 'tool' ? (
+              <ToolRow key={step.key} tool={step.tool} />
+            ) : (
+              <Thoughts key={step.key} text={step.text} />
+            ),
+          )}
+        </Trace>
+      </TraceCollapsibleContent>
+    </TraceCollapsible>
   )
 }

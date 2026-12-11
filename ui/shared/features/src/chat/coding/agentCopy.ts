@@ -18,6 +18,8 @@ export const agentCopy = {
     /** The chip's name: what it says, and what it opens. */
     chipLabel: (said: string) => `${said}. Show the agents`,
     title: 'Agents',
+    /** The anchored map's own close button (the phone sheet has its own). */
+    close: 'Close the agent map',
     description: 'The subagents this session started, and what each did.',
     /** An entry's turn, when several turns started agents. */
     fromTurn: (label: string) => `From “${label}”`,

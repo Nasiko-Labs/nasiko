@@ -237,6 +237,7 @@ const PUBLIC = {
   // (`ModeSelector`, `logic`); the coding-session catalog types name a harness's modes (`types`).
   'session-modes': [
     'SessionModePicker',
+    'nextTurn',
     'NewSessionModePicker',
     'ModeSelector',
     'logic',

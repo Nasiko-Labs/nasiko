@@ -18,10 +18,6 @@ import type { LiveTurn } from '../turnRegistry'
 import { tuning } from '../tuning'
 import { KindIcon } from './ToolCallList'
 
-/** The words drawn through a gradient that the shimmer moves; plain muted text at rest. */
-const SHIMMER =
-  'animate-shimmer bg-linear-to-r from-muted-foreground from-40% via-foreground via-50% to-muted-foreground to-60% bg-size-[300%_100%] bg-clip-text text-transparent motion-reduce:animate-none'
-
 const SPIN = 'size-4 shrink-0 animate-spin motion-reduce:animate-none'
 
 /** The turn's time, once it has run long enough to be worth saying; the only part that ticks. */
@@ -100,7 +96,7 @@ export function LiveActivity({
         ) : (
           <Loader2 className={SPIN} aria-hidden />
         )}
-        <span className={cn('min-w-0 truncate', !waiting && SHIMMER)}>{label}</span>
+        <span className={cn('min-w-0 truncate', !waiting && 'shimmer')}>{label}</span>
         <Elapsed since={live.startedAt} now={now} />
       </div>
     </div>

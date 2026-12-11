@@ -257,7 +257,11 @@ describe('a call’s row and a group’s', () => {
 
   it('tints a failed call in the destructive color', () => {
     render(<ToolRow tool={call({ kind: 'execute', title: 'npm test', status: 'failed' })} />)
-    expect(screen.getByText('Failed npm test')).toHaveClass('text-destructive')
+    // Its line takes the destructive tone (`TraceLine` status `error`).
+    expect(screen.getByText('Failed npm test').closest('[data-slot=trace-line]')).toHaveAttribute(
+      'data-status',
+      'error',
+    )
   })
 
   it('opens onto what the call does when the stream said more', async () => {

@@ -15,18 +15,15 @@ import { Button } from '@nasiko/ui/primitives/button'
 import { Skeleton } from '@nasiko/ui/primitives/skeleton'
 import { useSessionModes, useSetSessionMode } from './api'
 import { copy } from './copy'
-import { hasModes, nameOfKey, nextTurnNote, pickFailedText, warningTexts, withPick } from './logic'
+import { hasModes, nameOfKey, pickFailedText, warningTexts, withPick } from './logic'
 import { ModeSelector, ModeWarnings } from './ModeSelector'
 
 export function SessionModePicker({
   sessionId,
   className,
-  runningMode,
 }: {
   sessionId: string
   className?: string
-  /** The level of the session's running turn (`plan`…`auto`); absent or null when none runs or it hasn't said. */
-  runningMode?: string | null
 }) {
   const query = useSessionModes(sessionId)
   const announce = useAnnounce()
@@ -63,27 +60,15 @@ export function SessionModePicker({
   // While a save runs the picker shows what was asked; after it (success or failure) the refetched view decides.
   const shown =
     set.isPending && set.variables !== undefined ? withPick(modes, set.variables) : modes
-  const note = nextTurnNote(shown, runningMode)
   return (
     <div className={cn('flex min-w-0 flex-col gap-1.5', className)}>
-      <div className="flex min-w-0 items-center gap-2">
-        <ModeSelector
-          modes={shown}
-          saving={set.isPending}
-          onPick={(key) =>
-            set.mutate(key, { onSuccess: () => announce(copy.picked(nameOfKey(key, modes))) })
-          }
-        />
-        {note ? (
-          <span
-            className="min-w-0 truncate text-xs text-muted-foreground"
-            title={note}
-            data-testid="mode-next-turn"
-          >
-            {note}
-          </span>
-        ) : null}
-      </div>
+      <ModeSelector
+        modes={shown}
+        saving={set.isPending}
+        onPick={(key) =>
+          set.mutate(key, { onSuccess: () => announce(copy.picked(nameOfKey(key, modes))) })
+        }
+      />
       <ModeWarnings warnings={warningTexts(modes.warnings)} />
     </div>
   )

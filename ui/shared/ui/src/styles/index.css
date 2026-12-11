@@ -46,6 +46,24 @@
    Values: docs/lab-vs-react-migration-review.md §6.4. */
 @custom-variant dark (&:is(.dark *));
 
+/* Text that works: a `--foreground` band sweeps across muted text (`--animate-shimmer`, below). Used by a running coding
+   turn's live line and a running `TraceLine`'s title; plain muted text under reduced motion. */
+@utility shimmer {
+  animation: var(--animate-shimmer);
+  background-image: linear-gradient(
+    to right,
+    var(--muted-foreground) 40%,
+    var(--foreground) 50%,
+    var(--muted-foreground) 60%
+  );
+  background-size: 300% 100%;
+  background-clip: text;
+  color: transparent;
+  @media (prefers-reduced-motion: reduce) {
+    animation: none;
+  }
+}
+
 :root {
   --radius: 0.5rem;
   --success: #1d7d3e;

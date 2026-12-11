@@ -826,6 +826,14 @@ export const copy = {
       stopped: { after: (t: string) => `Stopped after ${t}`, plain: 'Stopped' },
       failed: { after: (t: string) => `Failed after ${t}`, plain: 'Failed' },
     },
+    /** The timer row once the reply is in but subagents the turn started still work (its background phase). */
+    stillWorking: (n: number) =>
+      n === 0
+        ? 'Agents still working'
+        : n === 1
+          ? '1 agent still working'
+          : `${n} agents still working`,
+    repliedIn: (t: string | null) => (t ? `Replied in ${t}` : 'Replied'),
     /** A coding approval in the work log (`components/ApprovalRow.tsx`). */
     wantsCommand: 'Command',
     wantsFileChange: 'File change',
