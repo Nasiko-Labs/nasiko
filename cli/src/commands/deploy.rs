@@ -41,6 +41,7 @@ pub fn deploy_with_version_flags(
     writable_path: Option<&str>,
     coding_agent: bool,
     hitl: bool,
+    fix: bool,
     dry_run: bool,
 ) -> Result<()> {
     let client = Client::from_active_cluster()?;
@@ -59,6 +60,7 @@ pub fn deploy_with_version_flags(
             writable_path,
             coding_agent,
             hitl,
+            fix,
             dry_run,
             &client,
         )
@@ -348,6 +350,7 @@ fn deploy_from_directory(
     writable_path: Option<&str>,
     coding_agent: bool,
     hitl: bool,
+    fix: bool,
     dry_run: bool,
     client: &Client,
 ) -> Result<()> {
@@ -413,6 +416,18 @@ fn deploy_from_directory(
             writable_path,
             env,
         });
+        return Ok(());
+    }
+
+    // Agent X-ray on the folder before it is built, and Doctor when the developer lets it fix the
+    // folder. A dry run never changes a file, so it stops above. A coding agent serves no port.
+    if workload_kind.as_deref() != Some("acp_coding_agent")
+        && crate::xray_doctor::before_sending(
+            root,
+            &deploy_ports(workload_kind.as_deref(), port),
+            fix,
+        )? == crate::xray_doctor::Next::Stop
+    {
         return Ok(());
     }
 

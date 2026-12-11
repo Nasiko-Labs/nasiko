@@ -7,11 +7,15 @@ use anyhow::{Result, bail};
 
 use crate::api::Client;
 
+/// The workload kind of an ACP coding agent, as the server stores it.
+const CODING_AGENT_KIND: &str = "acp_coding_agent";
+
 /// Upload a directory or .zip file to the active cluster.
 ///
 /// The server builds the Docker image and deploys it — no local Docker required.
 ///
 /// Flow:
+/// 0. A directory is checked by Agent X-ray first; Doctor may fix it (`xray_doctor`)
 /// 1. Resolve source: directory (auto-zipped) or .zip file
 /// 2. Read name/version from AgentCard.json if not provided via flags
 /// 3. POST multipart to /api/agents/upload → 202 Accepted + build_id
@@ -28,6 +32,7 @@ pub fn upload(
     writable_path: Option<&str>,
     coding_agent: bool,
     hitl: Option<bool>,
+    fix: bool,
 ) -> Result<()> {
     let source_path = Path::new(source);
 
@@ -41,6 +46,16 @@ pub fn upload(
     // default (a `.zip` source has no card readable here, so only the flag
     // applies). `None` → the server defaults to `agent`.
     let workload_kind = resolve_upload_workload_kind(coding_agent, source_path);
+
+    // ── Agent X-ray, and Doctor when the developer lets it fix the folder ───
+    // A `.zip` has no folder to fix: the server checks it. A coding agent serves no port.
+    if source_path.is_dir()
+        && workload_kind.as_deref() != Some(CODING_AGENT_KIND)
+        && crate::xray_doctor::before_sending(source_path, &[port], fix)?
+            == crate::xray_doctor::Next::Stop
+    {
+        return Ok(());
+    }
 
     // ── Resolve name and version ─────────────────────────────────────────────
     let (resolved_name, resolved_version) = resolve_name_version(source_path, name, version)?;
@@ -220,7 +235,7 @@ fn resolve_name_version(
 /// `None` → the server defaults the column to `agent`.
 fn resolve_upload_workload_kind(coding_agent: bool, source: &Path) -> Option<String> {
     if coding_agent {
-        return Some("acp_coding_agent".to_owned());
+        return Some(CODING_AGENT_KIND.to_owned());
     }
     if source.is_dir() {
         let card_path = source.join("AgentCard.json");

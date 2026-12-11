@@ -8,6 +8,7 @@ pub mod skill;
 pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
+pub mod xray_doctor;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -138,6 +139,10 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
+        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
+        /// terminal, and without this flag, X-ray only reports them and no file changes
+        #[arg(long)]
+        fix: bool,
         /// Show what would be deployed (version, image, env keys) without building, pushing,
         /// or deploying anything
         #[arg(long)]
@@ -220,6 +225,10 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
+        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
+        /// terminal, and without this flag, X-ray only reports them and no file changes
+        #[arg(long)]
+        fix: bool,
     },
     /// Deploy an agent from an OCI/artifact-registry reference
     ///
@@ -1438,21 +1447,8 @@ pub enum RegistrySubCommands {
     Connect { url: String },
     /// Disconnect from the artifact registry
     Disconnect,
-    /// Show connected registry, and who you're signed in as
+    /// Show connected registry
     Status,
-    /// Sign in to the connected registry with a publishing token
-    ///
-    /// Mint a token in the registry's web UI, then paste it when prompted. With
-    /// a token, search and list see your private artifacts too.
-    Login {
-        /// Read the token from stdin instead of prompting (for CI)
-        #[arg(long)]
-        token_stdin: bool,
-    },
-    /// Forget the stored registry token on this machine
-    Logout,
-    /// Show which registry account the CLI is acting as
-    Whoami,
     /// Semantically discover artifacts by natural-language query
     #[command(alias = "discover")]
     Search {
@@ -1543,6 +1539,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl: _,
             no_hitl,
+            fix,
             dry_run,
         } => commands::deploy::deploy_with_version_flags(
             &image,
@@ -1559,6 +1556,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             // HITL is on by default for coding agents; --no-hitl opts out.
             coding_agent && !no_hitl,
+            fix,
             dry_run,
         ),
         AgentOpsCommands::Push {
@@ -1592,6 +1590,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl,
             no_hitl,
+            fix,
         } => commands::upload::upload(
             &source,
             name.as_deref(),
@@ -1612,6 +1611,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             } else {
                 None
             },
+            fix,
         ),
         AgentOpsCommands::Import { reference } => commands::import::from_registry(&reference),
         AgentOpsCommands::Ps { json, watch } => commands::agents::ps(json, watch),
@@ -2225,9 +2225,6 @@ pub fn dispatch_registry(cmd: RegistrySubCommands) -> Result<()> {
         RegistrySubCommands::Connect { url } => commands::registry::connect(&url),
         RegistrySubCommands::Disconnect => commands::registry::disconnect(),
         RegistrySubCommands::Status => commands::registry::status(),
-        RegistrySubCommands::Login { token_stdin } => commands::registry::login(token_stdin),
-        RegistrySubCommands::Logout => commands::registry::logout(),
-        RegistrySubCommands::Whoami => commands::registry::whoami(),
         RegistrySubCommands::Search {
             query,
             artifact_type,
