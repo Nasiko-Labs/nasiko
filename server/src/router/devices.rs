@@ -370,16 +370,30 @@ const RECENT_SIGN_IN_REQUIRED: &str = "recent_sign_in_required";
 /// entered from a dashboard is as old as the sign-in there. A session with no
 /// readable sign-in time is not recent.
 fn signed_in_recently(state: &AppState, signed_in_at: Option<SessionSignedInAt>) -> bool {
+    pairing_window_secs(state, signed_in_at) != Some(0)
+}
+
+/// How many more seconds this session may confirm a pairing before it must sign in again: `Some(0)`
+/// when it already must, `None` when the age is not checked (`DEVICE_PAIRING_MAX_SESSION_AGE_SECS`
+/// = 0). A session with no readable sign-in time has none left.
+fn pairing_window_secs(state: &AppState, signed_in_at: Option<SessionSignedInAt>) -> Option<u64> {
     let max_age = state.config.device_pairing_max_session_age_secs;
     if max_age == 0 {
-        return true;
+        return None;
     }
     let Some(SessionSignedInAt(signed_in_at)) = signed_in_at else {
-        return false;
+        return Some(0);
     };
     let now = Utc::now().timestamp().max(0) as u64;
     // A sign-in dated in the future (a signer's fast clock) counts as just made.
-    now.saturating_sub(signed_in_at) <= max_age
+    let age = now.saturating_sub(signed_in_at);
+    // The last second of the window still counts, as `age <= max_age` did: a window that ends this
+    // second reports 1, never 0.
+    Some(if age <= max_age {
+        (max_age - age).max(1)
+    } else {
+        0
+    })
 }
 
 fn recent_sign_in_required(state: &AppState) -> Response {
@@ -522,7 +536,15 @@ struct DeviceView {
     revoked_at: Option<DateTime<Utc>>,
 }
 
-async fn list_devices(State(state): State<AppState>, claims: Claims) -> Response {
+/// The caller's devices, and whether this session may pair one now. The page asks before the person
+/// types a code (`pairing.sign_in_required`), and `pairing.expires_in` says when it will have to ask:
+/// it shows "sign in again" up front instead of after a code. `pair/preview` and `pair/confirm` still
+/// check on their own. A phone's own session never pairs another, so it gets no `pairing`.
+async fn list_devices(
+    State(state): State<AppState>,
+    claims: Claims,
+    signed_in_at: Option<Extension<SessionSignedInAt>>,
+) -> Response {
     let user_id = match claims.user_uuid() {
         Ok(u) => u,
         Err(e) => return e.into_response(),
@@ -538,7 +560,16 @@ async fn list_devices(State(state): State<AppState>, claims: Claims) -> Response
         Ok(r) => r,
         Err(e) => return internal_error("list_devices", e),
     };
-    Json(json!({ "data": rows, "this_device": claims.device_id })).into_response()
+    let pairing = claims.device_id.is_none().then(|| {
+        let window = pairing_window_secs(&state, signed_in_at.map(|e| e.0));
+        json!({
+            "sign_in_required": window == Some(0),
+            "expires_in": window.filter(|&secs| secs > 0),
+            "max_age_secs": state.config.device_pairing_max_session_age_secs,
+        })
+    });
+    Json(json!({ "data": rows, "this_device": claims.device_id, "pairing": pairing }))
+        .into_response()
 }
 
 /// The owner revokes their own device; a user manager may revoke anyone's.

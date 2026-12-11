@@ -350,6 +350,55 @@ async fn only_a_recent_sign_in_can_pair_a_phone() {
     assert_eq!(ok.status(), 200, "{}", ok.text().await.unwrap());
 }
 
+/// The device list tells the page, before any code, whether this session may pair a phone now and for
+/// how long: an old session must sign in again first, a fresh one has the rest of its window.
+#[tokio::test]
+#[serial]
+async fn the_device_list_says_up_front_whether_a_sign_in_is_needed_to_pair() {
+    let server =
+        common::TestServer::start_with(|c| c.device_pairing_max_session_age_secs = 60).await;
+    let user = seed_user(&server, "mobile-user-window").await;
+    let list = |token: String| {
+        let request = server
+            .client
+            .get(server.url("/api/devices"))
+            .bearer_auth(token);
+        async move { request.send().await.unwrap().json::<Value>().await.unwrap() }
+    };
+
+    let fresh = common::sign_token(&user.to_string(), "mobile-user-window", false, "member");
+    let pairing = list(fresh).await["pairing"].clone();
+    assert_eq!(pairing["sign_in_required"], false);
+    let left = pairing["expires_in"]
+        .as_u64()
+        .expect("seconds left in the window");
+    assert!((55..=60).contains(&left), "{left}");
+    assert_eq!(pairing["max_age_secs"], 60);
+
+    let server_short =
+        common::TestServer::start_with(|c| c.device_pairing_max_session_age_secs = 1).await;
+    let user_short = seed_user(&server_short, "mobile-user-window-old").await;
+    let old = common::sign_token(
+        &user_short.to_string(),
+        "mobile-user-window-old",
+        false,
+        "member",
+    );
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    let body = server_short
+        .client
+        .get(server_short.url("/api/devices"))
+        .bearer_auth(old)
+        .send()
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(body["pairing"]["sign_in_required"], true);
+    assert!(body["pairing"]["expires_in"].is_null());
+}
+
 /// A signed-in account cannot walk the code space: ten tries a minute, then a 429, and only for that caller.
 #[tokio::test]
 #[serial]
