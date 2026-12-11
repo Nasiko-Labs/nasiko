@@ -8,7 +8,6 @@ pub mod skill;
 pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
-pub mod xray_doctor;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -139,10 +138,6 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
-        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
-        /// terminal, and without this flag, X-ray only reports them and no file changes
-        #[arg(long)]
-        fix: bool,
         /// Show what would be deployed (version, image, env keys) without building, pushing,
         /// or deploying anything
         #[arg(long)]
@@ -225,10 +220,6 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
-        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
-        /// terminal, and without this flag, X-ray only reports them and no file changes
-        #[arg(long)]
-        fix: bool,
     },
     /// Deploy an agent from an OCI/artifact-registry reference
     ///
@@ -1552,7 +1543,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl: _,
             no_hitl,
-            fix,
             dry_run,
         } => commands::deploy::deploy_with_version_flags(
             &image,
@@ -1569,7 +1559,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             // HITL is on by default for coding agents; --no-hitl opts out.
             coding_agent && !no_hitl,
-            fix,
             dry_run,
         ),
         AgentOpsCommands::Push {
@@ -1603,7 +1592,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl,
             no_hitl,
-            fix,
         } => commands::upload::upload(
             &source,
             name.as_deref(),
@@ -1624,7 +1612,6 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             } else {
                 None
             },
-            fix,
         ),
         AgentOpsCommands::Import { reference } => commands::import::from_registry(&reference),
         AgentOpsCommands::Ps { json, watch } => commands::agents::ps(json, watch),
@@ -1717,12 +1704,17 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             // so a lone positional is unconditionally the message — even a
             // single word like "hello" — otherwise it fell through to the
             // dispatch below as a target and silently discarded `--agent`.
-            let (url, message) = match (url, message) {
+            let (url, mut message) = match (url, message) {
                 (Some(u), None) if agent.is_some() || u.contains(char::is_whitespace) => {
                     (None, Some(u))
                 }
                 other => other,
             };
+            // `nasiko chat hello`: one word, nothing else. It is tried as a target first (an agent
+            // name is one word too); if no agent has that name it was a message, so it goes to the
+            // orchestrator instead of failing. Not with the TUI, which takes no message.
+            let lone_word =
+                url.is_some() && message.is_none() && agent.is_none() && !tui && resume.is_none();
             // Prefer `--agent`, else the positional target (URL or agent
             // name/id) if one was given — both round-trip through
             // `resolve_chat_target`/`resolve_agent_id` below, so reusing
@@ -1730,24 +1722,33 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             // ("nasiko chat <label> --session-id ...") land back on the same
             // agent instead of falling through to the orchestrator's
             // `(None, None)` branch (see below) with no target at all.
-            let target_label = agent
+            let mut target_label = agent
                 .as_deref()
                 .or(url.as_deref())
                 .unwrap_or("")
                 .to_string();
+            let orchestrator = || -> Result<(String, Option<String>)> {
+                let base = config::active_url()?;
+                Ok((
+                    format!("{}/api/orchestrator/a2a", base.trim_end_matches('/')),
+                    None,
+                ))
+            };
             // Resolve to (endpoint, workload_kind). `resolve_chat_target_with_kind`
             // accepts a full URL, an agent UUID/name, or "orchestrator"; the kind
             // is `None` for a URL / the orchestrator (neither is one catalog agent).
             let (resolved, kind) = match (url, agent) {
-                (Some(u), _) => commands::agents::resolve_chat_target_with_kind(&u)?,
+                (Some(u), _) => match commands::agents::resolve_chat_target_with_kind(&u) {
+                    Err(e) if lone_word && e.is::<commands::agents::AgentNotFound>() => {
+                        eprintln!("No agent named '{u}': sent to the orchestrator as a message.");
+                        message = Some(u);
+                        target_label.clear();
+                        orchestrator()?
+                    }
+                    resolved => resolved?,
+                },
                 (None, Some(a)) => commands::agents::resolve_chat_target_with_kind(&a)?,
-                (None, None) => {
-                    let base = config::active_url()?;
-                    (
-                        format!("{}/api/orchestrator/a2a", base.trim_end_matches('/')),
-                        None,
-                    )
-                }
+                (None, None) => orchestrator()?,
             };
             // `--coding-agent` guardrail: assert the resolved target really is an
             // ACP coding agent, so a wrong name/id fails loudly instead of silently

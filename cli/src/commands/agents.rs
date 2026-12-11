@@ -455,6 +455,24 @@ pub fn resolve_chat_target(target: &str) -> Result<String> {
     resolve_chat_target_with_kind(target).map(|(url, _)| url)
 }
 
+/// No catalog agent has this id or name. Its own type, so `nasiko chat hello` can tell "that is not
+/// an agent" (and send the word as a message) from a failure to ask the server at all.
+#[derive(Debug)]
+pub struct AgentNotFound(pub String);
+
+impl std::fmt::Display for AgentNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "no agent found with id or name '{}' (see `nasiko ps`; to message the orchestrator \
+             instead: nasiko chat orchestrator \"<message>\")",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for AgentNotFound {}
+
 /// Like [`resolve_chat_target`], but also returns the resolved agent's
 /// `workload_kind` (e.g. `acp_coding_agent`) so `chat` can label it and the
 /// `--coding-agent` guardrail can assert on it. The kind is `None` for a raw URL
@@ -479,13 +497,7 @@ pub fn resolve_chat_target_with_kind(target: &str) -> Result<(String, Option<Str
     let agent = agents
         .iter()
         .find(|a| a.id == target || a.name == target)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "no agent found with id or name '{target}' (see `nasiko ps`; \
-                 to message the orchestrator instead: nasiko chat \"{target}\" — \
-                 any argument with spaces goes to the orchestrator)"
-            )
-        })?;
+        .ok_or_else(|| anyhow::Error::new(AgentNotFound(target.to_string())))?;
 
     let base = client.base_url().trim_end_matches('/');
     // Append only a real transport path (e.g. `/a2a/jsonrpc` for an HTTP agent).
@@ -1165,6 +1177,20 @@ pub fn rollback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_agent_is_told_apart_from_other_failures() {
+        let unknown = anyhow::Error::new(AgentNotFound("hello".to_string()));
+        assert!(unknown.is::<AgentNotFound>());
+        assert!(
+            unknown
+                .to_string()
+                .contains("no agent found with id or name 'hello'")
+        );
+        // The hint must not repeat the command that just failed.
+        assert!(!unknown.to_string().contains("nasiko chat \"hello\""));
+        assert!(!anyhow::anyhow!("connection refused").is::<AgentNotFound>());
+    }
 
     fn now() -> DateTime<Utc> {
         "2026-10-22T12:00:00Z".parse().unwrap()
