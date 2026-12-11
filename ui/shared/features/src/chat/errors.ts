@@ -321,6 +321,25 @@ export function savedTurnError(metadata: unknown): ChatError | null {
   )
 }
 
+/**
+ * A coding turn's failure as the server saved it (`metadata.coding_agent.turn_error = {message}`): on an assistant row
+ * with no text when nothing else was worth saving, or on the turn's reply. The same error the live turn showed (an
+ * agent failure, with its message), or null.
+ */
+export function savedCodingTurnError(metadata: unknown): ChatError | null {
+  const coding =
+    metadata && typeof metadata === 'object'
+      ? (metadata as { coding_agent?: unknown }).coding_agent
+      : undefined
+  const e =
+    coding && typeof coding === 'object'
+      ? (coding as { turn_error?: unknown }).turn_error
+      : undefined
+  if (!e || typeof e !== 'object') return null
+  const { message } = e as { message?: unknown }
+  return failedTurnError('agentFailed', typeof message === 'string' ? message : undefined)
+}
+
 /** Whether "Run again" must ask first. */
 export const needsRunAgainConfirm = (e: ChatError | null | undefined) =>
   !e || e.certainty === 'unknown'

@@ -248,36 +248,40 @@ export function newsByTurn(
   streamOf: (t: Turn) => CodingState | undefined,
 ): Map<string, BackgroundNews> {
   const mine = turns.filter((t) => !t.cycle)
-  const words: { turn: Turn; own: Word | null; phase: (Word & { taskId: string }) | null }[] =
-    mine.map((t) => {
-      const coding = turnCoding({
-        stream: streamOf(t),
-        saved: t.replies,
-        fromHistory: true,
-        partial: false,
-      })
-      const taskId =
-        launchedBy(t) ??
-        follows.find((f) => f.userMessageId && f.userMessageId === t.user?.id)?.taskId ??
-        null
-      const f = taskId ? follows.find((x) => x.taskId === taskId) : undefined
-      const fromSession =
-        taskId && running?.task_id === taskId ? sessionBackgroundNews(running) : null
-      const news = f
-        ? overlaySubagents(fromSession ?? emptyCoding(), f.state.subagents)
-        : fromSession
-      return {
-        turn: t,
-        own: coding ? { coding, live: !!t.live && isLivePhase(t.live.phase) } : null,
-        phase: taskId
-          ? {
-              taskId,
-              coding: news ?? emptyCoding(),
-              live: (!!f && isFollowing(f)) || (!!fromSession && f?.phase !== 'ended'),
-            }
-          : null,
-      }
+  const words: {
+    turn: Turn
+    own: Word | null
+    phase: (Word & { taskId: string }) | null
+    /** The phase's word on the calls this turn left open (`turn_call`). */
+    calls: CodingState | null
+  }[] = mine.map((t) => {
+    const coding = turnCoding({
+      stream: streamOf(t),
+      saved: t.replies,
+      fromHistory: true,
+      partial: false,
     })
+    const taskId =
+      launchedBy(t) ??
+      follows.find((f) => f.userMessageId && f.userMessageId === t.user?.id)?.taskId ??
+      null
+    const f = taskId ? follows.find((x) => x.taskId === taskId) : undefined
+    const fromSession =
+      taskId && running?.task_id === taskId ? sessionBackgroundNews(running) : null
+    const news = f ? overlaySubagents(fromSession ?? emptyCoding(), f.state.subagents) : fromSession
+    return {
+      turn: t,
+      calls: f?.state.turnCalls.order.length ? f.state.turnCalls : null,
+      own: coding ? { coding, live: !!t.live && isLivePhase(t.live.phase) } : null,
+      phase: taskId
+        ? {
+            taskId,
+            coding: news ?? emptyCoding(),
+            live: (!!f && isFollowing(f)) || (!!fromSession && f?.phase !== 'ended'),
+          }
+        : null,
+    }
+  })
   // Whose each subagent is, in the order the session saw them; and each background command (the same rule).
   const owner = new Map<string, string>()
   const taskOwner = new Map<string, string>()
@@ -320,6 +324,7 @@ export function newsByTurn(
       overlay,
       live,
       ...(hide.length ? { hide } : {}),
+      ...(w.calls ? { calls: w.calls } : {}),
     })
   })
   return out

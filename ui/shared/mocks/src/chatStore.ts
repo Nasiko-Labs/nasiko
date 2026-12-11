@@ -743,7 +743,13 @@ export interface CodingChatSeed {
   runtimeState: string
   turns: {
     user: string
-    reply: string
+    /** Absent: nothing was saved for the turn (a failed turn on a server that saved none). */
+    reply?: string
+    /**
+     * The turn failed: its error, saved on its reply as `coding_agent.turn_error` (coding/turn.rs), on an assistant row
+     * with no text when `reply` is ''.
+     */
+    turnError?: string
     at: number
     /** The turn's tool calls, saved on its reply (coding/turn.rs `reply_metadata`), timed from `at`. */
     toolCalls?: {
@@ -775,22 +781,29 @@ export function chatMockOpenCodingSession(
   seed(ctx)
   const { earlier } = session
   const at = earlier?.at ?? ctx.now()
-  const messages = (earlier?.turns ?? []).flatMap((t) => [
-    msg(session.sessionId, 'user', t.user, t.at),
-    {
-      ...msg(session.sessionId, 'assistant', t.reply, t.at + 60_000),
-      metadata: codingReplyMetadata(
-        (t.toolCalls ?? []).map(({ afterMs, ms, ...c }) => ({
-          ...c,
-          started_at: iso(t.at + afterMs),
-          ended_at: iso(t.at + afterMs + ms),
-          duration_ms: ms,
-          association: 'exact',
-          timestamp_quality: 'exact',
-        })),
-      ),
-    },
-  ])
+  const messages = (earlier?.turns ?? []).flatMap((t) => {
+    const user = msg(session.sessionId, 'user', t.user, t.at)
+    if (t.reply === undefined) return [user]
+    const calls = codingReplyMetadata(
+      (t.toolCalls ?? []).map(({ afterMs, ms, ...c }) => ({
+        ...c,
+        started_at: iso(t.at + afterMs),
+        ended_at: iso(t.at + afterMs + ms),
+        duration_ms: ms,
+        association: 'exact',
+        timestamp_quality: 'exact',
+      })),
+    )
+    const metadata = t.turnError
+      ? {
+          coding_agent: {
+            ...(calls?.coding_agent ?? { capture_policy: 'metadata_only', tool_calls: [] }),
+            turn_error: { message: t.turnError },
+          },
+        }
+      : calls
+    return [user, { ...msg(session.sessionId, 'assistant', t.reply, t.at + 60_000), metadata }]
+  })
   const chat: StoredChat = {
     row: {
       ...row(

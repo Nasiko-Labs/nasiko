@@ -6,7 +6,7 @@
  * long it has run, and the command that started it; nothing to open, stop or read. Focus follows the view: its heading
  * when one opens, the row it came from on the way back.
  */
-import { ChevronLeft, FileText, Square } from 'lucide-react'
+import { ChevronLeft, FileText, Pause, Square } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -276,6 +276,9 @@ function RunningFor({ since }: { since: number }) {
 function CommandRow({ entry, several }: { entry: CommandEntry; several: boolean }) {
   const { card, command } = entry
   const from = origin(entry, several)
+  // Paused: its own icon and word, from the entry's phase (its card reads neither running nor ended).
+  const paused = entry.phase === 'paused'
+  const status = paused ? agentCopy.agentMap.paused : copy.coding.subagentStatus[card.phase]
   const time =
     card.phase === 'running' && entry.startedAt !== null ? (
       <RunningFor since={entry.startedAt} />
@@ -286,17 +289,24 @@ function CommandRow({ entry, several }: { entry: CommandEntry; several: boolean 
     <div
       className="flex min-h-8 w-full items-start gap-2 rounded-md px-2 py-1.5 text-sm pointer-coarse:min-h-11"
       data-agent-key={entry.key}
-      data-phase={card.phase}
+      data-phase={entry.phase}
       data-testid="agent-map-command"
     >
       <span className="mt-0.5 flex shrink-0">
-        <PhaseIcon phase={card.phase} />
+        {paused ? (
+          <>
+            <Pause className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+            <span className="sr-only">{status}</span>
+          </>
+        ) : (
+          <PhaseIcon phase={card.phase} />
+        )}
       </span>
       <span className="flex min-w-0 flex-1 flex-col gap-0.5">
         <span className="flex min-w-0 items-baseline gap-2">
           <span className="min-w-0 flex-1 truncate font-medium">{card.title}</span>
           <span aria-hidden className="shrink-0 text-xs text-muted-foreground">
-            {copy.coding.subagentStatus[card.phase]}
+            {status}
           </span>
         </span>
         {time || command ? (

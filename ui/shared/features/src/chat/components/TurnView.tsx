@@ -18,7 +18,7 @@ import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { replyText, type Step } from '../a2aReducer'
 import { agentCopy } from '../coding/agentCopy'
 import { copy, type ErrorKey } from '../copy'
-import { refusalOf, savedTurnError, type ChatError } from '../errors'
+import { refusalOf, savedCodingTurnError, savedTurnError, type ChatError } from '../errors'
 import { keyed } from '../keyed'
 import { agentLabel, usageFromMessage, usageFromMeta } from '../format'
 import { splitStopped } from '../normalize'
@@ -474,7 +474,10 @@ function TurnViewBody({
             ? 'stoppedHere'
             : 'stopped'
           : 'done'
-      : (clock?.outcome ?? (saved.some((m) => savedTurnError(m.metadata)) ? 'failed' : 'done'))
+      : (clock?.outcome ??
+        (saved.some((m) => savedTurnError(m.metadata) || savedCodingTurnError(m.metadata))
+          ? 'failed'
+          : 'done'))
   const startedAt = live?.startedAt ?? clock?.startedAt
   // Picked up already running: its start here is not the turn's, so it shows no time.
   const partial = live ? live.operation === 'reattach' : !!clock?.partial
@@ -620,7 +623,9 @@ function TurnViewBody({
   const answerRow =
     answer === null
       ? undefined
-      : saved.findLast((m) => m.role === 'assistant' && !savedTurnError(m.metadata))?.id
+      : saved.findLast(
+          (m) => m.role === 'assistant' && !savedTurnError(m.metadata) && !!m.content.trim(),
+        )?.id
   // A turn that ended on something other than a reply stays open, so its messages are not folded out of sight.
   const foldOpen = logApprovals.size > 0 || (foldChoice ?? (liveNow || answer === ''))
 
@@ -769,6 +774,20 @@ function TurnViewBody({
                 m.trace_id ? { id: m.trace_id, at: m.timestamp } : null,
                 m.id,
               )
+        // A coding turn's failure as the server saved it (`coding_agent.turn_error`): the same card the live turn showed
+        // (not again while this tab still shows that one), after the reply it was saved with, if any. A row saved for the
+        // failure alone has no text: it is the card, never an empty reply.
+        const codingError = savedCodingTurnError(m.metadata)
+        const codingFailure = (key: string) =>
+          codingError && live?.phase !== 'error'
+            ? failureNotice(
+                codingError,
+                userText,
+                m.trace_id ? { id: m.trace_id, at: m.timestamp } : null,
+                key,
+              )
+            : null
+        if (codingError && !m.content.trim()) return codingFailure(m.id)
         if (routed)
           return (
             <RoutedSavedReply
@@ -829,6 +848,7 @@ function TurnViewBody({
                 </Button>
               ) : null}
             </div>
+            {codingFailure(`${m.id}-failure`)}
           </div>
         )
       })}

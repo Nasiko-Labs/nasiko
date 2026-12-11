@@ -209,7 +209,8 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
     seeded ||
     (!ctx.hasVariant('coding-session') &&
       !ctx.hasVariant('coding-turn-running') &&
-      !ctx.hasVariant('coding-agents-working'))
+      !ctx.hasVariant('coding-agents-working') &&
+      !ctx.hasVariant('coding-turn-failed'))
   )
     return
   seeded = true
@@ -219,19 +220,23 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
   if (!harness || !agent) return
   const at = ctx.now() - 2 * 3_600_000
   const iso = (ms: number) => new Date(ms).toISOString()
+  // `coding-turn-failed`: two later turns that failed, the key rejected: the first saved its error on an empty row, the
+  // newest (a minute ago) nothing at all, and the session says it ended since.
+  const failed = ctx.hasVariant('coding-turn-failed')
+  const lostAt = ctx.now() - 60_000
   const view: CodingSession = {
     session_id: SEEDED_CODING_SESSION,
     harness: harness.id,
     agent_id: agent.id,
     runtime_state: 'parked',
     sandbox_ref: null,
-    last_turn_at: iso(at + 60_000),
+    last_turn_at: iso(failed ? lostAt + 5_000 : at + 60_000),
     suspended_at: iso(at + 16 * 60_000),
     workspace_repo: SEEDED_CODING_REPO,
     desired_mode: null,
     running_turn_id: null,
     available_commands: MOCK_COMMANDS,
-    last_turn_state: 'completed',
+    last_turn_state: failed ? 'failed' : 'completed',
   }
   const chat = ctx.openChat({
     sessionId: SEEDED_CODING_SESSION,
@@ -241,7 +246,20 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
       title: SEEDED_CODING_TURN.user,
       at,
       runtimeState: 'parked',
-      turns: [{ ...SEEDED_CODING_TURN, at }],
+      turns: [
+        { ...SEEDED_CODING_TURN, at },
+        ...(failed
+          ? [
+              {
+                user: FAILED_TURN_TEXT,
+                reply: '',
+                turnError: CODING_TURN_ERROR,
+                at: at + 1_800_000,
+              },
+              { user: LOST_TURN_TEXT, at: lostAt },
+            ]
+          : []),
+      ],
     },
   })
   sessions.set(SEEDED_CODING_SESSION, { view, userId: ctx.userId(), createdAt: at, chat })
@@ -252,6 +270,12 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
   else if (ctx.hasVariant('coding-agents-working'))
     ctx.startTurn?.(SEEDED_CODING_SESSION, BACKGROUND_TURN_TEXT, 'coding-background')
 }
+
+/** `coding-turn-failed`'s turns: one whose error was saved, then the newest, for which nothing was saved. */
+export const FAILED_TURN_TEXT = 'Run the date tests again'
+export const LOST_TURN_TEXT = 'Try once more'
+/** What codex-acp said when OpenAI rejected the key. */
+export const CODING_TURN_ERROR = 'Authentication required'
 
 /** `coding-agents-working`'s message. */
 export const BACKGROUND_TURN_TEXT = 'Map the API routes and write the archived_at migration'

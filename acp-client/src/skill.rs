@@ -6,6 +6,7 @@
 //! `_meta.jetbrains.air.skill.name` for a client that declared an AIR capability and in the call's
 //! input (`{"skill": <name>}`) for every client.
 
+use nasiko_types::coding_agent::CODING_AGENT_NAME_MAX_BYTES;
 use serde_json::{Map, Value};
 
 /// The tool name a skill load is a call of.
@@ -16,7 +17,9 @@ pub const SKILL_KIND: &str = "skill";
 
 /// The skill the call loads, from what it has streamed so far: its `_meta`, its tool's name (ACP
 /// `name`, else Claude Code's `_meta.claudeCode.toolName`) and its input. `None` for any other
-/// call, and for a skill load whose skill is not named yet.
+/// call, and for a skill load whose skill is not named yet. A name longer than a kept call's name
+/// may be (`CODING_AGENT_NAME_MAX_BYTES`, which the model's input does not respect) reads as the
+/// tool's own name, so the call, and the turn's record with it, is still kept.
 pub fn skill_loaded(
     meta: Option<&Map<String, Value>>,
     tool_name: Option<&str>,
@@ -27,7 +30,13 @@ pub fn skill_loaded(
             .as_str()
             .map(str::trim)
             .filter(|name| !name.is_empty())
-            .map(str::to_owned)
+            .map(|name| {
+                if name.len() > CODING_AGENT_NAME_MAX_BYTES {
+                    SKILL_TOOL.to_owned()
+                } else {
+                    name.to_owned()
+                }
+            })
     };
     if let Some(name) = meta
         .and_then(|meta| meta.get("jetbrains"))

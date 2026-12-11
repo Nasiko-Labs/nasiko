@@ -235,9 +235,11 @@ struct Phase {
     /// When a phase making way (preempted by a suspend or a delete, or asked to give the session up
     /// while it stops its subagents) leaves, its subagents idle or not.
     make_way_by: Option<Instant>,
-    /// Asked to stop while no subagent was at work: nothing it would wait for (a subagent winding
-    /// down, the cycle that reports it) will come, so it ends at once, stopped.
-    nothing_to_wait_for: bool,
+    /// When a phase asked to stop while no subagent was at work leaves, stopped: once the root's
+    /// own work under way (a cycle of its own reporting earlier work, a call of its own) has closed,
+    /// or [`YIELD_GRACE`] after the stop. Nothing else it would wait for (a subagent winding down,
+    /// the cycle that reports it) will come; its tasks and its turn's open calls hold it no more.
+    stop_by: Option<Instant>,
 }
 
 /// How long a phase asked to give the session up lets a cycle of the agent's own under way close
@@ -318,7 +320,7 @@ impl BackgroundPhase {
             stopping: false,
             yield_by: None,
             make_way_by: None,
-            nothing_to_wait_for: false,
+            stop_by: None,
         };
         tracing::info!(session_id = %phase.lease.session_id, task_id = %phase.task_id, "background: the turn's subagents work on; listening");
         if cancel_asked {
@@ -416,9 +418,6 @@ impl Phase {
         beat.tick().await; // the first tick fires immediately; the lease was just renewed
         self.note_work(started);
         loop {
-            if self.nothing_to_wait_for {
-                return PhaseEnd::Stopped;
-            }
             // A person being asked is no idleness, nor is a background task still running: the
             // idle cap counts from when neither is.
             let asked = self.someone_asked() || self.tasks_hold();
@@ -429,7 +428,8 @@ impl Phase {
             let write_at = self.snapshot.due_at();
             let turn_cancel = self.turn_cancel.clone();
             let shutdown = self.shutdown.clone();
-            let leaving = self.yield_by.is_some() || self.make_way_by.is_some();
+            let leaving =
+                self.yield_by.is_some() || self.make_way_by.is_some() || self.stop_by.is_some();
             tokio::select! {
                 // A replica that stops lets its phases go, whatever they were asked, so another
                 // replica takes them up again.
@@ -510,7 +510,7 @@ impl Phase {
                 if handing_over {
                     self.make_way();
                 } else if self.at_work().is_empty() {
-                    self.nothing_to_wait_for = true;
+                    self.stop_by = Some(Instant::now() + YIELD_GRACE);
                 }
             }
             (EndRequest::Preempt, true) => {
@@ -528,10 +528,16 @@ impl Phase {
             .get_or_insert_with(|| Instant::now() + PREEMPT_GRACE);
     }
 
-    /// How the phase leaves `now`, when it was asked to: a yield once the root is not in the
-    /// middle of work of its own (a cycle of its own open, a tool call, a person asked), or its
-    /// grace ran out; making way once no subagent is at work, or its grace ran out.
+    /// How the phase leaves `now`, when it was asked to: a yield, or a stop with no subagent at
+    /// work, once the root is not in the middle of work of its own (a cycle of its own open, a tool
+    /// call, a person asked), or its grace ran out; making way once no subagent is at work, or its
+    /// grace ran out.
     fn leaves(&self, now: Instant) -> Option<PhaseEnd> {
+        if let Some(by) = self.stop_by
+            && (now >= by || !self.watch.root_at_work(now))
+        {
+            return Some(PhaseEnd::Stopped);
+        }
         if let Some(by) = self.yield_by
             && (now >= by || !self.watch.root_at_work(now))
         {

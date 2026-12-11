@@ -243,6 +243,16 @@ impl CarriedSubagents {
         self.tasks.kept()
     }
 
+    /// Their tasks still alive, the only ones whose news can still come: what a new turn's stream
+    /// starts knowing, leaving it room for its own.
+    pub(crate) fn alive_tasks(&self) -> Vec<KeptTask> {
+        self.tasks
+            .kept()
+            .into_iter()
+            .filter(KeptTask::is_alive)
+            .collect()
+    }
+
     /// Those still at work.
     pub(crate) fn at_work(&self) -> HashSet<String> {
         self.news.at_work()
@@ -672,6 +682,23 @@ mod tests {
             marked[1]["stop_reason"], "end_turn",
             "an ended one is left alone"
         );
+    }
+
+    #[test]
+    fn a_new_turn_is_told_only_of_the_carried_tasks_still_alive() {
+        let task = |id: &str, state: &str| {
+            json!({ "id": id, "kind": "shell", "name": id, "state": state,
+                    "started_at": "2026-12-11T10:00:00Z" })
+        };
+        let mut carried_reply = reply(Vec::new());
+        carried_reply.stored_tasks = vec![
+            task("running", "running"),
+            task("paused", "paused"),
+            task("done", "completed"),
+        ];
+        let carried = CarriedSubagents::of(test_process(), vec![carried_reply]).unwrap();
+        let alive: Vec<String> = carried.alive_tasks().into_iter().map(|t| t.id).collect();
+        assert_eq!(alive, ["running", "paused"]);
     }
 
     #[test]

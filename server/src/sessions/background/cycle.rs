@@ -102,6 +102,7 @@ impl Cycles {
                 task_id: self.task_id.clone(),
                 origin,
             },
+            turn_error: None,
         })
     }
 }

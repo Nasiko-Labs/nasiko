@@ -12,7 +12,10 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { CODING_PARTIAL_REPLY } from '@nasiko/mocks/chat'
 import { chatMockCodingTasks, chatMockMessages, configureChatMock } from '@nasiko/mocks/chatStore'
 import {
+  CODING_TURN_ERROR,
   codingSessionsMockState,
+  FAILED_TURN_TEXT,
+  LOST_TURN_TEXT,
   SEEDED_CODING_SESSION,
   SEEDED_CODING_TURN,
 } from '@nasiko/mocks/codingSessions'
@@ -168,6 +171,33 @@ describe('a coding turn that fails', () => {
     expect(transcript().getAllByText(paragraph(CODING_PARTIAL_REPLY))).toHaveLength(1)
     expect(screen.getByTestId('error-notice')).toBeInTheDocument()
   })
+
+  it(
+    'after a reload: its saved error reads as the live one did, and one the session says ended is not waited for',
+    {
+      timeout: 60_000,
+    },
+    async () => {
+      configureMocks({ chatVariants: ['coding-turn-failed'] })
+      renderApp(`/code/${SEEDED_CODING_SESSION}`)
+      // A first render in a run pays for compiling the page: a long first wait.
+      await screen.findByText(LOST_TURN_TEXT, undefined, { timeout: 30_000 })
+      // Both cards once the session's own view has loaded.
+      await waitFor(() => expect(screen.getAllByTestId('error-notice')).toHaveLength(2))
+      const [saved, lost] = screen.getAllByTestId('error-notice')
+      // The error the server saved for the earlier turn: the live turn's card, with the agent's words, and no empty reply.
+      expect(saved).toHaveTextContent(errorCopy.agentFailed.problem)
+      expect(within(saved!).getByTestId('error-notice-reason')).toHaveTextContent(CODING_TURN_ERROR)
+      expect(transcript().getAllByText(FAILED_TURN_TEXT)).toHaveLength(1)
+      expect(transcript().getAllByRole('button', { name: copy.copyReply })).toHaveLength(1)
+      // The newest turn saved nothing, but the session says it ended since: no checking, the composer free, Run again.
+      expect(lost).toHaveTextContent(errorCopy.noReply.problem)
+      expect(within(lost!).getByRole('button', { name: copy.runAgain })).toBeInTheDocument()
+      expect(screen.queryByTestId('checking-reply')).toBeNull()
+      expect(screen.queryByText(copy.lockedChecking)).toBeNull()
+      expect(composer()).toBeEnabled()
+    },
+  )
 
   it('Run again after a retryable failure re-sends the message without a second user row', async () => {
     configureChatMock({ scenario: 'coding-fails-midway' })

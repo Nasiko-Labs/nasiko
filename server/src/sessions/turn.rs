@@ -1244,7 +1244,7 @@ async fn begin_prompt(
     let seed = crate::coding::events::StreamSeed {
         tasks: carried
             .as_ref()
-            .map(background::CarriedSubagents::known_tasks)
+            .map(background::CarriedSubagents::alive_tasks)
             .unwrap_or_default(),
         ..Default::default()
     };

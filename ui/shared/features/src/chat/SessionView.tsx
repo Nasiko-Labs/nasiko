@@ -267,7 +267,22 @@ function SessionView({
   const lastUserId = [...turns].reverse().find((t) => t.user)?.user?.id
   // EN-5: this tab saw the newest attempt end empty, so there's no "checking" or E5 for it.
   const knownEmpty = !live && !!lastUserId && endFor(lastUserId)?.kind === 'empty'
-  const status = live || knownEmpty ? null : replyStatus(turns, now, tuning.LOST_REPLY_AFTER_MS)
+  // A coding session's own word, once its view loaded: no turn runs, and its last one ended when `last_turn_at` says
+  // (a failed turn may save nothing). Unknown before then, so the checking wait stands.
+  const sessionView = codingChat ? codingSession.data : undefined
+  const turnEndedAt =
+    sessionView && !sessionView.running_turn_id
+      ? Date.parse(sessionView.last_turn_at ?? '')
+      : Number.NaN
+  const status =
+    live || knownEmpty
+      ? null
+      : replyStatus(
+          turns,
+          now,
+          tuning.LOST_REPLY_AFTER_MS,
+          Number.isNaN(turnEndedAt) ? undefined : turnEndedAt,
+        )
   const pending = requests.filter((r) => r.status === 'pending')
   // The agent a resumed routed request came from: a chained pause's card and announcement name it.
   const resumedExec =

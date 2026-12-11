@@ -159,13 +159,16 @@ export type ReplyStatus = 'checking' | 'unconfirmed' | null
 /**
  * Whether the newest turn is still waiting for a reply that nothing in this tab is producing
  * (plan §6.7). `checking` inside the window, `unconfirmed` after it, null when answered,
- * live, paused on a pending request, or closed by a canceled/expired request.
+ * live, paused on a pending request, or closed by a canceled/expired request. `endedAt`: a coding session says no turn
+ * runs and its last one ended then (`GET /api/sessions/{id}`: `running_turn_id` null, `last_turn_at`); at or after the
+ * newest message, its turn is over and no reply is on its way, so `unconfirmed` at once.
  */
 // quirk: §10.1 — a reply the client failed to save is gone; this note is how the user finds out.
 export function replyStatus(
   turns: readonly DisplayTurn[],
   now: number,
   windowMs: number,
+  endedAt?: number,
 ): ReplyStatus {
   // The person's newest turn: a message the agent wrote on its own after it is no reply to it.
   const last = turns.findLast((t) => !t.cycle)
@@ -183,6 +186,8 @@ export function replyStatus(
       newest.resume_status === 'agent_lost_task')
   )
     return 'unconfirmed'
+  // The coding session's own word: its last turn ended after this message, with nothing saved for it.
+  if (endedAt !== undefined && endedAt >= at(last.user.timestamp)) return 'unconfirmed'
   // A resolved (or rejected) request resumes the agent and the server saves its reply;
   // the clock starts at resolution.
   const since = Date.parse(newest?.resolved_at ?? last.user.timestamp)

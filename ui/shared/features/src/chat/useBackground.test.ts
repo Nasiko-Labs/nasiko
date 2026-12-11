@@ -4,6 +4,7 @@
  * that was only lost while the phase runs hides none of them.
  */
 import { describe, expect, it } from 'vitest'
+import { applyCoding, emptyCoding } from './codingEvents'
 import { emptyBackground, foldBackground } from './coding/background'
 import type { Follow } from './coding/follow'
 import type { LiveTurn } from './turnRegistry'
@@ -225,5 +226,68 @@ describe('a subagent carried into a later turn', () => {
     ])
     const [, , c] = shown([first, second, third])
     expect(c?.subagentOrder).toEqual(['X'])
+  })
+})
+
+describe('a command a Codex turn left running', () => {
+  const callId = 'call_1'
+  const turnOf = (status: string): DisplayTurn<LiveTurn> => ({
+    ...launching,
+    replies: [
+      message('r1', 'Started the build.', {
+        metadata: {
+          coding_agent: {
+            background_task_id: 'bg-1',
+            tool_calls: [{ id: callId, name: 'sleep 10; echo BUILD-OK', kind: 'execute', status }],
+          },
+        },
+      }),
+    ],
+  })
+  // What this tab streamed of the turn: the call still running when Codex answered.
+  const seen = applyCoding(emptyCoding(), {
+    kind: 'tool',
+    seq: 1,
+    tool: { id: callId, kind: 'execute', title: 'sleep 10; echo BUILD-OK', status: 'in_progress' },
+  })
+  const rowOf = (turn: DisplayTurn<LiveTurn>, follows: Follow[]) =>
+    turnCoding({
+      stream: seen,
+      saved: turn.replies,
+      fromHistory: true,
+      partial: false,
+      news: newsByTurn([turn], follows, null, () => seen).get(turn.key),
+    })?.tools[callId]
+
+  it('ends on the turn’s own row as the phase says it, opening no cycle; a re-read history’s end wins too', () => {
+    const ended = follow([
+      event({
+        taskId: 'bg-1',
+        status: {
+          state: 'TASK_STATE_WORKING',
+          message: {
+            parts: [
+              {
+                data: {
+                  schema_version: '1.0',
+                  seq: 1,
+                  event: 'tool',
+                  tool_id: callId,
+                  status: 'completed',
+                  turn_call: true,
+                },
+              },
+            ],
+          },
+        },
+      }),
+    ])
+    expect(ended.state.cycles).toEqual([])
+    // Live: the phase's word, though the saved reply still says it runs.
+    expect(rowOf(turnOf('running'), [ended])?.status).toBe('completed')
+    // No phase followed (a reload): the saved reply's end wins over what this tab last streamed.
+    expect(rowOf(turnOf('succeeded'), [])?.status).toBe('completed')
+    // A saved reply with no end yet leaves what this tab saw.
+    expect(rowOf(turnOf('running'), [])?.status).toBe('in_progress')
   })
 })

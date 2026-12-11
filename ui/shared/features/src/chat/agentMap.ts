@@ -53,7 +53,14 @@ export type AgentEntry =
    * A command left running in the background: what started it (`command`, the call's own words, when the turn has the
    * call) and the subagent that did (`parentTitle`), when one did. No detail view: nothing to stop or read here.
    */
-  | (EntryBase & { kind: 'task'; task: CodingTask; command?: string; parentTitle?: string })
+  | (EntryBase & {
+      kind: 'task'
+      task: CodingTask
+      /** Where it stands as its row says it: a paused one is `paused` (its card reads neither running nor ended). */
+      phase: TaskPhase
+      command?: string
+      parentTitle?: string
+    })
 
 /** An agent of the map (a subagent, or a call that delegates to one): not a background command. */
 export type AgentOnly = Exclude<AgentEntry, { kind: 'task' }>
@@ -68,15 +75,15 @@ const startOf = (at: string | undefined) => {
   return Number.isFinite(ms) ? ms : null
 }
 
+/** Where a background command stands: a subagent's phases, and `paused`. */
+export type TaskPhase = SubagentPhase | 'paused'
+
 /**
  * Where a background command stands, as its row's icon says it: `completed` is done, `failed` failed, `stopped`
- * stopped. Once nothing follows it any more (`live` false), one still said to run is `unknown`, as a subagent is; so is
- * one `lost` (carried to a harness process that no longer runs it).
+ * stopped, `paused` paused (never counted as running). Once nothing follows it any more (`live` false), one still said to
+ * run or paused is `unknown`, as a subagent is; so is one `lost` (carried to a harness process that no longer runs it).
  */
-export function taskPhase(
-  task: Pick<CodingTask, 'state' | 'endedAt'>,
-  live: boolean,
-): SubagentPhase {
+export function taskPhase(task: Pick<CodingTask, 'state' | 'endedAt'>, live: boolean): TaskPhase {
   switch (task.state) {
     case 'completed':
       return 'done'
@@ -88,6 +95,8 @@ export function taskPhase(
       return 'unknown'
     case 'running':
       return live ? 'running' : 'unknown'
+    case 'paused':
+      return live ? 'paused' : 'unknown'
     default:
       return task.endedAt ? 'done' : live ? 'running' : 'unknown'
   }
@@ -97,9 +106,13 @@ export function taskPhase(
 export const taskTitle = (task: Pick<CodingTask, 'name' | 'description'>): string =>
   task.name?.trim() || task.description?.trim() || agentCopy.agentMap.command
 
-/** A background command's card: its name, where it stands, and how long it ran once it ended. */
+/**
+ * A background command's card: its name, where it stands, and how long it ran once it ended. A paused one's card reads
+ * `unknown` (neither at work nor counted as running); its row says paused from the entry's own `phase`.
+ */
 export function taskCard(task: CodingTask, live: boolean): SubagentCard {
-  const phase = taskPhase(task, live)
+  const shown = taskPhase(task, live)
+  const phase = shown === 'paused' ? 'unknown' : shown
   const started = startOf(task.startedAt)
   const ended = startOf(task.endedAt)
   return {
@@ -143,6 +156,7 @@ function taskEntries(turn: MapTurn, coding: CodingState): AgentEntry[] {
         kind: 'task' as const,
         key: `task:${id}`,
         task,
+        phase: taskPhase(task, turn.live),
         card: taskCard(task, turn.live),
         turnKey: turn.key,
         turnText: turn.text,

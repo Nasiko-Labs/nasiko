@@ -18,6 +18,8 @@ export const agentCopy = {
     commandsTitle: 'Background commands',
     /** A background command's name when it has neither name nor description. */
     command: 'Background command',
+    /** A background command the agent paused: neither running nor ended. */
+    paused: 'Paused',
     running: (n: number) => `${n} running`,
     asking: (n: number) => `${n} ${n === 1 ? 'needs' : 'need'} approval`,
     /** The chip's name: what it says, and what it opens. */

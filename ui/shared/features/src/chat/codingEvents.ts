@@ -1057,6 +1057,10 @@ function refusedCall(s: CodingState, toolId: string): boolean {
 /** A call still going: not yet run, waiting for a person, or running. */
 const ACTIVE_TOOL_STATUSES = new Set(['pending', 'awaiting_approval', 'approved', 'in_progress'])
 
+/** Whether a call is still going (not yet run, waiting for a person, or running). */
+export const toolGoing = (status: string | undefined): boolean =>
+  ACTIVE_TOOL_STATUSES.has(status ?? '')
+
 /** What a running turn is doing now, as far as the stream has said; `null` when it hasn't said. */
 export type CodingNow =
   { kind: 'thinking' } | { kind: 'asking' } | { kind: 'tool'; tool: CodingTool } | null

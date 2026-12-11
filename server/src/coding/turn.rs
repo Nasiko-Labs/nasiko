@@ -797,6 +797,7 @@ impl DriveTurn {
             open_calls: crate::sessions::background::OpenCalls::default(),
             rejections,
             outcome: lifecycle::TurnOutcome::Failed,
+            error: None,
         };
         let at = TurnSite {
             db: &db,
@@ -964,11 +965,10 @@ impl DriveTurn {
                         let _ = out_tx.send(CodingTurnEvent::Canceled);
                     } else {
                         answers_due = answer_waiting_permissions(cancel.as_ref(), &questions);
+                        let message = format!("turn exceeded its {}s budget", turn_timeout.as_secs());
+                        record.error = Some(AcpError::Cancelled(message.clone()).to_string());
                         let _ = out_tx.send(CodingTurnEvent::Turn(TurnEvent::Failed(
-                            AcpError::Cancelled(format!(
-                                "turn exceeded its {}s budget",
-                                turn_timeout.as_secs()
-                            )),
+                            AcpError::Cancelled(message),
                         )));
                     }
                     break;
@@ -1037,6 +1037,10 @@ struct TurnRecord {
     /// The rejection notes the prompt carried, until the agent shows it read them.
     rejections: Vec<Rejection>,
     outcome: lifecycle::TurnOutcome,
+    /// Why the turn failed, as its stream said it, when the failure was its own: the agent's error,
+    /// or its budget run out. Never set for a turn that lost its session to a suspend, a delete or
+    /// another holder, nor for one cancelled.
+    error: Option<String>,
 }
 
 /// Where a turn runs: what its bookkeeping writes to, and since when.
@@ -1114,7 +1118,7 @@ impl TurnRecord {
         // provider closed the connection before the next heartbeat).
         match event {
             TurnEvent::Failed(err) if !matches!(err, AcpError::Cancelled(_)) => {
-                explain_failure(
+                let explained = explain_failure(
                     err,
                     at.db,
                     at.lease,
@@ -1122,7 +1126,15 @@ impl TurnRecord {
                     at.heartbeat_secs,
                     at.started_at,
                 )
-                .await
+                .await;
+                // One its lease explains (a suspend, a delete, another holder) is no failure of the
+                // turn's own, and is not kept with its reply.
+                if let TurnEvent::Failed(err) = &explained
+                    && !matches!(err, AcpError::Cancelled(_))
+                {
+                    self.error = Some(err.to_string());
+                }
+                explained
             }
             other => other,
         }
@@ -1199,6 +1211,7 @@ impl TurnEnd {
                     telemetry,
                     subagents,
                     outcome,
+                    error,
                     ..
                 },
             questions,
@@ -1235,6 +1248,9 @@ impl TurnEnd {
             None => std::collections::HashSet::new(),
         };
         let parts = reply.into_parts();
+        // A failure of the turn's own is kept with its reply (one with nothing else is saved for
+        // it), so a reload says why the turn ended.
+        let failed = outcome == lifecycle::TurnOutcome::Failed;
         TurnReply {
             subagents: subagents.snapshot(&parts.subagent_places),
             tasks: subagents.kept_tasks(),
@@ -1243,6 +1259,7 @@ impl TurnEnd {
             places: parts.places,
             duration_ms: elapsed_ms(started_at, Utc::now()),
             kind: ReplyKind::Turn,
+            turn_error: error.filter(|_| failed).map(|error| turn_error(&error)),
         }
         .persist(&db, &lease.session_id)
         .await;
@@ -1329,6 +1346,7 @@ impl TurnEnd {
                 task_id: handoff.task_id.clone(),
                 process: process.clone(),
             },
+            turn_error: None,
         }
         .persist(&db, &lease.session_id)
         .await;
@@ -1539,6 +1557,26 @@ pub(crate) struct TurnReply {
     pub tasks: Vec<super::tasks::KeptTask>,
     pub duration_ms: i32,
     pub kind: ReplyKind,
+    /// Why its turn failed ([`turn_error`]), kept as `coding_agent.turn_error.message`; `None` for
+    /// a turn that did not fail of its own.
+    pub turn_error: Option<String>,
+}
+
+/// Most characters of a failed turn's error a reply keeps.
+const TURN_ERROR_MAX_CHARS: usize = 500;
+
+/// A failed turn's error as its reply keeps it: its first line (an agent's error can carry a whole
+/// stack trace), masked as a tool's title is, and cut at [`TURN_ERROR_MAX_CHARS`].
+fn turn_error(error: &str) -> String {
+    let first = error
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    super::args::mask_title(first)
+        .chars()
+        .take(TURN_ERROR_MAX_CHARS)
+        .collect()
 }
 
 /// Which reply a row is.
@@ -1692,7 +1730,11 @@ impl TurnReply {
     fn is_worth_saving(&self) -> bool {
         let said = !self.text.trim().is_empty();
         match self.kind {
-            ReplyKind::Turn => said || !self.subagents.is_empty() || !self.tasks.is_empty(),
+            ReplyKind::Turn => {
+                said || !self.subagents.is_empty()
+                    || !self.tasks.is_empty()
+                    || self.turn_error.is_some()
+            }
             ReplyKind::Launch { .. } => true,
             ReplyKind::Background { .. } => said || !self.tool_calls.is_empty(),
         }
@@ -1715,6 +1757,7 @@ impl TurnReply {
             && self.tool_calls.is_empty()
             && self.subagents.is_empty()
             && self.tasks.is_empty()
+            && self.turn_error.is_none()
         {
             return None;
         }
@@ -1746,6 +1789,12 @@ impl TurnReply {
             }
             if !self.tasks.is_empty() {
                 fields.insert("tasks".to_owned(), serde_json::json!(self.tasks));
+            }
+            if let Some(message) = &self.turn_error {
+                fields.insert(
+                    "turn_error".to_owned(),
+                    serde_json::json!({ "message": message }),
+                );
             }
             match &self.kind {
                 ReplyKind::Turn => {}
@@ -2198,8 +2247,42 @@ mod tests {
             tasks: Vec::new(),
             duration_ms: 0,
             kind: super::ReplyKind::Turn,
+            turn_error: None,
         }
         .metadata()
+    }
+
+    #[test]
+    fn a_failed_turns_error_is_kept_on_its_reply_or_on_a_row_of_its_own() {
+        let failed = |text: &str| TurnReply {
+            text: text.into(),
+            tool_calls: Vec::new(),
+            places: HashMap::new(),
+            subagents: Vec::new(),
+            tasks: Vec::new(),
+            duration_ms: 0,
+            kind: super::ReplyKind::Turn,
+            turn_error: Some(super::turn_error(
+                "RequestError: Authentication required\n    at Object.<anonymous> (/usr/lib/codex-acp/dist/index.js:1:1)",
+            )),
+        };
+        let alone = failed("");
+        assert!(alone.is_worth_saving(), "saved for its error alone");
+        let alone = alone.metadata().expect("its error is metadata");
+        assert_eq!(
+            alone["coding_agent"]["turn_error"],
+            json!({ "message": "RequestError: Authentication required" }),
+            "its first line only"
+        );
+        let with_text = failed("Half of it is done.").metadata().unwrap();
+        assert_eq!(
+            with_text["coding_agent"]["turn_error"]["message"],
+            "RequestError: Authentication required"
+        );
+        assert!(
+            !super::turn_error("failed: deploy --token hunter2-secret").contains("hunter2-secret")
+        );
+        assert_eq!(super::turn_error(&"x".repeat(600)).chars().count(), 500);
     }
 
     #[test]
@@ -2238,6 +2321,7 @@ mod tests {
             tasks: Vec::new(),
             duration_ms: 0,
             kind: super::ReplyKind::Turn,
+            turn_error: None,
         }
         .metadata()
         .expect("a subagent alone is worth keeping");

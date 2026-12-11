@@ -26,6 +26,7 @@ import {
   emptyCoding,
   subagentOf,
   taskOf,
+  toolGoing,
   withTask,
   type CodingEvent,
   type CodingLogItem,
@@ -66,6 +67,11 @@ export interface BackgroundState {
   /** The root's own cycles, in order. */
   cycles: BackgroundCycle[]
   /**
+   * The phase's word on the calls its turn left open (`turn_call`: Codex leaves a command running when it answers),
+   * by their ids: laid over that turn's own rows (`laterCalls`), never a cycle's work.
+   */
+  turnCalls: CodingState
+  /**
    * The stream marks its cycles (`background_cycle`, `background_cycle_ended`): they are split where it says, never by
    * the fallback below.
    */
@@ -82,6 +88,7 @@ export const emptyBackground = (): BackgroundState => ({
   turn: emptyTurn(),
   subagents: emptyCoding(),
   cycles: [],
+  turnCalls: emptyCoding(),
   marked: false,
   breakCycle: false,
   lastSeq: 0,
@@ -209,9 +216,13 @@ function withCodingEvent(before: BackgroundState, e: CodingEvent): BackgroundSta
   // A replay (a new read gets the task's recent frames again, with their `seq`): what was folded once is not again.
   if (e.kind !== 'mode' && e.seq !== undefined && e.seq <= before.lastSeq) return before
   const s = seen(before, e)
-  // A call the turn left open (Codex) going on: the turn's own call, never work of a cycle. Its end is saved on the
-  // turn's reply, which the page reads again once the phase is over.
-  if (e.kind === 'tool' && e.turnCall) return s
+  // A call the turn left open (Codex) going on: the turn's own call, never work of a cycle. Kept for that turn's rows;
+  // its end is saved on the turn's reply too, which the page reads again once the phase is over.
+  if (e.kind === 'tool' && e.turnCall)
+    return {
+      ...s,
+      turnCalls: applyCoding(s.turnCalls, { ...e, seq: undefined, turnCall: undefined }),
+    }
   if (rootWork(e)) return inCycle(s, e)
   // The mode a cycle runs in, said once at the phase's start: kept with the cycle that is open, if any.
   if (e.kind === 'mode') return openCycle(s) ? inCycle(s, e) : s
@@ -525,6 +536,40 @@ export const overlaySubagents = (base: CodingState, over: CodingState): CodingSt
  */
 export const overlaySubagentFacts = (base: CodingState, over: CodingState): CodingState =>
   overlay(base, over, laterFacts)
+
+/** The same root call, kept under its stream id or a saved reply's `<message>:<call>`. */
+const sameRootCall = (a: string, b: string) => a === b || a.endsWith(`:${b}`) || b.endsWith(`:${a}`)
+
+/** A status a call ends on, as the stream or a saved reply says it (a saved call with no result reads `unknown`). */
+const FINAL_STATUSES = new Set(['completed', 'failed', 'rejected', 'canceled', 'expired'])
+
+/**
+ * `base`'s own calls with `later`'s word on them, matched by id: a background phase's news of the calls its turn left
+ * open (`turn_call`), or, with `finalOnly`, a saved reply's final status over a call this tab last saw still going. A call
+ * `base` doesn't have is not added; a subagent's calls are not looked at.
+ */
+export function laterCalls(base: CodingState, later: CodingState, finalOnly = false): CodingState {
+  let tools = base.tools
+  for (const id of later.order) {
+    const news = own(later.tools, id)
+    const key = news && base.order.find((k) => sameRootCall(k, id))
+    const known = key ? own(tools, key) : undefined
+    if (!news || !key || !known) continue
+    if (finalOnly && !(toolGoing(known.status) && FINAL_STATUSES.has(news.status ?? ''))) continue
+    const said = finalOnly
+      ? { status: news.status }
+      : Object.fromEntries(
+          Object.entries(news).filter(([k, v]) => v !== undefined && k !== 'id' && k !== 'history'),
+        )
+    const status = said.status as string | undefined
+    const history =
+      status && status !== known.history?.at(-1)
+        ? [...(known.history ?? []), status].slice(-20)
+        : known.history
+    tools = { ...tools, [key]: { ...known, ...said, id: key, history } }
+  }
+  return tools === base.tools ? base : { ...base, tools }
+}
 
 /** Who an approval is about: the subagent it names, or the one that asked. */
 const approvalOf = (a: CodingState['approvals'][string]): string | undefined =>

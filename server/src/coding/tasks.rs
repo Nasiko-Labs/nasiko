@@ -54,6 +54,11 @@ impl KeptTask {
     pub(crate) fn is_running(&self) -> bool {
         self.state == RUNNING
     }
+
+    /// Whether it is alive, running or paused: one ended gets no more news.
+    pub(crate) fn is_alive(&self) -> bool {
+        is_alive_state(&self.state)
+    }
 }
 
 /// The state of a task at work.

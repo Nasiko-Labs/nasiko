@@ -9,6 +9,8 @@ import {
   atWork,
   chipText,
   severalTurns,
+  taskCard,
+  taskPhase,
   turnLabel,
   type MapTurn,
 } from './agentMap'
@@ -89,6 +91,9 @@ describe('the agent map’s entries', () => {
     expect(chipText(counts)).toBe('4 agents · 2 running · 1 needs approval')
     expect(chipText({ total: 1, running: 0, asking: 0 })).toBe('1 agent')
     expect(severalTurns(entries)).toBe(false)
+    // A paused background command says so, and is neither at work nor counted as running.
+    expect(taskPhase({ state: 'paused' }, true)).toBe('paused')
+    expect(atWork({ card: taskCard({ id: 'p', state: 'paused' }, true) })).toBe(false)
   })
 
   it('names a turn by the start of its message, on one line', () => {

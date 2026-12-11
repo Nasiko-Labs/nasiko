@@ -7,7 +7,9 @@
  *    (`codingLog.ts` `savedCoding`).
  * 2. Over what this tab saw, the saved reply's later word on the turn's subagents: a background phase rewrites it as
  *    they change, after the turn's own stream ended.
+ *    A call this tab last saw still going takes the saved reply's final status (the phase saved its end there).
  * 3. Without the subagents an earlier turn first had (`news.hide`): one carried into a later turn shows once, there.
+ *    Then its background phase's word on the calls it left open (`news.calls`: Codex's commands still running).
  * 4. Over that, the later word on the subagents this turn owns (`news.overlay`): its background phase as it runs (the
  *    session's own word and the phase's frames), and what later turns and their phases say of the ones carried on.
  *
@@ -16,7 +18,12 @@
  */
 import { emptyCoding, hasCodingContent, type CodingState } from './codingEvents'
 import { savedCoding, turnLog } from './codingLog'
-import { overlaySubagentFacts, overlaySubagents, withoutSubagents } from './coding/background'
+import {
+  laterCalls,
+  overlaySubagentFacts,
+  overlaySubagents,
+  withoutSubagents,
+} from './coding/background'
 import type { ChatMessage } from './types'
 
 /**
@@ -35,6 +42,8 @@ export interface BackgroundNews {
   live: boolean
   /** Subagents an earlier turn first had: shown there, never here. */
   hide?: readonly string[]
+  /** Its background phase's word on the calls this turn left open (`turn_call`), laid over its own rows. */
+  calls?: CodingState | null
 }
 
 export interface TurnCodingInput {
@@ -83,10 +92,11 @@ export function turnCoding({
   const base =
     seen && !(partial && history && turnLog(history).placed)
       ? history
-        ? overlaySubagentFacts(seen, history)
+        ? laterCalls(overlaySubagentFacts(seen, history), history, true)
         : seen
       : (history ?? undefined)
-  const own = base && news?.hide?.length ? withoutSubagents(base, news.hide) : base
+  const kept = base && news?.hide?.length ? withoutSubagents(base, news.hide) : base
+  const own = kept && news?.calls?.order.length ? laterCalls(kept, news.calls) : kept
   if (!news?.overlay?.subagentOrder.length && !news?.overlay?.taskOrder.length) return own
   return overlaySubagents(own ?? emptyCoding(), news.overlay)
 }

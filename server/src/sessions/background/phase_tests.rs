@@ -265,6 +265,58 @@ async fn a_stop_ends_at_once_a_phase_held_only_by_an_open_call_and_a_task() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_stop_lets_the_cycle_under_way_close_before_the_phase_ends() {
+    // A Claude turn answered with a background shell, which ends; Claude's follow-up cycle about
+    // it is under way when the stop comes (8 s), and closes at 10 s.
+    let script = vec![
+        Step::Update(
+            Some(ROOT),
+            json!({
+                "sessionUpdate": "async_task_spawned", "asyncTaskId": "t1", "name": "Build",
+                "taskType": "shell", "toolCallId": "call-1"
+            }),
+        ),
+        Step::Answer,
+        Step::Update(
+            Some(ROOT),
+            json!({ "sessionUpdate": "async_task_state_update", "asyncTaskId": "t1", "state": "completed" }),
+        ),
+        Step::Update(Some(ROOT), chunk("FOLLOWUP: the build")),
+        Step::Wait(Duration::from_secs(10)),
+        Step::Update(Some(ROOT), chunk(" finished.")),
+        Step::Update(Some(ROOT), cycle_marker()),
+        Step::Wait(Duration::from_secs(3600)),
+    ];
+    let run = Turn {
+        session: "ses_background_stop_mid_cycle".to_owned(),
+        end_requests: vec![(Duration::from_secs(8), EndRequest::Stop)],
+        ..Turn::of("claude-code")
+    }
+    .run(script)
+    .await;
+    assert!(run.background_task().is_some());
+    assert!(
+        run.outlet_says(" finished."),
+        "the cycle is heard whole, not cut at the stop"
+    );
+    assert!(
+        run.outlet.iter().any(|event| matches!(event, CodingTurnEvent::CycleSaved { origin, .. } if origin.as_str() == "task-notification")),
+        "saved as the harness named it, once it closed"
+    );
+    assert!(
+        run.ended_after >= Duration::from_secs(10) && run.ended_after < Duration::from_secs(13),
+        "{:?}",
+        run.ended_after
+    );
+    assert!(matches!(
+        run.outlet.last(),
+        Some(CodingTurnEvent::BackgroundEnded {
+            reason: crate::coding::turn::BackgroundEnd::Stopped
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn without_the_harnesss_word_the_phase_ends_once_the_root_has_been_quiet() {
     // The same traffic, read by a harness with no word for an idle root.
     let recorded = Recording::of(CLAUDE_BACKGROUND);

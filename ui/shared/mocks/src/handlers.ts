@@ -195,13 +195,15 @@ const setLoggedIn = (value: boolean) => {
  *   harness agent parked (mocks/codingSessions.ts `seedCodingSession`); `coding-turn-running` adds a second turn
  *   already running when the page loads, slowed to about 20 s, which only `tasks/resubscribe` shows; and
  *   `coding-agents-working` adds a turn whose two subagents work on after its answer (`coding-background`), so their
- *   background phase runs as the page loads.
+ *   background phase runs as the page loads; `coding-turn-failed` adds two failed turns, one whose error was saved
+ *   (`coding_agent.turn_error` on an empty row) and the newest with nothing saved, the session saying it ended.
  */
 /** The seeded coding session is on: alone, or with a turn running in it. */
 const codingSeeded = () =>
   hasVariant('coding-session') ||
   hasVariant('coding-turn-running') ||
-  hasVariant('coding-agents-working')
+  hasVariant('coding-agents-working') ||
+  hasVariant('coding-turn-failed')
 
 /** `/api/agents/<segment>` routes that aren't an agent id (`agents/mod.rs` router). */
 const AGENTS_STATIC = new Set(['uploads', 'deployments', 'external'])
@@ -220,6 +222,7 @@ export const CHAT_PAGE_VARIANTS = [
   'coding-session',
   'coding-turn-running',
   'coding-agents-working',
+  'coding-turn-failed',
 ] as const
 
 /**

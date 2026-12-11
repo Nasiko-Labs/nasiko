@@ -521,6 +521,23 @@ mod tests {
     }
 
     #[test]
+    fn a_skill_named_past_the_name_limit_is_kept_as_the_tools_own_and_the_turn_with_it() {
+        let t0 = Utc::now();
+        let mut turn = seed();
+        let call: SessionUpdate = serde_json::from_value(serde_json::json!({
+            "sessionUpdate": "tool_call", "toolCallId": "skill-1", "title": "Skill", "name": "Skill",
+            "kind": "other", "status": "completed",
+            "rawInput": { "skill": "x".repeat(nasiko_types::coding_agent::CODING_AGENT_NAME_MAX_BYTES + 1) }
+        }))
+        .unwrap();
+        turn.observe(&call, t0);
+        let event = turn.finish(Utc::now()).expect("the turn is kept");
+        let kept = &event.turn.tool_calls[0];
+        assert_eq!(kept.name, "Skill");
+        assert_eq!(kept.kind, "skill");
+    }
+
+    #[test]
     fn ids_are_deterministic() {
         let event = seed().finish(Utc::now()).expect("valid");
         assert_eq!(
