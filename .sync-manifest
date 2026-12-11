@@ -548,6 +548,7 @@ config/Cargo.toml
 config/src/coding_agent_ingest.rs
 config/src/evals.rs
 config/src/lib.rs
+config/src/private_networks.rs
 config/src/seed_agents.rs
 config/tests/config.rs
 docker-compose.desktop.yml
@@ -704,6 +705,7 @@ hitl/src/repo.rs
 hitl/src/rules.rs
 hitl/src/store.rs
 hitl/src/target.rs
+hitl/src/task_recovery.rs
 hitl/src/types.rs
 hitl/tests/chain.rs
 hitl/tests/common/mod.rs
@@ -825,6 +827,7 @@ mcp-gateway/src/connect.rs
 mcp-gateway/src/connectors.rs
 mcp-gateway/src/credentials.rs
 mcp-gateway/src/description_backfill.rs
+mcp-gateway/src/egress.rs
 mcp-gateway/src/endpoint_refresh.rs
 mcp-gateway/src/entitlements.rs
 mcp-gateway/src/error.rs
@@ -997,6 +1000,7 @@ migrations/0134_provider_models_unit_price.sql
 migrations/0135_oci_blob_size.sql
 migrations/0136_mcp_builtin_connectors.sql
 migrations/0137_harness_catalog_nasiko.sql
+migrations/0138_mcp_connector_private_network.sql
 migrations/storage-classes.txt
 observability/Cargo.toml
 observability/config/otel-collector.yaml
@@ -1044,6 +1048,7 @@ orchestrator/src/engine.rs
 orchestrator/src/error.rs
 orchestrator/src/lib.rs
 orchestrator/src/llm_backend.rs
+orchestrator/src/maf/cut_reply.rs
 orchestrator/src/maf/decomposer.rs
 orchestrator/src/maf/delegate.rs
 orchestrator/src/maf/executor.rs
@@ -1102,6 +1107,7 @@ react-agent/src/lib.rs
 react-agent/src/policy.rs
 react-agent/src/prompt.rs
 react-agent/src/react_loop.rs
+react-agent/src/recovery.rs
 react-agent/src/registry.rs
 react-agent/src/tool.rs
 react-agent/tests/completion_usage.rs
@@ -1247,6 +1253,7 @@ server/src/catalog/skills.rs
 server/src/chat/attachment_policy.rs
 server/src/chat/attachment_store.rs
 server/src/chat/cold.rs
+server/src/chat/collect.rs
 server/src/chat/discovered_turns.rs
 server/src/chat/external_turn.rs
 server/src/chat/mod.rs
@@ -1348,6 +1355,7 @@ server/src/github.rs
 server/src/hitl/continuation.rs
 server/src/hitl/lost_task.rs
 server/src/hitl/mod.rs
+server/src/hitl/typed_answer.rs
 server/src/invalidation.rs
 server/src/lib.rs
 server/src/llm_configs.rs
@@ -1419,6 +1427,7 @@ server/src/router/devices.rs
 server/src/router/durable_recovery.rs
 server/src/router/hitl.rs
 server/src/router/mod.rs
+server/src/router/routed_recovery.rs
 server/src/router/usage_meta.rs
 server/src/runtime.rs
 server/src/sandbox_wiring.rs
@@ -1484,6 +1493,7 @@ server/src/users/mod.rs
 server/src/users/routes.rs
 server/src/workflow_call_gate.rs
 server/tests/admin_authz.rs
+server/tests/agent_card_refresh.rs
 server/tests/agent_compress_toggle.rs
 server/tests/agent_current_time.rs
 server/tests/agent_delete.rs
@@ -1606,7 +1616,9 @@ server/tests/hitl_reconnect_mirror_check.rs
 server/tests/hitl_reconnect_not_dispatched.rs
 server/tests/hitl_reject_resumes_agent.rs
 server/tests/hitl_resume.rs
+server/tests/hitl_resume_recovery.rs
 server/tests/hitl_stream_metadata.rs
+server/tests/hitl_typed_answer.rs
 server/tests/initialize_admin_gate.rs
 server/tests/internal_agent_seed.rs
 server/tests/jwt_auth.rs
@@ -1618,6 +1630,7 @@ server/tests/llm_config_cache.rs
 server/tests/llm_owner_transfer.rs
 server/tests/llm_router_body_limits.rs
 server/tests/login_log_line.rs
+server/tests/maf_durable_recovery.rs
 server/tests/maf_flow.rs
 server/tests/maf_hitl_discovery.rs
 server/tests/maf_parallel_steps.rs
@@ -1638,6 +1651,7 @@ server/tests/mcp_endpoint_self_heal.rs
 server/tests/mcp_gateway_auth.rs
 server/tests/mcp_oauth.rs
 server/tests/mcp_permissions_v2.rs
+server/tests/mcp_private_networks.rs
 server/tests/mcp_session_grant_stability.rs
 server/tests/mcp_sharing.rs
 server/tests/mcp_system_connector.rs
@@ -1676,6 +1690,7 @@ server/tests/real_adapter_captures.rs
 server/tests/registry_discovery.rs
 server/tests/request_log_redaction.rs
 server/tests/restart_status_rollback.rs
+server/tests/routed_recovery.rs
 server/tests/routed_turn_wakes_parked_agent.rs
 server/tests/router_delegate_parallel.rs
 server/tests/router_flow.rs
@@ -2979,6 +2994,7 @@ ui/shared/testing/src/pinnedSeed.ts
 ui/shared/testing/src/queryClients.ts
 ui/shared/testing/src/renderApp.tsx
 ui/shared/testing/src/routing.ts
+ui/shared/testing/src/setup.test.tsx
 ui/shared/testing/src/setup.ts
 ui/shared/ui/package.json
 ui/shared/ui/public/mark-nasiko.svg
