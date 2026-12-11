@@ -5,11 +5,12 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_client_protocol::v1::schema::SessionUpdate;
+use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
 use futures::FutureExt;
 use nasiko_acp_client::{
     AcpConnection, ListenEvent, ListenStream, SessionEvent, SessionId, TurnEvent,
 };
+use nasiko_types::CodingAgentToolCallStatus;
 use sqlx::PgPool;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -18,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use super::carried::CarriedSubagents;
 use super::control::{self, Asked, EndRequest, Registration, Requests};
 use super::cycle::Cycles;
-use super::end::{RootNews, RootWatch};
+use super::end::{OpenCalls, RootNews, RootWatch};
 use super::mode::{Followed, LiveMode};
 use super::snapshot::{LaunchedReply, Snapshot};
 use super::terminals::{self, KeptTerminal};
@@ -115,6 +116,9 @@ pub(crate) struct BackgroundPhase {
     pub questions: TurnQuestions,
     /// The terminals they hold, with the turn's.
     pub terminals: Option<OpenTerminals>,
+    /// The turn's own tool calls it left open: the root is busy until each ends, and its saved
+    /// call is given its final status then.
+    pub open_calls: OpenCalls,
     /// The turn's place among the live tasks, given up once the lease names the phase.
     pub turn_registration: Option<Arc<LiveRegistration>>,
 }
@@ -209,6 +213,9 @@ struct Phase {
     questions: TurnQuestions,
     terminals: Option<OpenTerminals>,
     watch: RootWatch,
+    /// The tool calls the turn left open: their updates are the turn's calls going on, never a
+    /// cycle of the agent's own, and the saved call is given its final status.
+    turn_calls: HashSet<String>,
     cycles: Cycles,
     /// The harness process the phase runs in, recorded with how it ended.
     process: Option<HarnessProcess>,
@@ -228,6 +235,9 @@ struct Phase {
     /// When a phase making way (preempted by a suspend or a delete, or asked to give the session up
     /// while it stops its subagents) leaves, its subagents idle or not.
     make_way_by: Option<Instant>,
+    /// Asked to stop while no subagent was at work: nothing it would wait for (a subagent winding
+    /// down, the cycle that reports it) will come, so it ends at once, stopped.
+    nothing_to_wait_for: bool,
 }
 
 /// How long a phase asked to give the session up lets a cycle of the agent's own under way close
@@ -261,6 +271,7 @@ impl BackgroundPhase {
             launch,
             questions,
             terminals,
+            open_calls,
             turn_registration,
         } = self;
         // Work this replica does with no request open for it: counted as one in the server's load
@@ -276,6 +287,9 @@ impl BackgroundPhase {
             requests,
             cancel_asked,
         } = claim;
+        let turn_calls = open_calls.ids().map(str::to_owned).collect();
+        let mut watch = RootWatch::new(entry.rule, Instant::now());
+        watch.adopt_open_calls(open_calls);
         let mut phase = Phase {
             cycles: Cycles::new(Some(task_id.clone())),
             task_id,
@@ -294,7 +308,8 @@ impl BackgroundPhase {
             snapshot: Snapshot::of(launch),
             questions,
             terminals,
-            watch: RootWatch::new(entry.rule, Instant::now()),
+            watch,
+            turn_calls,
             process: entry.process,
             approvals: entry.approvals,
             turn_cancel: entry.turn_cancel,
@@ -303,6 +318,7 @@ impl BackgroundPhase {
             stopping: false,
             yield_by: None,
             make_way_by: None,
+            nothing_to_wait_for: false,
         };
         tracing::info!(session_id = %phase.lease.session_id, task_id = %phase.task_id, "background: the turn's subagents work on; listening");
         if cancel_asked {
@@ -400,8 +416,12 @@ impl Phase {
         beat.tick().await; // the first tick fires immediately; the lease was just renewed
         self.note_work(started);
         loop {
-            // A person being asked is no idleness: the idle cap counts from when nobody is.
-            let asked = self.someone_asked();
+            if self.nothing_to_wait_for {
+                return PhaseEnd::Stopped;
+            }
+            // A person being asked is no idleness, nor is a background task still running: the
+            // idle cap counts from when neither is.
+            let asked = self.someone_asked() || self.tasks_hold();
             if asked {
                 last_frame = Instant::now();
             }
@@ -489,6 +509,8 @@ impl Phase {
                 self.stop();
                 if handing_over {
                     self.make_way();
+                } else if self.at_work().is_empty() {
+                    self.nothing_to_wait_for = true;
                 }
             }
             (EndRequest::Preempt, true) => {
@@ -543,9 +565,21 @@ impl Phase {
                 .is_some_and(CarriedSubagents::any_asking)
     }
 
-    /// Tell the root's watch who works and whether the root waits for a person.
+    /// Whether a background task (the turn's own or a carried one) runs and holds the phase open:
+    /// never once the phase was asked to stop, which stops its subagents, not the agent's tasks.
+    fn tasks_hold(&self) -> bool {
+        let running = self.subagents.tasks_running()
+            || self
+                .carried
+                .as_ref()
+                .is_some_and(CarriedSubagents::tasks_running);
+        running && !self.stopping
+    }
+
+    /// Tell the root's watch who works (a running background task counts as a subagent at work)
+    /// and whether the root waits for a person.
     fn note_work(&mut self, now: Instant) {
-        let at_work = !self.at_work().is_empty();
+        let at_work = !self.at_work().is_empty() || self.tasks_hold();
         self.watch.note_subagents(at_work, now);
         self.watch
             .note_root_asking(self.questions.is_waiting_on(&self.root.0));
@@ -561,7 +595,50 @@ impl Phase {
                     update,
                 });
             }
+            SessionEvent::AsyncTask(task) => {
+                let parent = (task.session_id != self.root).then(|| task.session_id.0.to_string());
+                let changed = match self
+                    .carried
+                    .as_mut()
+                    .filter(|carried| carried.is_task_news(&task.update))
+                {
+                    Some(carried) => carried.observe_task(&task.update),
+                    None => self.subagents.observe_task(parent.as_deref(), &task.update),
+                };
+                if changed {
+                    self.snapshot.changed();
+                }
+                let _ = self.out_tx.send(CodingTurnEvent::Task {
+                    parent,
+                    update: task.update,
+                });
+            }
             SessionEvent::Root(event) => self.observe_root(event).await,
+        }
+    }
+
+    /// A tool call the turn left open ended, as `update` says: its saved call gets the status.
+    fn note_call_end(&mut self, update: &SessionUpdate) {
+        let SessionUpdate::ToolCallUpdate(change) = update else {
+            return;
+        };
+        let status = match change.fields.status {
+            Some(ToolCallStatus::Completed) => CodingAgentToolCallStatus::Succeeded,
+            Some(ToolCallStatus::Failed) => CodingAgentToolCallStatus::Failed,
+            _ => return,
+        };
+        if self.turn_calls.contains(change.tool_call_id.0.as_ref()) {
+            self.snapshot.call_ended(&change.tool_call_id.0, status);
+        }
+    }
+
+    /// Whether `update` is of a tool call the turn left open.
+    fn of_a_turn_call(&self, update: &SessionUpdate) -> bool {
+        match update {
+            SessionUpdate::ToolCallUpdate(change) => {
+                self.turn_calls.contains(change.tool_call_id.0.as_ref())
+            }
+            _ => false,
         }
     }
 
@@ -585,9 +662,14 @@ impl Phase {
     /// activity is (the update that opens a cycle marked so) and saved as messages of their own.
     async fn observe_root(&mut self, event: TurnEvent) {
         let mut opened = None;
+        let mut turn_call = false;
         if let TurnEvent::Update(update) = &event {
             self.fold_news(None, update);
-            opened = self.cycles.observe(update);
+            self.note_call_end(update);
+            turn_call = self.of_a_turn_call(update);
+            if !turn_call {
+                opened = self.cycles.observe(update);
+            }
             match self.watch.root(update, Instant::now()) {
                 RootNews::CycleClosed(origin) => {
                     self.save_cycle(CycleOrigin::Harness(origin)).await;
@@ -601,6 +683,12 @@ impl Phase {
             crate::coding::commands::record(&self.db, &self.lease, &listed).await;
         }
         let out = match (opened, event) {
+            (_, TurnEvent::Update(update)) if turn_call => match *update {
+                SessionUpdate::ToolCallUpdate(change) => {
+                    CodingTurnEvent::TurnCall(Box::new(change))
+                }
+                other => CodingTurnEvent::Turn(TurnEvent::Update(Box::new(other))),
+            },
             (Some(cycle), TurnEvent::Update(update)) => {
                 CodingTurnEvent::CycleOpened { cycle, update }
             }
@@ -676,6 +764,8 @@ impl Phase {
     /// idle, and records that it was stopped.
     fn stop(&mut self) {
         self.stopping = true;
+        // What the turn left open (a Codex command) holds a stopped phase no more than its tasks do.
+        self.watch.forget_calls(&self.turn_calls);
         for subagent in self.at_work() {
             self.cancel(&subagent);
         }

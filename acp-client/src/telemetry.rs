@@ -32,6 +32,8 @@ use nasiko_types::{
     coding_agent_session_id,
 };
 
+use crate::skill::{SKILL_KIND, skill_loaded};
+
 /// Failure building a telemetry event.
 #[derive(Debug, thiserror::Error)]
 pub enum TelemetryError {
@@ -72,6 +74,9 @@ struct ToolAcc {
     output: Option<serde_json::Value>,
     started_at: DateTime<Utc>,
     ended_at: Option<DateTime<Utc>>,
+    /// The skill the call loads, once a frame named it ([`skill_loaded`]): the call is kept under
+    /// that name, of kind `skill`.
+    skill: Option<String>,
 }
 
 impl TurnTelemetry {
@@ -125,10 +130,14 @@ impl TurnTelemetry {
         let name = tc.name.clone().unwrap_or_else(|| tc.title.clone());
         let status = map_status(tc.status);
         let ended = is_terminal(status).then_some(at);
+        let skill = skill_loaded(tc.meta.as_ref(), tc.name.as_deref(), tc.raw_input.as_ref());
         match self.tool_index.get(&id).copied() {
             Some(idx) => {
                 let t = &mut self.tools[idx];
                 t.name = name;
+                if skill.is_some() {
+                    t.skill = skill;
+                }
                 t.kind = kind_str(tc.kind).to_owned();
                 t.status = status;
                 if tc.raw_input.is_some() {
@@ -152,6 +161,7 @@ impl TurnTelemetry {
                     output: tc.raw_output.clone(),
                     started_at: at,
                     ended_at: ended,
+                    skill,
                 });
             }
         }
@@ -180,6 +190,7 @@ impl TurnTelemetry {
                     output: f.raw_output.clone(),
                     started_at: at,
                     ended_at: None,
+                    skill: None,
                 });
                 self.tools.len() - 1
             }
@@ -202,6 +213,13 @@ impl TurnTelemetry {
         }
         if f.raw_output.is_some() {
             t.output = f.raw_output.clone();
+        }
+        if let Some(skill) = skill_loaded(
+            tcu.meta.as_ref(),
+            f.name.as_deref().or(Some(t.name.as_str())),
+            t.arguments.as_ref(),
+        ) {
+            t.skill = Some(skill);
         }
     }
 
@@ -226,8 +244,12 @@ impl TurnTelemetry {
             .iter()
             .map(|t| CodingAgentToolCall {
                 id: t.id.clone(),
-                name: t.name.clone(),
-                kind: t.kind.clone(),
+                name: t.skill.clone().unwrap_or_else(|| t.name.clone()),
+                kind: if t.skill.is_some() {
+                    SKILL_KIND.to_owned()
+                } else {
+                    t.kind.clone()
+                },
                 // No LLM call to attribute to (llm_calls is empty), so tools are
                 // associated at turn granularity and carry no model_call_id.
                 model_call_id: None,

@@ -13,6 +13,11 @@ export const agentCopy = {
    */
   agentMap: {
     agents: (n: number) => `${n} ${n === 1 ? 'agent' : 'agents'}`,
+    /** Commands an agent left running in the background (Claude Code's background shells, Codex's terminals). */
+    commands: (n: number) => `${n} ${n === 1 ? 'command' : 'commands'}`,
+    commandsTitle: 'Background commands',
+    /** A background command's name when it has neither name nor description. */
+    command: 'Background command',
     running: (n: number) => `${n} running`,
     asking: (n: number) => `${n} ${n === 1 ? 'needs' : 'need'} approval`,
     /** The chip's name: what it says, and what it opens. */
@@ -20,9 +25,6 @@ export const agentCopy = {
     title: 'Agents',
     /** The anchored map's own close button (the phone sheet has its own). */
     close: 'Close the agent map',
-    /** The overlay an agent opens in, to and from the whole window. */
-    fullScreen: 'Full screen',
-    exitFullScreen: 'Exit full screen',
     description: 'The subagents this session started, and what each did.',
     /** An entry's turn, when several turns started agents. */
     fromTurn: (label: string) => `From “${label}”`,

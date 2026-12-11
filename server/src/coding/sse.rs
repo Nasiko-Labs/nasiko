@@ -183,6 +183,18 @@ pub fn frames_seeded(
                     pool.push(stream.take_work());
                     lookups.push(stream.take_lookups());
                 }
+                // A tool call the turn that launched this background phase left open, going on.
+                CodingTurnEvent::TurnCall(change) => {
+                    if let Some(e) = stream.turn_call_update(&change) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                }
+                // A background task the agent left running, or its end: the task as it stands.
+                CodingTurnEvent::Task { parent, update } => {
+                    if let Some(e) = stream.task(parent.as_deref(), &update) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                }
                 // The agent ended the turn itself as cancelled (Codex's only "no" to a permission
                 // request aborts its whole turn): the turn is recorded as canceled, so the stream
                 // ends as a stop by the caller does, not as a completed turn.
@@ -992,6 +1004,60 @@ mod tests {
         );
     }
 
+    /// A turn's stream starts knowing the tasks earlier replies left alive, so their end streams as
+    /// a `task` event; and on a phase's stream, a call its turn left open goes on marked as that
+    /// turn's call.
+    #[test]
+    fn a_carried_tasks_end_streams_and_a_turns_open_call_goes_on_marked_as_its_own() {
+        let seed = StreamSeed {
+            tasks: vec![super::super::tasks::KeptTask {
+                id: "call_build".into(),
+                kind: "shell".into(),
+                name: "cargo build".into(),
+                description: None,
+                state: "running".into(),
+                tool_call_id: Some("call_build".into()),
+                parent_id: None,
+                started_at: chrono::Utc::now(),
+                ended_at: None,
+            }],
+            ..StreamSeed::default()
+        };
+        let ended: agent_client_protocol::v1::schema::ToolCallUpdate =
+            serde_json::from_value(serde_json::json!({
+                "toolCallId": "call_build", "status": "completed"
+            }))
+            .unwrap();
+        let frames = run_seeded(
+            vec![
+                CodingTurnEvent::Task {
+                    parent: None,
+                    update: nasiko_acp_client::AsyncTaskUpdate::State {
+                        id: "call_build".into(),
+                        state: "completed".into(),
+                        tool_call_id: None,
+                    },
+                },
+                CodingTurnEvent::TurnCall(Box::new(ended)),
+                CodingTurnEvent::BackgroundEnded {
+                    reason: super::super::turn::BackgroundEnd::Done,
+                },
+            ],
+            None,
+            seed,
+        );
+        let data: Vec<&serde_json::Value> = frames.iter().filter_map(|f| tagged(f).1).collect();
+        let task = data.iter().find(|e| e["event"] == "task").expect("its end");
+        assert_eq!(task["state"], "completed");
+        assert_eq!(task["name"], "cargo build", "{task}");
+        let call = data
+            .iter()
+            .find(|e| e["event"] == "tool")
+            .expect("the call");
+        assert_eq!(call["turn_call"], true, "{call}");
+        assert_eq!(call["status"], "completed");
+    }
+
     /// A stream seeded from the turn before it goes on from what the turn said: a subagent's
     /// upsert keeps when it started, what it is and the calls it made; its calls, and the call a
     /// card carried over was asked for, stay its own when they settle; the events are numbered on.
@@ -1019,6 +1085,7 @@ mod tests {
             }],
             tool_owners: vec![("child:call-9".into(), "child".into())],
             last_seq: 7,
+            tasks: Vec::new(),
         };
         let idle: SessionUpdate = serde_json::from_value(serde_json::json!({
             "sessionUpdate": "subagent_update", "sessionId": "child",

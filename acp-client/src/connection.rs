@@ -131,19 +131,35 @@ pub struct AcpConnectConfig {
     /// ([`TurnStream::recv_with_subagents`], [`AcpConnection::listen`]). Off (the default),
     /// nothing is offered and a turn reads its own session's updates alone.
     pub subagents: bool,
+    /// Declare the AIR extension's `asyncTasks` capability at `initialize`
+    /// (`_meta.jetbrains.air.capabilities`), with which Claude Code's and Codex's adapters report
+    /// the work they leave running past a reply (background shells, monitors, terminals) as
+    /// `async_task_*` session updates. Off (the default), nothing is declared.
+    pub async_tasks: bool,
 }
+
+/// The AIR extension version the `asyncTasks` declaration names.
+const AIR_EXTENSION_VERSION: u64 = 1;
 
 impl AcpConnectConfig {
     /// The capabilities offered to the agent at `initialize`.
     fn client_capabilities(&self) -> ClientCapabilities {
-        let offered = self
+        let mut offered = self
             .client_offer
             .capabilities(self.client_methods.is_some());
         if self.subagents {
-            offered.subagents(SubagentCapabilities::new())
-        } else {
-            offered
+            offered = offered.subagents(SubagentCapabilities::new());
         }
+        if self.async_tasks {
+            offered.meta.get_or_insert_with(Default::default).insert(
+                "jetbrains".to_owned(),
+                serde_json::json!({ "air": {
+                    "version": AIR_EXTENSION_VERSION,
+                    "capabilities": ["asyncTasks"],
+                } }),
+            );
+        }
+        offered
     }
 
     /// Which sessions' updates a reader of the connection reads.
@@ -167,9 +183,42 @@ impl Default for AcpConnectConfig {
             client_offer: ClientOffer::default(),
             client_methods: None,
             subagents: false,
+            async_tasks: false,
         }
     }
 }
+
+/// Claim `dispatch` when it is a `session/update` carrying one of the `asyncTasks` extension's
+/// updates and the connection declared the extension (`inbox`): queue what it says (a progress
+/// report says nothing read here) and keep it from the typed handlers, which cannot parse it. Any
+/// other message goes on to them.
+fn claim_task_update(
+    inbox: Option<&Inbox>,
+    dispatch: agent_client_protocol::v1::Dispatch,
+) -> agent_client_protocol::Handled<agent_client_protocol::v1::Dispatch> {
+    let pass = |message| agent_client_protocol::Handled::No {
+        message,
+        retry: false,
+    };
+    let Some(inbox) = inbox else {
+        return pass(dispatch);
+    };
+    let agent_client_protocol::Dispatch::Notification(message) = &dispatch else {
+        return pass(dispatch);
+    };
+    let is_task = message.method == SESSION_UPDATE_METHOD
+        && crate::async_tasks::is_async_task_update(&message.params["update"]);
+    if !is_task {
+        return pass(dispatch);
+    }
+    if let Some(task) = crate::async_tasks::notification_of(&message.params) {
+        inbox.push_task(task);
+    }
+    agent_client_protocol::Handled::Yes
+}
+
+/// The method of the agent's streamed session notifications.
+const SESSION_UPDATE_METHOD: &str = "session/update";
 
 /// Registers the handler for one of the agent's file or terminal requests on `$builder`: it hands
 /// the request to `$methods`, on a task of its own, or answers "method not found" without one.
@@ -280,6 +329,7 @@ impl AcpConnection {
         // command loop marks answers in it, and the task closes it as it ends.
         let inbox = Arc::new(Inbox::new(config.session_tree()));
         let notification_inbox = inbox.clone();
+        let task_updates = config.async_tasks.then(|| inbox.clone());
         let permission_inbox = inbox.clone();
         let task_inbox = inbox.clone();
         // One tracker, three owners: the notification handler (which observes updates), the
@@ -372,6 +422,14 @@ impl AcpConnection {
                 release_terminal
             );
             let result = builder
+                // Ahead of the typed `session/update` handler, whose parse cannot read the
+                // `asyncTasks` extension's updates and would drop them: claim those, pass the rest.
+                .on_receive_dispatch(
+                    async move |dispatch: agent_client_protocol::v1::Dispatch, _cx| {
+                        Ok(claim_task_update(task_updates.as_deref(), dispatch))
+                    },
+                    agent_client_protocol::on_receive_dispatch!(),
+                )
                 .on_receive_notification(
                     async move |notification: SessionNotification, _cx| {
                         // Track mode changes here, as they arrive: `modes` answers between turns,
@@ -1238,6 +1296,27 @@ mod tests {
         };
         let caps = serde_json::to_value(config.client_capabilities()).unwrap();
         assert_eq!(caps["subagents"], serde_json::json!({}), "{caps}");
+    }
+
+    #[test]
+    fn async_tasks_are_declared_only_when_asked_for_beside_codexs_meta() {
+        let caps = serde_json::to_value(AcpConnectConfig::default().client_capabilities()).unwrap();
+        assert!(caps.get("_meta").is_none(), "{caps}");
+        let config = AcpConnectConfig {
+            async_tasks: true,
+            client_offer: ClientOffer {
+                terminal_output_meta: true,
+                ..ClientOffer::default()
+            },
+            ..AcpConnectConfig::default()
+        };
+        let caps = serde_json::to_value(config.client_capabilities()).unwrap();
+        assert_eq!(
+            caps["_meta"]["jetbrains"]["air"],
+            serde_json::json!({ "version": 1, "capabilities": ["asyncTasks"] }),
+            "{caps}"
+        );
+        assert_eq!(caps["_meta"]["terminal_output"], true, "{caps}");
     }
 
     #[test]

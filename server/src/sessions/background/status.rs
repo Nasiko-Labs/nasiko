@@ -1,5 +1,6 @@
 //! What a session's record says of its background work: the phase running now with its subagents
-//! (`GET /api/sessions/{id}`'s `background`), and how one subagent was last recorded
+//! and background tasks (`GET /api/sessions/{id}`'s `background`), and how one subagent was last
+//! recorded
 //! (`POST /api/sessions/{id}/subagents/{subagent_id}/stop`). Read from the `bg:` lease and the
 //! subagents the replies keep (`coding_agent.subagents`, rewritten as the phase goes).
 
@@ -12,12 +13,14 @@ use super::{is_background, task_of_turn_id};
 use crate::sessions::model::SessionRow;
 
 /// The background phase running on a session: its A2A task, since when (its launching reply was
-/// saved; `None` until it is), and its subagents as that reply last kept them.
+/// saved; `None` until it is), and its subagents and background tasks as that reply last kept them
+/// (`coding::tasks`).
 #[derive(Debug, Serialize)]
 pub(crate) struct RunningPhase {
     pub task_id: String,
     pub since: Option<DateTime<Utc>>,
     pub subagents: Vec<PhaseSubagent>,
+    pub tasks: Vec<crate::coding::tasks::KeptTask>,
 }
 
 /// One subagent of a running phase, as its launching reply keeps it: its `role` is named
@@ -36,9 +39,14 @@ pub(crate) struct PhaseSubagent {
     ended_at: Option<String>,
 }
 
-/// A launching reply's row: when it was saved, its subagents as kept, and whether it records an
-/// end.
-type LaunchRow = (DateTime<Utc>, Option<sqlx::types::Json<Vec<Value>>>, bool);
+/// A launching reply's row: when it was saved, its subagents and its tasks as kept, and whether it
+/// records an end.
+type LaunchRow = (
+    DateTime<Utc>,
+    Option<sqlx::types::Json<Vec<Value>>>,
+    Option<sqlx::types::Json<Vec<Value>>>,
+    bool,
+);
 
 /// The background phase holding `row`'s session now, or waiting to be taken up again (given up
 /// without an end by a replica that stopped or died, the session still named for it: `recovery`);
@@ -53,6 +61,7 @@ pub(crate) async fn running_phase(
     };
     let launch: Option<LaunchRow> = sqlx::query_as(
         "SELECT timestamp, metadata #> '{coding_agent,subagents}', \
+                metadata #> '{coding_agent,tasks}', \
                 metadata #> '{coding_agent,background_ended}' IS NOT NULL \
          FROM chat_messages \
          WHERE session_id = $1 AND role = 'assistant' \
@@ -63,18 +72,23 @@ pub(crate) async fn running_phase(
     .bind(task_id)
     .fetch_optional(db)
     .await?;
-    let waits = launch.as_ref().is_some_and(|(_, _, ended)| !ended);
+    let waits = launch.as_ref().is_some_and(|(_, _, _, ended)| !ended);
     if held.is_none() && !waits {
         return Ok(None);
     }
-    let (since, kept) = match launch {
-        Some((saved_at, kept, _)) => (Some(saved_at), kept.map(|kept| kept.0).unwrap_or_default()),
-        None => (None, Vec::new()),
+    let (since, kept, tasks) = match launch {
+        Some((saved_at, kept, tasks, _)) => (
+            Some(saved_at),
+            kept.map(|kept| kept.0).unwrap_or_default(),
+            tasks.map(|tasks| tasks.0).unwrap_or_default(),
+        ),
+        None => (None, Vec::new(), Vec::new()),
     };
     Ok(Some(RunningPhase {
         task_id: task_id.to_owned(),
         since,
         subagents: kept.into_iter().filter_map(read_kept).collect(),
+        tasks: crate::coding::tasks::read_stored(&tasks),
     }))
 }
 

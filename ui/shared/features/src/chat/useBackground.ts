@@ -278,14 +278,16 @@ export function newsByTurn(
           : null,
       }
     })
-  // Whose each subagent is, in the order the session saw them.
+  // Whose each subagent is, in the order the session saw them; and each background command (the same rule).
   const owner = new Map<string, string>()
+  const taskOwner = new Map<string, string>()
   const claim = (s: CodingState, key: string) => {
     for (const id of s.subagentOrder) {
       if (owner.has(id)) continue
       const parent = subagentOf(s, id)?.parentId
       owner.set(id, (parent ? owner.get(parent) : undefined) ?? key)
     }
+    for (const id of s.taskOrder) if (!taskOwner.has(id)) taskOwner.set(id, key)
   }
   for (const w of words) {
     if (w.own) claim(w.own.coding, w.turn.key)
@@ -295,11 +297,12 @@ export function newsByTurn(
   words.forEach((w, i) => {
     const key = w.turn.key
     const mineOnly = (id: string) => owner.get(id) === key
+    const myTask = (id: string) => taskOwner.get(id) === key
     const hide = (w.own?.coding.subagentOrder ?? []).filter((id) => !mineOnly(id))
     let overlay: CodingState | null = null
     let live = false
     const lay = (word: Word | null) => {
-      const picked = word && pickSubagents(word.coding, mineOnly)
+      const picked = word && pickSubagents(word.coding, mineOnly, myTask)
       if (!picked) return
       overlay = overlay ? overlaySubagents(overlay, picked) : picked
       live ||= word.live

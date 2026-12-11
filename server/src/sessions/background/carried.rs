@@ -13,6 +13,10 @@
 //!   terminals, as any working subagent's. One that reports nothing counts until it is idle or a
 //!   cap ends the phase.
 //!
+//! Their background tasks (`coding_agent.tasks`, `coding::tasks`) are carried the same way: a
+//! reply that last recorded one running is carried, the task's news goes to that reply, and it
+//! counts as work.
+//!
 //! A subagent lives in the harness process it was started in: a launching reply records that
 //! process (`coding_agent.process`, `sessions::process`), and its subagents are carried only to a
 //! connection that reaches that same process. Those recorded at work under any other (the sandbox
@@ -27,13 +31,15 @@ use serde_json::Value;
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use super::snapshot::rewrite_subagents;
+use super::snapshot::{Work, rewrite_subagents};
 use crate::coding::lifecycle::TurnLease;
 use crate::coding::subagents::{
     KnownSubagent, MAX_KEPT_TOOL_CALLS, SubagentRecorder, TurnSubagents,
 };
+use crate::coding::tasks::{self, KeptTask, TaskLog, read_stored};
 use crate::coding::turn::subagents_metadata;
 use crate::sessions::process::HarnessProcess;
+use nasiko_acp_client::AsyncTaskUpdate;
 
 /// How many of a session's launching replies a new connection looks back over.
 const LOOK_BACK: i64 = 20;
@@ -60,6 +66,8 @@ pub(crate) struct CarriedSubagents {
     /// Folds their news as a turn folds its own. Seeded with what each reply stored of each of its
     /// subagents, so the news is told from what was already known.
     news: SubagentRecorder,
+    /// Their background tasks, seeded with what each reply stored of them.
+    tasks: TaskLog,
 }
 
 /// One launching reply, as last written.
@@ -68,10 +76,17 @@ struct CarriedReply {
     task_id: Option<String>,
     /// Its `coding_agent.subagents`.
     stored: Vec<Value>,
+    /// Its `coding_agent.tasks`.
+    stored_tasks: Vec<Value>,
 }
 
-/// A launching reply's row: its id, the phase it launched, and its subagents as stored.
-type LaunchRow = (Uuid, Option<String>, Option<sqlx::types::Json<Vec<Value>>>);
+/// A launching reply's row: its id, the phase it launched, its subagents and its tasks as stored.
+type LaunchRow = (
+    Uuid,
+    Option<String>,
+    Option<sqlx::types::Json<Vec<Value>>>,
+    Option<sqlx::types::Json<Vec<Value>>>,
+);
 
 impl CarriedSubagents {
     /// The subagents the session's launching replies (newest first) last recorded at work in the
@@ -83,7 +98,7 @@ impl CarriedSubagents {
     ) -> sqlx::Result<Option<Self>> {
         let rows: Vec<LaunchRow> = sqlx::query_as(&format!(
             "SELECT m.id, m.metadata #>> '{{coding_agent,background_task_id}}', \
-                    m.metadata #> '{{coding_agent,subagents}}' \
+                    m.metadata #> '{{coding_agent,subagents}}', m.metadata #> '{{coding_agent,tasks}}' \
              FROM chat_messages m \
              WHERE m.session_id = $1 AND m.role = 'assistant' \
                AND m.metadata #> '{{coding_agent,background_task_id}}' IS NOT NULL \
@@ -98,10 +113,11 @@ impl CarriedSubagents {
         .await?;
         let replies = rows
             .into_iter()
-            .map(|(message_id, task_id, subagents)| CarriedReply {
+            .map(|(message_id, task_id, subagents, tasks)| CarriedReply {
                 message_id,
                 task_id,
                 stored: subagents.map(|kept| kept.0).unwrap_or_default(),
+                stored_tasks: tasks.map(|kept| kept.0).unwrap_or_default(),
             })
             .collect();
         Ok(Self::of(process.clone(), replies))
@@ -121,6 +137,7 @@ impl CarriedSubagents {
                 message_id: Uuid::nil(),
                 task_id: Some("bg-earlier".into()),
                 stored: subagents,
+                stored_tasks: Vec::new(),
             }],
         )
     }
@@ -133,12 +150,19 @@ impl CarriedSubagents {
                 news.observe(None, &known);
             }
         }
+        let stored_tasks: Vec<Value> = replies
+            .iter()
+            .flat_map(|reply| reply.stored_tasks.iter().cloned())
+            .collect();
         let carried = Self {
             process,
+            tasks: TaskLog::seeded(read_stored(&stored_tasks)),
             replies,
             news,
         };
-        (!carried.may_still_run().is_empty()).then_some(carried)
+        // A paused task is no work, but it is alive: its news still goes to its reply.
+        let works = !carried.may_still_run().is_empty() || carried.tasks.any_alive();
+        works.then_some(carried)
     }
 
     /// The harness process they run in.
@@ -196,6 +220,29 @@ impl CarriedSubagents {
         self.news.observe(transcript, update)
     }
 
+    /// Whether a background task `update` is news of one of their tasks.
+    pub(crate) fn is_task_news(&self, update: &AsyncTaskUpdate) -> bool {
+        let (AsyncTaskUpdate::Spawned { id, .. } | AsyncTaskUpdate::State { id, .. }) = update;
+        self.tasks.knows(id)
+    }
+
+    /// Fold news of one of their tasks. Whether what a reply keeps of it changed.
+    pub(crate) fn observe_task(&mut self, update: &AsyncTaskUpdate) -> bool {
+        self.tasks
+            .observe(None, update, chrono::Utc::now())
+            .is_some()
+    }
+
+    /// Whether one of their tasks still runs.
+    pub(crate) fn tasks_running(&self) -> bool {
+        self.tasks.any_running()
+    }
+
+    /// Their tasks as a later stream is told of them.
+    pub(crate) fn known_tasks(&self) -> Vec<KeptTask> {
+        self.tasks.kept()
+    }
+
     /// Those still at work.
     pub(crate) fn at_work(&self) -> HashSet<String> {
         self.news.at_work()
@@ -226,13 +273,24 @@ impl CarriedSubagents {
     pub(crate) async fn write(&mut self, db: &PgPool, lease: &TurnLease) {
         let news = subagents_metadata(self.news.snapshot(&HashMap::new()));
         let news = news.as_array().map(Vec::as_slice).unwrap_or_default();
+        let tasks = self.tasks.kept();
         for reply in &mut self.replies {
-            let Some(merged) = merge_news(&reply.stored, news) else {
+            let subagents = merge_news(&reply.stored, news);
+            let task_news = merge_task_news(&reply.stored_tasks, &tasks);
+            if subagents.is_none() && task_news.is_none() {
                 continue;
+            }
+            let merged = subagents.unwrap_or_else(|| reply.stored.clone());
+            let merged_tasks = task_news.unwrap_or_else(|| reply.stored_tasks.clone());
+            let work = Work {
+                subagents: &Value::Array(merged.clone()),
+                tasks: &Value::Array(merged_tasks.clone()),
             };
-            let merged_value = Value::Array(merged.clone());
-            match rewrite_subagents(db, lease, reply.message_id, &merged_value).await {
-                Ok(()) => reply.stored = merged,
+            match rewrite_subagents(db, lease, reply.message_id, work).await {
+                Ok(()) => {
+                    reply.stored = merged;
+                    reply.stored_tasks = merged_tasks;
+                }
                 Err(e) => {
                     tracing::warn!(message_id = %reply.message_id, error = %e, "background: a carried subagent's news was not saved");
                 }
@@ -282,14 +340,20 @@ fn with_news(mut kept: KnownSubagent, fresh: &KnownSubagent) -> KnownSubagent {
     kept
 }
 
-/// The SQL test of a launching reply (`m`) that last recorded a subagent at work.
-pub(super) const AT_WORK: &str = "jsonb_path_exists(m.metadata, \
-    '$.coding_agent.subagents[*] ? (@.state == \"running\" || @.state == \"requires_action\")')";
+/// The SQL test of a launching reply (`m`) that last recorded work: a subagent at work, or a
+/// background task alive (`running`, or `paused`: no work, but its process is there, so it is
+/// carried, holds off what would restart the harness, and is written lost with it).
+pub(super) const AT_WORK: &str = "(jsonb_path_exists(m.metadata, \
+    '$.coding_agent.subagents[*] ? (@.state == \"running\" || @.state == \"requires_action\")') \
+    OR jsonb_path_exists(m.metadata, \
+    '$.coding_agent.tasks[*] ? (@.state == \"running\" || @.state == \"paused\")'))";
 
-/// A launching reply recorded at work: its id, the harness process it ran under, its subagents.
+/// A launching reply recorded at work: its id, the harness process it ran under, its subagents and
+/// its tasks.
 type AtWorkRow = (
     Uuid,
     Option<sqlx::types::Json<HarnessProcess>>,
+    Option<sqlx::types::Json<Vec<Value>>>,
     Option<sqlx::types::Json<Vec<Value>>>,
 );
 
@@ -301,7 +365,7 @@ pub(crate) async fn write_lost(db: &PgPool, lease: &TurnLease, reached: Option<&
     let session_id = &lease.session_id;
     let rows: sqlx::Result<Vec<AtWorkRow>> = sqlx::query_as(&format!(
         "SELECT m.id, m.metadata #> '{{coding_agent,process}}', \
-                m.metadata #> '{{coding_agent,subagents}}' \
+                m.metadata #> '{{coding_agent,subagents}}', m.metadata #> '{{coding_agent,tasks}}' \
          FROM chat_messages m \
          WHERE m.session_id = $1 AND m.role = 'assistant' \
            AND m.metadata #> '{{coding_agent,background_task_id}}' IS NOT NULL AND {AT_WORK}"
@@ -317,14 +381,18 @@ pub(crate) async fn write_lost(db: &PgPool, lease: &TurnLease, reached: Option<&
         }
     };
     let ended_at = chrono::Utc::now();
-    for (message_id, process, subagents) in rows {
+    for (message_id, process, subagents, tasks) in rows {
         if reached.is_some() && process.as_ref().map(|p| &p.0) == reached {
             continue;
         }
         let stored = subagents.map(|kept| kept.0).unwrap_or_default();
-        let lost = Value::Array(mark_lost(&stored, ended_at));
+        let stored_tasks = tasks.map(|kept| kept.0).unwrap_or_default();
+        let work = Work {
+            subagents: &Value::Array(mark_lost(&stored, ended_at)),
+            tasks: &Value::Array(tasks::mark_lost(&stored_tasks, ended_at)),
+        };
         tracing::info!(%session_id, %message_id, "background: subagents of a harness process that is gone are written ended");
-        if let Err(e) = rewrite_subagents(db, lease, message_id, &lost).await {
+        if let Err(e) = rewrite_subagents(db, lease, message_id, work).await {
             tracing::warn!(%message_id, error = %e, "background: lost subagents were not written ended");
         }
     }
@@ -369,6 +437,18 @@ fn stored_announcement(subagent: &Value) -> Option<SessionUpdate> {
         announced["state"] = work;
     }
     serde_json::from_value(announced).ok()
+}
+
+/// `stored` tasks with what `news` says of each it last recorded running. `None` when that changes
+/// nothing.
+fn merge_task_news(stored: &[Value], news: &[KeptTask]) -> Option<Vec<Value>> {
+    let mut merged = stored.to_vec();
+    for kept in merged.iter_mut().filter(|kept| tasks::stored_alive(kept)) {
+        if let Some(fresh) = news.iter().find(|fresh| kept["id"] == fresh.id.as_str()) {
+            *kept = serde_json::json!(fresh);
+        }
+    }
+    (merged != stored).then_some(merged)
 }
 
 /// `stored` with `news` folded into each subagent it last recorded at work: the fields the news
@@ -437,6 +517,7 @@ mod tests {
             message_id: Uuid::nil(),
             task_id: Some("bg-1".into()),
             stored: subagents,
+            stored_tasks: Vec::new(),
         }
     }
 

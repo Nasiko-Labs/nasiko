@@ -17,10 +17,12 @@
 import {
   codingNow,
   emptyCoding,
+  laterTask,
   type ArgsView,
   type CodingLogItem,
   type CodingNotice,
   type CodingState,
+  type CodingTask,
   type CodingTool,
   type Subagent,
 } from './codingEvents'
@@ -39,9 +41,13 @@ const TOOL_KINDS = [
   'search',
   'fetch',
   'think',
+  'skill',
   'other',
 ] as const
-/** What a call does, as the log names and draws it; an MCP tool and a kind this build doesn't know are `other`. */
+/**
+ * What a call does, as the log names and draws it; an MCP tool and a kind this build doesn't know are `other`. `skill`
+ * is a skill load, which the server names by its skill (`coding/events.rs` `skill_of`).
+ */
 export type ToolKind = (typeof TOOL_KINDS)[number]
 
 export function toolKind(tool: Pick<CodingTool, 'kind' | 'mcp'>): ToolKind {
@@ -99,6 +105,7 @@ const TITLE_VERBS: Record<ToolKind, readonly string[]> = {
   search: ['search', 'grep', 'find'],
   fetch: ['fetch', 'get', 'download'],
   think: ['think'],
+  skill: ['load'],
   other: ['call'],
 }
 
@@ -289,11 +296,17 @@ export function turnLog(
       case 'tool': {
         const tool = Object.hasOwn(s.tools, item.id) ? s.tools[item.id] : undefined
         if (!tool) return
-        if (!asking.has(tool.id) && !tool.delegation) {
+        // A skill load stands on its own line, never folded into a group's sentence.
+        const own = toolKind(tool) === 'skill'
+        if (!asking.has(tool.id) && !tool.delegation && !own) {
           run.push({ kind: 'tool', key: tool.id, tool })
           return
         }
         flush()
+        if (own && !asking.has(tool.id)) {
+          entries.push({ kind: 'tool', key: tool.id, tool })
+          return
+        }
         entries.push(
           asking.has(tool.id)
             ? { kind: 'approval', key: `approval-${tool.id}`, tool }
@@ -450,6 +463,25 @@ function savedSubagent(raw: unknown, messageId: string): Subagent | null {
   }
 }
 
+/**
+ * A background command as a reply keeps it (`coding_agent.tasks[]`, the `task` event's fields); `null` for one without
+ * an id, or Claude Code's own unprompted cycle (`turn`).
+ */
+export function savedTask(raw: unknown): CodingTask | null {
+  if (!isObject(raw) || typeof raw.id !== 'string' || !raw.id || raw.kind === 'turn') return null
+  return {
+    id: raw.id,
+    kind: savedText(raw.kind),
+    name: savedText(raw.name),
+    description: savedText(raw.description),
+    state: savedText(raw.state),
+    toolCallId: savedText(raw.tool_call_id),
+    parentId: typeof raw.parent_id === 'string' && raw.parent_id ? raw.parent_id : null,
+    startedAt: savedText(raw.started_at),
+    endedAt: savedText(raw.ended_at),
+  }
+}
+
 /** Something the reply is cut at: a call or a subagent the turn's own session started, at its place in the text. */
 interface Placed {
   at: number
@@ -466,7 +498,8 @@ interface Placed {
  * `reply_offset`, UTF-16 indexes, as a JS string's are), the reply is cut there, so its text, its calls and its
  * subagents come back in order; a call with no place of its own goes where the one before it went, a subagent with none
  * after the last call, and at one place a subagent goes before a call that started after it. A subagent started by
- * another goes in that one's log, after its calls (its log keeps no text, so nothing says where).
+ * another goes in that one's log, after its calls (its log keeps no text, so nothing says where). The background commands
+ * a reply keeps (`metadata.coding_agent.tasks`) come back too, a later reply's word on one laid over an earlier's.
  */
 export function savedCoding(replies: readonly ChatMessage[]): CodingState | null {
   const tools: Record<string, CodingTool> = {}
@@ -474,9 +507,20 @@ export function savedCoding(replies: readonly ChatMessage[]): CodingState | null
   const log: CodingLogItem[] = []
   const subagents: Record<string, Subagent> = {}
   const subagentOrder: string[] = []
+  const tasks: Record<string, CodingTask> = {}
+  const taskOrder: string[] = []
   for (const m of replies) {
     if (m.role !== 'assistant') continue
     const coding = codingAgentOf(m.metadata)
+    const kept: unknown[] = Array.isArray(coding?.tasks) ? coding.tasks : []
+    for (const raw of kept) {
+      const task = savedTask(raw)
+      if (!task) continue
+      const known = Object.hasOwn(tasks, task.id) ? tasks[task.id] : undefined
+      if (!known && taskOrder.length >= tuning.MAX_CODING_TASKS) continue
+      tasks[task.id] = laterTask(known, task)
+      if (!known) taskOrder.push(task.id)
+    }
     const calls: unknown[] = Array.isArray(coding?.tool_calls) ? coding.tool_calls : []
     const subs: unknown[] = Array.isArray(coding?.subagents) ? coding.subagents : []
     if (!calls.length && !subs.length) continue
@@ -545,8 +589,8 @@ export function savedCoding(replies: readonly ChatMessage[]): CodingState | null
     }
     text(content.length)
   }
-  return order.length || subagentOrder.length
-    ? { ...emptyCoding(), tools, order, log, subagents, subagentOrder }
+  return order.length || subagentOrder.length || taskOrder.length
+    ? { ...emptyCoding(), tools, order, log, subagents, subagentOrder, tasks, taskOrder }
     : null
 }
 

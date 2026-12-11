@@ -44,6 +44,7 @@ mod stream_workspace_tests;
 #[cfg(test)]
 mod subagent_stream_tests;
 pub mod subagents;
+pub mod tasks;
 pub mod turn;
 mod workspace_pool;
 

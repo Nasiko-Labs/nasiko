@@ -1249,7 +1249,7 @@ async fn read_with_subagents(turn: &mut TurnStream) -> Vec<Seen> {
             }
             SessionEvent::Root(TurnEvent::Finished(_)) => return read,
             SessionEvent::Root(TurnEvent::Failed(e)) => panic!("turn failed: {e:?}"),
-            SessionEvent::Root(_) => {}
+            SessionEvent::Root(_) | SessionEvent::AsyncTask(_) => {}
         }
     }
 }
@@ -1278,6 +1278,101 @@ async fn subagents_are_not_offered_by_default_and_a_childs_updates_are_dropped()
     );
     drop(conn);
     finish(agent).await;
+}
+
+/// A background task update as Claude Code's adapter sends it (`asyncTasks`).
+fn task_update(kind: &str, id: &str, extra: Value) -> Value {
+    let mut update = json!({ "sessionUpdate": kind, "asyncTaskId": id });
+    if let (Some(fields), Some(more)) = (update.as_object_mut(), extra.as_object()) {
+        fields.extend(more.clone());
+    }
+    update
+}
+
+/// What a turn reads, its task updates included, to its end.
+async fn read_with_tasks(turn: &mut TurnStream) -> Vec<String> {
+    let mut read = Vec::new();
+    loop {
+        match turn.recv_with_subagents().await.expect("a terminal event") {
+            SessionEvent::AsyncTask(task) => {
+                read.push(format!("{}: {:?}", task.session_id, task.update))
+            }
+            SessionEvent::Root(TurnEvent::Update(update)) => read.push(describe(&update)),
+            SessionEvent::Root(TurnEvent::Finished(_)) => return read,
+            SessionEvent::Root(TurnEvent::Failed(e)) => panic!("turn failed: {e:?}"),
+            SessionEvent::Root(_) | SessionEvent::Subagent { .. } => {}
+        }
+    }
+}
+
+#[tokio::test]
+async fn declared_task_updates_are_read_in_order_and_undeclared_ones_dropped() {
+    for declared in [true, false] {
+        let (transport, mut peer) = Channel::duplex();
+        let agent = tokio::spawn(async move {
+            let offered = handshake_reporting_offer(&mut peer).await;
+            assert_eq!(
+                offered["_meta"]["jetbrains"]["air"]["capabilities"],
+                if declared {
+                    json!(["asyncTasks"])
+                } else {
+                    Value::Null
+                },
+                "{offered}"
+            );
+            let prompt_id = expect_request(&mut peer, "session/prompt").await;
+            notify_update_on(&peer, "fake-session", announces("child"));
+            let spawned = json!({ "name": "Build", "taskType": "shell", "toolCallId": "call-1" });
+            notify_update_on(
+                &peer,
+                "fake-session",
+                task_update("async_task_spawned", "t1", spawned),
+            );
+            let progress = json!({ "outputFilePath": "/tmp/t1.output" });
+            notify_update_on(
+                &peer,
+                "fake-session",
+                task_update("async_task_progress", "t1", progress),
+            );
+            notify_update_on(&peer, "fake-session", says("between"));
+            let done = json!({ "state": "completed" });
+            notify_update_on(
+                &peer,
+                "child",
+                task_update("async_task_state_update", "t2", done),
+            );
+            end_turn(&peer, prompt_id);
+            while peer.rx.next().await.is_some() {}
+        });
+        let config = AcpConnectConfig {
+            subagents: true,
+            async_tasks: declared,
+            ..AcpConnectConfig::default()
+        };
+        let conn = AcpConnection::connect(transport, config)
+            .await
+            .expect("connect");
+        let sid = conn
+            .new_session(NewSessionParams::new("/workspace"))
+            .await
+            .expect("new_session")
+            .id;
+        let mut turn = conn.prompt(sid, "go").expect("prompt");
+        let read = read_with_tasks(&mut turn).await;
+        let expected: Vec<&str> = if declared {
+            vec![
+                "announces child",
+                r#"fake-session: Spawned { id: "t1", kind: "shell", name: "Build", description: None, tool_call_id: Some("call-1") }"#,
+                "between",
+                r#"child: State { id: "t2", state: "completed", tool_call_id: None }"#,
+            ]
+        } else {
+            vec!["announces child", "between"]
+        };
+        assert_eq!(read, expected);
+        drop(conn);
+        finish(agent).await;
+    }
 }
 
 #[tokio::test]
@@ -1447,7 +1542,7 @@ async fn past_the_tracked_limit_the_subagent_heard_of_least_recently_is_forgotte
             }
             SessionEvent::Root(TurnEvent::Finished(_)) => break,
             SessionEvent::Root(TurnEvent::Failed(e)) => panic!("turn failed: {e:?}"),
-            SessionEvent::Root(_) => {}
+            SessionEvent::Root(_) | SessionEvent::AsyncTask(_) => {}
         }
     }
     assert_eq!(
@@ -2222,6 +2317,7 @@ impl Heard {
             }
             SessionEvent::Root(TurnEvent::Failed(e)) => panic!("turn failed: {e:?}"),
             SessionEvent::Root(event) => return !event.is_terminal(),
+            SessionEvent::AsyncTask(_) => {}
         }
         true
     }
@@ -2497,6 +2593,7 @@ fn summary_of(event: &SessionEvent) -> String {
         SessionEvent::Subagent { session_id, update } => {
             format!("{session_id}: {}", summary(update))
         }
+        SessionEvent::AsyncTask(task) => format!("{}: task {:?}", task.session_id, task.update),
         SessionEvent::Root(TurnEvent::CommandsAvailable { commands }) => format!(
             "commands {}",
             commands

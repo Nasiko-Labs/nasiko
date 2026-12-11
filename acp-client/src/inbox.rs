@@ -44,6 +44,7 @@ use agent_client_protocol::v1::schema::{SessionId, SessionNotification, StopReas
 use tokio::sync::Notify;
 use tokio::sync::futures::Notified;
 
+use crate::async_tasks::AsyncTaskNotification;
 use crate::commands::{AgentCommand, commands_in};
 use crate::error::AcpError;
 use crate::replay::{LoadId, Replay};
@@ -73,6 +74,11 @@ pub(crate) enum Taken {
     /// read, or restates state a load restored: either way, not news of this reader's watch.
     Update {
         notification: Box<SessionNotification>,
+        held: bool,
+    },
+    /// A background task update of the reader's sessions, `held` as an update is.
+    Task {
+        task: Box<AsyncTaskNotification>,
         held: bool,
     },
     /// The root's latest command list among the held updates.
@@ -130,6 +136,13 @@ impl Inbox {
                 "acp: the agent's updates are piling up unread; is the connection's reader reading?"
             );
         }
+        self.changed.notify_waiters();
+    }
+
+    /// Add a background task update the agent sent, in its place among the updates. Never waits.
+    /// A task is no part of a load's replay: it is queued as it comes.
+    pub(crate) fn push_task(&self, task: AsyncTaskNotification) {
+        self.lock().queue.push_back(Inbound::Task(Box::new(task)));
         self.changed.notify_waiters();
     }
 
@@ -270,6 +283,8 @@ enum Inbound {
         notification: Box<SessionNotification>,
         restored: bool,
     },
+    /// A background task update (`async_tasks`).
+    Task(Box<AsyncTaskNotification>),
     /// The answer to the prompt of the turn `turn`.
     Answered {
         turn: ReaderId,
@@ -365,6 +380,15 @@ impl InboxState {
                     if let Some(update) = self.admit(&root, notification, backlog || restored) {
                         return Some(update);
                     }
+                }
+                Inbound::Task(task) => {
+                    if self.tree.belongs(&root, &task.session_id) {
+                        return Some(Taken::Task {
+                            task,
+                            held: backlog,
+                        });
+                    }
+                    tracing::debug!(session = %task.session_id, %root, "acp: dropped a task update of a session outside the reader's tree");
                 }
             }
         }
@@ -484,6 +508,12 @@ mod tests {
                     if held { "held " } else { "" },
                     notification.session_id,
                     describe(&notification)
+                )),
+                Taken::Task { task, held } => read.push(format!(
+                    "{}{}: task {:?}",
+                    if held { "held " } else { "" },
+                    task.session_id,
+                    task.update
                 )),
                 Taken::Commands(commands) => read.push(format!(
                     "commands {}",
@@ -681,6 +711,34 @@ mod tests {
         inbox.push_update(says("stranger", "lost"));
         let listener = inbox.attach(Role::Listener, root()).unwrap();
         assert_eq!(drain(&inbox, listener), ["held child: still working"]);
+    }
+
+    #[test]
+    fn a_task_update_keeps_its_place_and_a_strangers_is_dropped() {
+        use crate::async_tasks::{AsyncTaskNotification, AsyncTaskUpdate};
+        let task = |session: &str| AsyncTaskNotification {
+            session_id: SessionId::new(session),
+            update: AsyncTaskUpdate::State {
+                id: "t".into(),
+                state: "completed".into(),
+                tool_call_id: None,
+            },
+        };
+        let inbox = inbox();
+        inbox.push_update(says("root", "before"));
+        inbox.push_task(task("root"));
+        inbox.push_task(task("stranger"));
+        let listener = inbox.attach(Role::Listener, root()).unwrap();
+        inbox.push_task(task("root"));
+        let state = r#"State { id: "t", state: "completed", tool_call_id: None }"#;
+        assert_eq!(
+            drain(&inbox, listener),
+            [
+                "held root: before".to_owned(),
+                format!("held root: task {state}"),
+                format!("root: task {state}"),
+            ]
+        );
     }
 
     #[test]

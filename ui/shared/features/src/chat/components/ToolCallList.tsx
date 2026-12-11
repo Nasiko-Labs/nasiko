@@ -16,6 +16,7 @@ import {
   Pencil,
   Search,
   ShieldQuestion,
+  Sparkles,
   SquareTerminal,
   Trash2,
   Wrench,
@@ -61,6 +62,7 @@ const KIND_ICON: Record<ToolKind, LucideIcon> = {
   search: Search,
   fetch: Globe,
   think: Brain,
+  skill: Sparkles,
   other: Wrench,
 }
 
@@ -147,9 +149,13 @@ function ToolDetails({ tool }: { tool: CodingTool }) {
   )
 }
 
-/** A call's line: its kind's icon (a shield while it waits for a person) and its words, in the destructive tone when it failed. */
+/**
+ * A call's line: its kind's icon (a shield while it waits for a person) and its words, in the destructive tone when it
+ * failed. A skill load reads as Claude Code's own panel shows one: the skill's name and a `skill` tag.
+ */
 function ToolLine({ tool }: { tool: CodingTool }) {
   const phase = toolPhase(tool.status)
+  const kind = toolKind(tool)
   const risk = tool.risk ? RISK_VARIANT[tool.risk.severity] : undefined
   return (
     <TraceLine status={phase === 'failed' ? 'error' : undefined}>
@@ -157,10 +163,21 @@ function ToolLine({ tool }: { tool: CodingTool }) {
         {phase === 'asking' ? (
           <ShieldQuestion className="text-warning" />
         ) : (
-          <KindIcon kind={toolKind(tool)} />
+          <KindIcon kind={kind} />
         )}
       </TraceIcon>
-      <TraceTitle>{toolLabel(tool)}</TraceTitle>
+      {kind === 'skill' ? (
+        <>
+          <TraceTitle className="font-mono">
+            {tool.title?.trim() || tool.name?.trim() || copy.coding.someTarget.skill}
+          </TraceTitle>
+          <Badge variant="muted" data-testid="skill-tag">
+            {copy.coding.skillTag}
+          </Badge>
+        </>
+      ) : (
+        <TraceTitle>{toolLabel(tool)}</TraceTitle>
+      )}
       {risk && tool.risk ? (
         <Badge variant={risk}>{word(copy.coding.risk, tool.risk.severity)}</Badge>
       ) : null}
@@ -168,9 +185,9 @@ function ToolLine({ tool }: { tool: CodingTool }) {
   )
 }
 
-/** One call: its line, opening onto its details when it has any. */
+/** One call: its line, opening onto its details when it has any. A skill load's line is all there is to it. */
 export function ToolRow({ tool }: { tool: CodingTool }) {
-  if (!hasDetails(tool))
+  if (toolKind(tool) === 'skill' || !hasDetails(tool))
     return (
       <div data-testid="tool-call" data-status={tool.status}>
         <ToolLine tool={tool} />

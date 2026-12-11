@@ -13,13 +13,19 @@ import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  CODING_BG_BUILD_COMMAND,
+  CODING_BG_BUILD_NAME,
+  CODING_BG_COMMANDS_REPLY,
   CODING_BG_CYCLES,
+  CODING_BG_LINT_NAME,
   CODING_BG_MAPPER_REPORT,
   CODING_BG_MAPPER_TASK,
   CODING_BG_MAPPER_TITLE,
   CODING_BG_REPLY,
   CODING_BG_WRITER_TITLE,
   CODING_CARRIED_REPLY,
+  CODING_SKILL,
+  type CodingScenario,
 } from '@nasiko/mocks/chat'
 import {
   chatMockBackgroundTasks,
@@ -65,11 +71,18 @@ type Recorder = ReturnType<typeof recordRequestBodies>
 const rpcCalls = (rec: Recorder, method: string) =>
   rec.requests.filter((r) => (r.body as { method?: string } | null)?.method === method)
 
-/** Open the seeded session and send a message whose two subagents work on after its answer, the phase held at once. */
-async function launch(user: User = userEvent.setup()) {
+/**
+ * Open the seeded session and send a message whose two subagents work on after its answer, the phase held at once
+ * (`coding-background`, or another scenario whose turn answers `reply`).
+ */
+async function launch(
+  user: User = userEvent.setup(),
+  scenario: CodingScenario = 'coding-background',
+  reply = CODING_BG_REPLY,
+) {
   configureMocks({ chatVariants: ['coding-session'] })
   configureChatMock({
-    scenario: 'coding-background',
+    scenario,
     backgroundStretchMs: 0,
     backgroundHeld: true,
   })
@@ -83,7 +96,7 @@ async function launch(user: User = userEvent.setup()) {
   rendered = true
   await user.type(screen.getByLabelText('Message Codex'), QUESTION)
   await user.click(screen.getByRole('button', { name: copy.send }))
-  await transcript().findByText(CODING_BG_REPLY, undefined, LONG)
+  await transcript().findByText(reply, undefined, LONG)
   return rec
 }
 
@@ -114,7 +127,7 @@ const subagentPhases = () => screen.getAllByTestId('subagent').map((s) => s.data
 
 describe('a turn whose subagents work on after its answer', () => {
   it(
-    'opens an agent as an overlay that goes full screen, and closes from the list and from the agent',
+    'closes the map from its own close button, from the list and from an agent',
     { timeout: 60_000 },
     async () => {
       await launch()
@@ -123,22 +136,10 @@ describe('a turn whose subagents work on after its answer', () => {
       await waitFor(() => expect(screen.queryByTestId('agent-map')).toBeNull())
       map = await openMap()
       await userEvent.click((await map.findAllByTestId('agent-map-row'))[0]!)
-      // The agent opens in an overlay of its own (the list's panel closes), its heading focused.
-      const overlay = await screen.findByRole('dialog')
-      expect(overlay).toHaveAttribute('data-testid', 'agent-map')
-      expect(within(overlay).getByTestId('agent-map-detail')).toBeInTheDocument()
-      // Full screen, and back.
-      const full = within(overlay).getByTestId('agent-map-full-screen')
-      expect(full).toHaveAttribute('aria-pressed', 'false')
-      await userEvent.click(full)
-      expect(full).toHaveAttribute('aria-pressed', 'true')
-      expect(overlay).toHaveAttribute('data-full', 'true')
-      expect(full).toHaveAccessibleName(agentCopy.agentMap.exitFullScreen)
-      await userEvent.click(within(overlay).getByTestId('agent-map-close'))
+      await userEvent.click(
+        within(await map.findByTestId('agent-map-detail')).getByTestId('agent-map-close'),
+      )
       await waitFor(() => expect(screen.queryByTestId('agent-map')).toBeNull())
-      // Reopened, it starts at the list again.
-      map = await openMap()
-      expect(map.getByTestId('agent-map-list')).toBeInTheDocument()
     },
   )
 
@@ -180,6 +181,42 @@ describe('a turn whose subagents work on after its answer', () => {
       )
       const map = await openMap()
       expect(map.getByTestId('agent-map-ended')).toHaveTextContent(agentCopy.agentMap.ended.done)
+    },
+  )
+
+  it(
+    'lists the commands an agent left running, each with its state and command, until the phase says they ended',
+    { timeout: 60_000 },
+    async () => {
+      await launch(undefined, 'coding-background-commands', CODING_BG_COMMANDS_REPLY)
+      // The linter ended during the turn; the build runs on with the agents.
+      expect(await chip()).toHaveTextContent('2 agents · 2 commands · 3 running')
+      const commandRows = async () => {
+        const map = await openMap()
+        const section = within(await map.findByTestId('agent-map-commands'))
+        expect(
+          section.getByRole('heading', { name: agentCopy.agentMap.commandsTitle }),
+        ).toBeInTheDocument()
+        const found = section.getAllByTestId('agent-map-command')
+        await userEvent.click(map.getByTestId('agent-map-close'))
+        return found.map((row) => [
+          row.textContent?.match(new RegExp(`${CODING_BG_BUILD_NAME}|${CODING_BG_LINT_NAME}`))?.[0],
+          row.dataset.phase,
+          row.querySelector('code')?.textContent,
+        ])
+      }
+      expect(await commandRows()).toEqual([
+        [CODING_BG_BUILD_NAME, 'running', CODING_BG_BUILD_COMMAND],
+        [CODING_BG_LINT_NAME, 'done', 'npm run lint'],
+      ])
+      // The phase goes on to its end: the build's own end is in its news, and stays once the phase is over.
+      chatMockPlayBackground()
+      await waitFor(() => expect(screen.queryByTestId('agents-working')).toBeNull(), LONG)
+      expect(await chip()).toHaveTextContent(/^2 agents · 2 commands$/)
+      expect(await commandRows()).toEqual([
+        [CODING_BG_BUILD_NAME, 'done', CODING_BG_BUILD_COMMAND],
+        [CODING_BG_LINT_NAME, 'done', 'npm run lint'],
+      ])
     },
   )
 
@@ -329,6 +366,34 @@ describe('a turn whose subagents work on after its answer', () => {
       )
       expect(map.queryByTestId('agent-map-stop-all')).toBeNull()
       expect(rpcCalls(rec, 'tasks/cancel')).toHaveLength(1)
+    },
+  )
+
+  it(
+    'shows a skill its agent loaded as a row of its own, the skill’s name with a skill tag, live and after a reload',
+    { timeout: 60_000 },
+    async () => {
+      await launch(undefined, 'coding-background-commands', CODING_BG_COMMANDS_REPLY)
+      for (const reload of [false, true]) {
+        if (reload) {
+          cleanup()
+          clearChatRegistry()
+          renderApp(`/code/${SEEDED_CODING_SESSION}`)
+          await screen.findByText(CODING_BG_COMMANDS_REPLY, undefined, LONG)
+        }
+        // The turn is redrawn, its log folded, as it settles and again as its saved reply takes its place: open the
+        // log until its skill row is there.
+        await waitFor(async () => {
+          await openLaunchingLog()
+          expect(screen.getByTestId('skill-tag')).toBeInTheDocument()
+        }, LONG)
+        const tag = screen.getByTestId('skill-tag')
+        expect(tag).toHaveTextContent(copy.coding.skillTag)
+        const row = tag.closest<HTMLElement>('[data-testid="tool-call"]')!
+        expect(within(row).getByText(CODING_SKILL)).toBeInTheDocument()
+        // Never folded into a group's sentence with the calls around it.
+        expect(row.closest('[data-testid="tool-group"]')).toBeNull()
+      }
     },
   )
 })

@@ -2,24 +2,30 @@
  * The agent map's body (`AgentMap.tsx` opens it): the session's agents, those at work first, each with its title, type,
  * model, state and time, labelled by the turn that started it when several did; Stop all while a background phase runs.
  * A row opens the agent's details: its task, its tool calls, its report, Stop while it works, and Open transcript
- * (`SubagentTranscript`). Focus follows the view: its heading when one opens, the row it came from on the way back.
+ * (`SubagentTranscript`). Below them, the commands an agent left running in the background, each with its state, how
+ * long it has run, and the command that started it; nothing to open, stop or read. Focus follows the view: its heading
+ * when one opens, the row it came from on the way back.
  */
 import { ChevronLeft, FileText, Square } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
-import { atWork, severalTurns, turnLabel, type AgentEntry } from '../agentMap'
+import { atWork, isAgent, severalTurns, turnLabel, type AgentEntry } from '../agentMap'
 import { cardFacts } from '../codingLog'
 import { useAskedToStop, useStopSubagent } from '../coding/api'
 import { codingTools } from '../codingEvents'
 import { announce } from '../announce'
 import { copy } from '../copy'
+import { useNow } from '../hooks'
+import { tuning } from '../tuning'
 import { agentCopy, stopSubagentFailure } from '../coding/agentCopy'
-import type { AgentMapProps, MapNav, MapView } from './AgentMap'
+import type { AgentMapProps } from './AgentMap'
 import { Markdown } from './Markdown'
 import { SubagentTranscript } from './SubagentTranscript'
 import { PhaseIcon, Task } from './SubagentRow'
 import { ToolRow } from './ToolCallList'
+
+type View = { kind: 'list' } | { kind: 'detail'; key: string } | { kind: 'transcript'; key: string }
 
 const HEADING = 'text-sm font-semibold outline-none'
 const SECTION_TITLE = 'text-xs font-medium text-muted-foreground'
@@ -33,17 +39,19 @@ export function AgentMapPanel({
   ended,
   headingRef,
   closeButton,
-  nav: given,
-  roomy = false,
 }: AgentMapProps) {
-  const own = useOwnNav()
-  const nav = given ?? own
-  const { view, cameFrom } = nav
-  const setView = nav.go
-  const selected = view.kind === 'list' ? undefined : entries.find((e) => e.key === view.key)
+  const [view, setView] = useState<View>({ kind: 'list' })
+  /** The row a detail was opened from: focus goes back to it. */
+  const [cameFrom, setCameFrom] = useState<string | null>(null)
+  // A background command has no detail view: only an agent's row opens one.
+  const selected =
+    view.kind === 'list' ? undefined : entries.filter(isAgent).find((e) => e.key === view.key)
   // An agent that left the map (its session was rewritten) takes its view with it.
   if (view.kind !== 'list' && !selected) setView({ kind: 'list' })
-  const open = nav.open
+  const open = (key: string) => {
+    setCameFrom(key)
+    setView({ kind: 'detail', key })
+  }
   if (view.kind === 'transcript' && selected?.kind === 'subagent')
     return (
       <SubagentTranscript
@@ -52,7 +60,6 @@ export function AgentMapPanel({
         title={selected.card.title}
         onBack={() => setView({ kind: 'detail', key: selected.key })}
         closeButton={closeButton}
-        roomy={roomy}
       />
     )
   if (view.kind === 'detail' && selected)
@@ -65,7 +72,6 @@ export function AgentMapPanel({
         onBack={() => setView({ kind: 'list' })}
         onTranscript={() => setView({ kind: 'transcript', key: selected.key })}
         closeButton={closeButton}
-        roomy={roomy}
       />
     )
   return (
@@ -80,21 +86,6 @@ export function AgentMapPanel({
       closeButton={closeButton}
     />
   )
-}
-
-/** The map's view when nobody holds it for the panel (a test, a story): its own. */
-function useOwnNav(): MapNav {
-  const [view, setView] = useState<MapView>({ kind: 'list' })
-  const [cameFrom, setCameFrom] = useState<string | null>(null)
-  return {
-    view,
-    cameFrom,
-    open: (key) => {
-      setCameFrom(key)
-      setView({ kind: 'detail', key })
-    },
-    go: setView,
-  }
 }
 
 /** Focus `el` when focus is in the map or nowhere: a view that opens never takes it from the page. */
@@ -143,6 +134,8 @@ function AgentList({
   closeButton?: ReactNode
 }) {
   const several = severalTurns(entries)
+  const agents = entries.filter(isAgent)
+  const commands = entries.filter((e) => e.kind === 'task')
   const listRef = useRef<HTMLUListElement>(null)
   const ownRef = useRef<HTMLHeadingElement>(null)
   const headingRef = givenRef ?? ownRef
@@ -159,7 +152,8 @@ function AgentList({
   const [asking, setAsking] = useState(false)
   // Pressed while asked, and after, until the phase's own news says the agents stopped: never asked twice.
   const stopping = asking || stoppingAll
-  const stoppable = !!onStopAll && entries.some(atWork)
+  // Stop all stops the agents; a background command is the agent's to stop, so one at work doesn't offer it.
+  const stoppable = !!onStopAll && agents.some(atWork)
   const stopAll = async () => {
     if (!onStopAll || stopping) return
     setAsking(true)
@@ -198,18 +192,40 @@ function AgentList({
           {closeButton}
         </div>
       </div>
-      <ul
-        ref={listRef}
-        aria-labelledby="agent-map-title"
-        className="min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5"
-        data-testid="agent-map-list"
-      >
-        {entries.map((entry) => (
-          <li key={entry.key}>
-            <AgentRow entry={entry} several={several} onOpen={() => onOpen(entry.key)} />
-          </li>
-        ))}
-      </ul>
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {agents.length ? (
+          <ul
+            ref={listRef}
+            aria-labelledby="agent-map-title"
+            className="space-y-0.5 p-1.5"
+            data-testid="agent-map-list"
+          >
+            {agents.map((entry) => (
+              <li key={entry.key}>
+                <AgentRow entry={entry} several={several} onOpen={() => onOpen(entry.key)} />
+              </li>
+            ))}
+          </ul>
+        ) : null}
+        {commands.length ? (
+          <section
+            aria-labelledby="agent-map-commands"
+            className={cn('p-1.5', agents.length && 'border-t border-border')}
+            data-testid="agent-map-commands"
+          >
+            <h3 id="agent-map-commands" className={cn(SECTION_TITLE, 'px-2 pt-1 pb-0.5')}>
+              {agentCopy.agentMap.commandsTitle}
+            </h3>
+            <ul className="space-y-0.5">
+              {commands.map((entry) => (
+                <li key={entry.key}>
+                  <CommandRow entry={entry} several={several} />
+                </li>
+              ))}
+            </ul>
+          </section>
+        ) : null}
+      </div>
       {ended ? (
         <p
           role="note"
@@ -225,9 +241,64 @@ function AgentList({
 
 /** Where an entry came from, when it says something: the subagent that started it, or the turn when there are several. */
 function origin(entry: AgentEntry, several: boolean): string | null {
-  if (entry.kind === 'subagent' && entry.parentTitle)
+  if ((entry.kind === 'subagent' || entry.kind === 'task') && entry.parentTitle)
     return agentCopy.agentMap.startedBy(entry.parentTitle)
   return several && entry.turnText ? agentCopy.agentMap.fromTurn(turnLabel(entry.turnText)) : null
+}
+
+type CommandEntry = Extract<AgentEntry, { kind: 'task' }>
+
+/** How long a running command has run, ticking; nothing when its start is unknown. */
+function RunningFor({ since }: { since: number }) {
+  const now = useNow(tuning.TURN_CLOCK_MS)
+  return <span className="tabular-nums">{copy.coding.clock(Math.max(0, now - since))}</span>
+}
+
+/**
+ * A command an agent left running: its state, how long it has run (or ran), the command that started it, and where it
+ * came from. Not a button: there is nothing to open, stop or read.
+ */
+function CommandRow({ entry, several }: { entry: CommandEntry; several: boolean }) {
+  const { card, command } = entry
+  const from = origin(entry, several)
+  const time =
+    card.phase === 'running' && entry.startedAt !== null ? (
+      <RunningFor since={entry.startedAt} />
+    ) : card.ms !== undefined ? (
+      <span className="tabular-nums">{copy.coding.clock(card.ms)}</span>
+    ) : null
+  return (
+    <div
+      className="flex min-h-8 w-full items-start gap-2 rounded-md px-2 py-1.5 text-sm pointer-coarse:min-h-11"
+      data-agent-key={entry.key}
+      data-phase={card.phase}
+      data-testid="agent-map-command"
+    >
+      <span className="mt-0.5 flex shrink-0">
+        <PhaseIcon phase={card.phase} />
+      </span>
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5">
+        <span className="flex min-w-0 items-baseline gap-2">
+          <span className="min-w-0 flex-1 truncate font-medium">{card.title}</span>
+          <span aria-hidden className="shrink-0 text-xs text-muted-foreground">
+            {copy.coding.subagentStatus[card.phase]}
+          </span>
+        </span>
+        {time || command ? (
+          <span className="flex min-w-0 gap-1.5 text-xs text-muted-foreground">
+            {time}
+            {time && command ? <span aria-hidden>·</span> : null}
+            {command ? (
+              <code className="min-w-0 truncate font-mono" title={command}>
+                {command}
+              </code>
+            ) : null}
+          </span>
+        ) : null}
+        {from ? <span className="truncate text-xs text-muted-foreground">{from}</span> : null}
+      </span>
+    </div>
+  )
 }
 
 function AgentRow({
@@ -279,7 +350,6 @@ function AgentDetail({
   onBack,
   onTranscript,
   closeButton,
-  roomy = false,
 }: {
   sessionId: string
   entry: AgentEntry
@@ -288,8 +358,6 @@ function AgentDetail({
   onBack(): void
   onTranscript(): void
   closeButton?: ReactNode
-  /** In the overlay: larger type and more room. */
-  roomy?: boolean
 }) {
   const headingRef = useRef<HTMLHeadingElement>(null)
   useFocusOnMount(headingRef)
@@ -317,19 +385,9 @@ function AgentDetail({
         </Button>
         {closeButton}
       </div>
-      <div
-        className={cn(
-          'min-h-0 flex-1 overflow-y-auto overscroll-contain',
-          roomy ? 'space-y-5 px-6 py-5 text-sm' : 'space-y-3 px-3 py-2.5',
-        )}
-        data-slot="agent-map-body"
-      >
+      <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-2.5">
         <div className="space-y-1">
-          <h2
-            ref={headingRef}
-            tabIndex={-1}
-            className={cn(HEADING, 'break-words', roomy && 'text-lg')}
-          >
+          <h2 ref={headingRef} tabIndex={-1} className={cn(HEADING, 'break-words')}>
             {card.title}
           </h2>
           <p className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 text-xs text-muted-foreground">
@@ -347,7 +405,7 @@ function AgentDetail({
           transcripts={transcripts}
           onTranscript={onTranscript}
         />
-        {card.prompt ? <Task text={card.prompt} roomy={roomy} /> : null}
+        {card.prompt ? <Task text={card.prompt} /> : null}
         {entry.kind === 'subagent' ? (
           <section className="space-y-1">
             <h3 className={SECTION_TITLE}>{agentCopy.agentMap.calls}</h3>

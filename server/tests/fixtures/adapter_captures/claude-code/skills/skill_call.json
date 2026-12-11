@@ -1,0 +1,180 @@
+{
+  "provenance": {
+    "adapter": "claude-code",
+    "adapter_package": "@agentclientprotocol/claude-agent-acp@0.115.1",
+    "agent_info": {
+      "name": "@agentclientprotocol/claude-agent-acp",
+      "title": "Claude Agent",
+      "version": "0.115.1"
+    },
+    "image": "nasiko/harness-claude-code:0.1.0",
+    "image_id": "sha256:f166d914b395d220e43aeda1bc4992332beb1462fcb9691a6e70cf605df05d75",
+    "host_install": null,
+    "recorded": "2026-12-09",
+    "recorder": "oss/server/tests/real_adapter_captures.rs",
+    "rerecord": "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_IMAGE=nasiko/harness-claude-code:0.1.0 cargo test -p nasiko-server --test real_adapter_captures -- --ignored --test-threads=1 --exact claude_image_skill_call",
+    "model": "scripted"
+  },
+  "scenario": "skills/skill_call",
+  "setup": {
+    "subagents_offered": true,
+    "async_tasks_declared": {
+      "jetbrains": {
+        "air": {
+          "version": 1,
+          "capabilities": [
+            "asyncTasks"
+          ]
+        }
+      }
+    },
+    "turn": "the first of [\"simplify\", \"verify\", \"debug\", \"dataviz\", \"code-review\"] the CLI lists, loaded with the Skill tool, then the reply `done`",
+    "permissions": "every request approved once through Nasiko's ask gate"
+  },
+  "root_session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+  "tool_schemas": {
+    "Skill": {
+      "parameters": [
+        "skill",
+        "args"
+      ],
+      "run_in_background": null
+    }
+  },
+  "frames": [
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "_meta": {
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "_meta": {
+          "claudeCode": {
+            "toolName": "Skill"
+          }
+        },
+        "toolCallId": "toolu_skill",
+        "sessionUpdate": "tool_call",
+        "name": "Skill",
+        "status": "pending",
+        "title": "Load skill",
+        "kind": "other",
+        "content": []
+      }
+    },
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "_meta": {
+          "jetbrains": {
+            "air": {
+              "version": 1,
+              "skill": {
+                "name": "simplify"
+              }
+            }
+          }
+        },
+        "toolCallId": "toolu_skill",
+        "sessionUpdate": "tool_call_update",
+        "rawInput": {
+          "skill": "simplify"
+        },
+        "title": "Load skill: simplify"
+      }
+    },
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "toolCallId": "toolu_skill",
+        "sessionUpdate": "tool_call_update",
+        "status": "completed",
+        "rawOutput": "Launching skill: simplify"
+      }
+    },
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "sessionUpdate": "agent_message_chunk",
+        "content": {
+          "type": "text",
+          "text": "done"
+        },
+        "messageId": "msg_1"
+      }
+    },
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "sessionUpdate": "usage_update",
+        "used": 2,
+        "size": 1000000,
+        "cost": {
+          "amount": 0.00007199999999999999,
+          "currency": "USD"
+        },
+        "_meta": {
+          "_claude/origin": {
+            "kind": "human"
+          },
+          "_claude/model": "claude-test"
+        }
+      }
+    },
+    {
+      "turn_end": "end_turn"
+    },
+    {
+      "session_id": "dcba9bb2-3894-451c-9d67-f790ed36211a",
+      "update": {
+        "sessionUpdate": "session_info_update",
+        "title": "make the changes",
+        "updatedAt": "2026-12-11T11:56:58.766Z"
+      }
+    }
+  ],
+  "model_requests": [
+    {
+      "conversation": "aside",
+      "tool_results": 0,
+      "skill_listed": null,
+      "answer": "text: ok",
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tool_results": 0,
+      "skill_listed": "simplify",
+      "answer": {
+        "tool_use": "Skill",
+        "input": {
+          "skill": "simplify"
+        }
+      },
+      "frames_before": 0
+    },
+    {
+      "conversation": "root",
+      "tool_results": 1,
+      "skill_listed": "simplify",
+      "answer": "text: done",
+      "frames_before": 4
+    },
+    {
+      "conversation": "root",
+      "tool_results": 1,
+      "skill_listed": "simplify",
+      "answer": "text: done",
+      "frames_before": 7
+    }
+  ],
+  "client_sent": []
+}

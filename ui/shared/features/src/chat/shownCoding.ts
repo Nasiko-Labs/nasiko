@@ -87,6 +87,6 @@ export function turnCoding({
         : seen
       : (history ?? undefined)
   const own = base && news?.hide?.length ? withoutSubagents(base, news.hide) : base
-  if (!news?.overlay?.subagentOrder.length) return own
+  if (!news?.overlay?.subagentOrder.length && !news?.overlay?.taskOrder.length) return own
   return overlaySubagents(own ?? emptyCoding(), news.overlay)
 }

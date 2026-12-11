@@ -95,6 +95,16 @@ pub enum CodingTurnEvent {
         session_id: String,
         update: Box<SessionUpdate>,
     },
+    /// A background phase: a change to a tool call the turn that launched it left open, that
+    /// turn's call going on (`metadata`-free: its `tool` event is marked `turn_call`), never work of
+    /// the agent's own cycle. Non-terminal.
+    TurnCall(Box<agent_client_protocol::v1::schema::ToolCallUpdate>),
+    /// A background task update (`coding::tasks`), sent on the session of the subagent `parent`
+    /// (`None`: the turn's own). Non-terminal.
+    Task {
+        parent: Option<String>,
+        update: nasiko_acp_client::AsyncTaskUpdate,
+    },
     /// A tool-permission request is awaiting a human decision. Carries the
     /// `hitl_requests` id to resolve and the question payload (the tool call and
     /// the offered options) so the chat UI can render the approve/reject card
@@ -784,6 +794,7 @@ impl DriveTurn {
             reply: super::reply::ReplyText::default(),
             telemetry,
             subagents: SubagentRecorder::new(subagents),
+            open_calls: crate::sessions::background::OpenCalls::default(),
             rejections,
             outcome: lifecycle::TurnOutcome::Failed,
         };
@@ -802,6 +813,16 @@ impl DriveTurn {
         loop {
             tokio::select! {
                 event = turn.recv_with_arrival() => match event {
+                    // A task the turn started is the turn's, news of one an earlier reply launched
+                    // that reply's (the turn's stream starts knowing those: `StartedTurn::seed`);
+                    // either is streamed.
+                    Some((SessionEvent::AsyncTask(task), Arrival::Live)) => {
+                        let parent = parent_of(&task.session_id, &cancel_session);
+                        record.fold_task(parent.as_deref(), &task.update, background.as_mut());
+                        if out_tx.send(CodingTurnEvent::Task { parent, update: task.update }).is_err() {
+                            break;
+                        }
+                    }
                     Some((held, Arrival::Held)) => {
                         let routed = route_held(held, Held {
                             db: &db,
@@ -834,9 +855,9 @@ impl DriveTurn {
                         // A turn answered while subagents still work goes on in the background on
                         // this connection; its terminal frame names the phase.
                         if terminal && record.outcome == lifecycle::TurnOutcome::Completed {
-                            background_task = background
-                                .as_ref()
-                                .and_then(|entry| entry.task_for(&record.subagents));
+                            background_task = background.as_ref().and_then(|entry| {
+                                entry.task_for(&record.subagents, &record.open_calls)
+                            });
                             if let (Some(task_id), Some(entry)) = (&background_task, &background) {
                                 // Over as `tasks/get` reads the turn from now on: the lease about
                                 // to be renamed no longer names it.
@@ -1007,8 +1028,12 @@ struct TurnRecord {
     /// came in it, so a reload shows the turn in order.
     reply: super::reply::ReplyText,
     telemetry: Option<TurnTelemetryCtx>,
-    /// What the reply row keeps of the turn's subagents; it keeps the directory current too.
+    /// What the reply row keeps of the turn's subagents and background tasks; it keeps the
+    /// directory current too.
     subagents: SubagentRecorder,
+    /// The turn's own tool calls not yet completed or failed, which a background phase that follows
+    /// a harness whose work goes on in them waits for (`sessions::background`).
+    open_calls: crate::sessions::background::OpenCalls,
     /// The rejection notes the prompt carried, until the agent shows it read them.
     rejections: Vec<Rejection>,
     outcome: lifecycle::TurnOutcome,
@@ -1034,6 +1059,19 @@ impl TurnRecord {
     ) {
         if !background.is_some_and(|entry| entry.carried_news(Some(session), update)) {
             self.subagents.observe(Some(session), update);
+        }
+    }
+
+    /// A live background task update, from the subagent `parent` (`None`: the root): the turn's own
+    /// task, or news of one an earlier turn launched (kept by the reply that launched it).
+    fn fold_task(
+        &mut self,
+        parent: Option<&str>,
+        update: &nasiko_acp_client::AsyncTaskUpdate,
+        background: Option<&mut crate::sessions::background::BackgroundEntry>,
+    ) {
+        if !background.is_some_and(|entry| entry.carried_task_news(update)) {
+            self.subagents.observe_task(parent, update);
         }
     }
 
@@ -1063,6 +1101,7 @@ impl TurnRecord {
             if !background.is_some_and(|entry| entry.carried_news(None, update)) {
                 self.reply.observe(update);
                 self.subagents.observe(None, update);
+                self.open_calls.track(update);
             }
         }
         // Kept on the session, so its commands are known between turns: an agent may list them
@@ -1198,6 +1237,7 @@ impl TurnEnd {
         let parts = reply.into_parts();
         TurnReply {
             subagents: subagents.snapshot(&parts.subagent_places),
+            tasks: subagents.kept_tasks(),
             text: parts.text,
             tool_calls: finish_telemetry(&db, telemetry).await,
             places: parts.places,
@@ -1262,6 +1302,7 @@ impl TurnEnd {
                     reply,
                     telemetry,
                     subagents,
+                    open_calls,
                     ..
                 },
             questions,
@@ -1279,6 +1320,7 @@ impl TurnEnd {
         let parts = reply.into_parts();
         let launch = TurnReply {
             subagents: subagents.snapshot(&parts.subagent_places),
+            tasks: subagents.kept_tasks(),
             text: parts.text,
             tool_calls: finish_telemetry(&db, telemetry).await,
             places: parts.places,
@@ -1299,6 +1341,7 @@ impl TurnEnd {
             tracing::warn!(session_id = %lease.session_id, error = %e, "coding HITL: could not close the turn's unanswered questions");
         }
         revoke_turn_token(&db, session_token_id).await;
+        let open_calls = handoff.entry.followed_calls(open_calls);
         crate::sessions::background::BackgroundPhase {
             task_id: handoff.task_id,
             entry: handoff.entry,
@@ -1317,6 +1360,7 @@ impl TurnEnd {
             },
             questions,
             terminals,
+            open_calls,
             turn_registration: keep_alive,
         }
         .run()
@@ -1367,8 +1411,24 @@ async fn route_held(event: SessionEvent, held: Held<'_>) -> Option<CodingTurnEve
             }
             None
         }
+        // News of a task an earlier reply launched goes to that reply, and is streamed (the turn's
+        // stream knows those tasks); any other is no one's.
+        SessionEvent::AsyncTask(task) => {
+            let carried = held
+                .background
+                .is_some_and(|background| background.carried_task_news(&task.update));
+            carried.then_some(CodingTurnEvent::Task {
+                parent: None,
+                update: task.update,
+            })
+        }
         SessionEvent::Root(_) | SessionEvent::Subagent { .. } => None,
     }
+}
+
+/// The subagent `session` is, as a task update names its parent: `None` for the turn's own `root`.
+fn parent_of(session: &SessionId, root: &SessionId) -> Option<String> {
+    (session != root).then(|| session.0.to_string())
 }
 
 /// Revoke a turn's own session token: the turn is over, so the credential has no more legitimate
@@ -1475,6 +1535,8 @@ pub(crate) struct TurnReply {
     /// Each call's place in `text` (UTF-16 code units), by call id (`reply::ReplyText`).
     pub places: HashMap<String, usize>,
     pub subagents: Vec<KeptSubagent>,
+    /// The background tasks it started (`coding::tasks`).
+    pub tasks: Vec<super::tasks::KeptTask>,
     pub duration_ms: i32,
     pub kind: ReplyKind,
 }
@@ -1630,7 +1692,7 @@ impl TurnReply {
     fn is_worth_saving(&self) -> bool {
         let said = !self.text.trim().is_empty();
         match self.kind {
-            ReplyKind::Turn => said || !self.subagents.is_empty(),
+            ReplyKind::Turn => said || !self.subagents.is_empty() || !self.tasks.is_empty(),
             ReplyKind::Launch { .. } => true,
             ReplyKind::Background { .. } => said || !self.tool_calls.is_empty(),
         }
@@ -1652,6 +1714,7 @@ impl TurnReply {
         if matches!(self.kind, ReplyKind::Turn)
             && self.tool_calls.is_empty()
             && self.subagents.is_empty()
+            && self.tasks.is_empty()
         {
             return None;
         }
@@ -1680,6 +1743,9 @@ impl TurnReply {
                     "subagents".to_owned(),
                     subagents_metadata(self.subagents.clone()),
                 );
+            }
+            if !self.tasks.is_empty() {
+                fields.insert("tasks".to_owned(), serde_json::json!(self.tasks));
             }
             match &self.kind {
                 ReplyKind::Turn => {}
@@ -2129,6 +2195,7 @@ mod tests {
             tool_calls,
             places: places.clone(),
             subagents: Vec::new(),
+            tasks: Vec::new(),
             duration_ms: 0,
             kind: super::ReplyKind::Turn,
         }
@@ -2168,6 +2235,7 @@ mod tests {
             tool_calls: Vec::new(),
             places: HashMap::new(),
             subagents: vec![kept_subagent()],
+            tasks: Vec::new(),
             duration_ms: 0,
             kind: super::ReplyKind::Turn,
         }

@@ -36,6 +36,12 @@ const CLAUDE_BACKGROUND: &str =
     include_str!("../../../tests/fixtures/adapter_captures/claude-code/subagents/background.json");
 const CODEX_SPAWN_AGENT: &str =
     include_str!("../../../tests/fixtures/adapter_captures/codex/subagents/spawn_agent.json");
+const CLAUDE_TASKS: &str = include_str!(
+    "../../../tests/fixtures/adapter_captures/claude-code/async_tasks/background_shells.json"
+);
+const CODEX_TASKS: &str = include_str!(
+    "../../../tests/fixtures/adapter_captures/codex/async_tasks/background_terminals.json"
+);
 
 /// Longer than anything here should take, on the paused clock.
 const TEST_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
@@ -99,6 +105,161 @@ async fn a_claude_turn_hands_its_connection_to_a_phase_that_ends_after_the_agent
         run.outlet.last(),
         Some(CodingTurnEvent::BackgroundEnded {
             reason: crate::coding::turn::BackgroundEnd::Done
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_running_background_task_holds_the_phase_open_past_the_idle_cap_and_its_follow_up() {
+    // Claude's recorded run: two background shells, the answer, the build's end and the cycle it
+    // started (frames to 21); then the quiet shell runs on, silent, for ten minutes before it ends
+    // (22). The idle cap is two.
+    let recorded = Recording::of(CLAUDE_TASKS);
+    let mut script = recorded.script();
+    script.truncate(22);
+    script.push(Step::Wait(Duration::from_secs(600)));
+    let quiet_ends = recorded.frames[22]["update"].clone();
+    script.push(Step::OwnedUpdate(Some(recorded.root.clone()), quiet_ends));
+    let limits = HarnessRunLimits {
+        background_idle_secs: 120,
+        ..roomy_limits()
+    };
+    let run = Turn {
+        root: recorded.root.clone(),
+        limits,
+        ..Turn::of("claude-code")
+    }
+    .run(script)
+    .await;
+
+    // No subagent worked at the answer: the shells alone make the phase.
+    assert!(run.background_task().is_some());
+    let started = |events: &[CodingTurnEvent]| -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|event| match event {
+                CodingTurnEvent::Task {
+                    update: nasiko_acp_client::AsyncTaskUpdate::Spawned { id, .. },
+                    ..
+                } => Some(id.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!(started(&run.turn), ["b0denx6a0", "b8lxm9egi"]);
+
+    // The phase streams each shell's end and the follow-up the build's end started, and ends only
+    // after the quiet shell does, however long it ran silent.
+    let ended = |id: &str, state: &str| {
+        run.outlet.iter().position(|event| {
+            matches!(event, CodingTurnEvent::Task {
+                update: nasiko_acp_client::AsyncTaskUpdate::State { id: ended, state: said, .. },
+                ..
+            } if ended == id && said == state)
+        })
+    };
+    let build_done = ended("b0denx6a0", "completed").expect("the build's end");
+    let quiet_stopped = ended("b8lxm9egi", "stopped").expect("the quiet shell's end");
+    assert!(run.outlet_says("FOLLOWUP: the build finished."));
+    let follow_up_saved = run
+        .outlet
+        .iter()
+        .position(|event| matches!(event, CodingTurnEvent::CycleSaved { origin, .. } if origin.as_str() == "task-notification"))
+        .expect("the follow-up is saved as its own message");
+    assert!(build_done < follow_up_saved && follow_up_saved < quiet_stopped);
+    assert!(
+        run.ended_after >= Duration::from_secs(600),
+        "held past the idle cap while the shell ran: {:?}",
+        run.ended_after
+    );
+    assert!(matches!(
+        run.outlet.last(),
+        Some(CodingTurnEvent::BackgroundEnded { .. })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_codex_turn_answered_with_its_calls_open_follows_them_as_its_own_not_as_a_cycle() {
+    // Codex's recorded run: two commands left running, the answer, then each announced and ended;
+    // the answer to the recorder's own stop request (24) is left out.
+    let recorded = Recording::of(CODEX_TASKS);
+    let mut script = recorded.script();
+    script.remove(24);
+    let run = Turn {
+        root: recorded.root.clone(),
+        ..Turn::of("codex")
+    }
+    .run(script)
+    .await;
+    assert!(
+        run.background_task().is_some(),
+        "its open calls make the phase"
+    );
+    let tasks: Vec<String> = run
+        .outlet
+        .iter()
+        .filter_map(|event| match event {
+            CodingTurnEvent::Task { update, .. } => Some(format!("{update:?}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tasks.len(), 4, "two announced, two ended: {tasks:?}");
+    assert!(
+        !run.outlet.iter().any(|event| matches!(
+            event,
+            CodingTurnEvent::CycleOpened { .. } | CodingTurnEvent::CycleSaved { .. }
+        )),
+        "the turn's calls going on are no work of the agent's own"
+    );
+    let turn_calls = run
+        .outlet
+        .iter()
+        .filter(|event| matches!(event, CodingTurnEvent::TurnCall(_)))
+        .count();
+    assert_eq!(
+        turn_calls, 5,
+        "each update of the turn's open calls goes on as the turn's"
+    );
+    assert!(matches!(
+        run.outlet.last(),
+        Some(CodingTurnEvent::BackgroundEnded {
+            reason: crate::coding::turn::BackgroundEnd::Done
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stop_ends_at_once_a_phase_held_only_by_an_open_call_and_a_task() {
+    // A Codex turn answered with a command left running: its call open, then its task announced.
+    let script = vec![
+        Step::Update(Some(ROOT), root_call("call_1", "in_progress")),
+        Step::Answer,
+        Step::Update(
+            Some(ROOT),
+            json!({
+                "sessionUpdate": "async_task_spawned", "asyncTaskId": "call_1", "name": "sleep 600",
+                "taskType": "shell", "toolCallId": "call_1"
+            }),
+        ),
+        Step::Wait(Duration::from_secs(3600)),
+    ];
+    let run = Turn {
+        session: "ses_background_stop_tasks".to_owned(),
+        end_requests: vec![(Duration::from_secs(10), EndRequest::Stop)],
+        ..Turn::of("codex")
+    }
+    .run(script)
+    .await;
+    assert!(run.background_task().is_some());
+    assert!(
+        run.ended_after < Duration::from_secs(30),
+        "no cycle or command is waited for: {:?}",
+        run.ended_after
+    );
+    assert!(matches!(
+        run.outlet.last(),
+        Some(CodingTurnEvent::BackgroundEnded {
+            reason: crate::coding::turn::BackgroundEnd::Stopped
         })
     ));
 }
@@ -1015,6 +1176,7 @@ impl Turn {
             AcpConnectConfig {
                 permission_policy,
                 subagents: true,
+                async_tasks: crate::coding::client_methods::reports_async_tasks(&self.harness),
                 ..Default::default()
             },
         )
@@ -1067,6 +1229,7 @@ impl Turn {
                 rule: RootRule::for_harness(&self.harness),
                 carried: None,
                 directory: &directory,
+                out_tx: None,
             })
             .await;
             let mut look = conn.listen(root.clone()).expect("listen");

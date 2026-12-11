@@ -230,6 +230,10 @@ name (masked as a `tool` event's title is), kind, status and timings, and no arg
 (`server/src/coding/turn.rs`). Beside them, `reply_offsets` says where in the reply each call came, by
 call id, as an index into the reply counted in UTF-16 code units (a browser's string index), so a client
 can show the turn's text and calls in the order they happened.
+A skill load (Claude Code's `Skill` tool, which its adapter titles `Load skill: <name>`) is a call of
+kind `skill` named by its skill, both in the stream's `tool` events and in the saved `tool_calls`
+(`acp-client/src/skill.rs`, recorded in `claude-code/skills/skill_call.json`); the work log shows it as
+its own row, the skill's name with a `skill` tag.
 
 ### Subagents
 
@@ -473,6 +477,37 @@ and injected context left out, every text masked as tool output is ([Masking sec
 and cut (a message at 32 KiB, a call's input at 2 KiB and its output at 4 KiB, with an ellipsis). At most
 8 MiB of the file is read and 1 MiB of text, 1000 entries and 2000 calls answered; `truncated` says
 something was left out.
+
+#### Background tasks
+
+Claude Code and Codex leave work running past a reply as **background tasks**: Claude Code's background
+shells (`Bash` with `run_in_background`) and Codex's background terminals (a command it leaves running).
+Their adapters report them through the `asyncTasks` extension, which the session declares at `initialize`
+for those two harnesses (`_meta.jetbrains.air = {version: 1, capabilities: ["asyncTasks"]}`,
+`server/src/coding/client_methods.rs` `reports_async_tasks`; recorded in
+`server/tests/fixtures/adapter_captures/{claude-code,codex}/async_tasks/`). OpenCode has none: a command
+it puts in the background with `&` is a plain process that nothing reports.
+
+- The stream sends a `task` event whenever one changes, its whole record (`server/src/coding/tasks.rs`):
+  `id`, `kind` (the adapter's `taskType`: `shell`, ...), `name` (masked as a tool title is; a Codex
+  terminal's name is its command), `description`, `state` (`running`, `paused`, `completed`, `failed`,
+  `stopped`, or `lost`), `tool_call_id` (the call that started it), `parent_id` (the subagent it was
+  started in, else `null`), `started_at`, `ended_at`. A client keeps one record per `id`. The cycle the
+  agent runs on its own when a task ends is no task (Claude Code reports it as one of kind `turn`).
+- The reply whose turn started a task keeps it in `metadata.coding_agent.tasks` (at most 50, the same
+  fields), rewritten as it changes, and `GET /api/sessions/{id}`'s `background.tasks` lists the running
+  phase's.
+- A running task is work, like a subagent at work: a turn answered while one runs goes on in a
+  background phase, and so does a Codex turn answered with a call of its own still open (Codex reports
+  a command it leaves running only after the answer, and keeps its call open until the command exits;
+  the phase then gives that saved call its final status). The phase stays while a task runs, and a
+  running task counts as activity for `HARNESS_BACKGROUND_IDLE_SECS`; `HARNESS_BACKGROUND_MAX_SECS` still
+  ends it. Claude Code starts a cycle of its own when a task ends, which the phase shows and saves as any
+  cycle of its own; Codex says nothing.
+- Nothing here stops a task: asked to stop, a phase stops its subagents and its tasks no longer hold it
+  (ask the agent to stop one). A task a phase leaves running is carried to the next connection as a
+  subagent is, its news written to the reply that started it, or written `lost` once its harness process
+  is gone (a suspend, a restart).
 
 ### A turn that waits for its sandbox
 

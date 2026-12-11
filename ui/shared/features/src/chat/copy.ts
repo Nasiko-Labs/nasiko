@@ -777,6 +777,13 @@ export const copy = {
         declined: 'Declined thinking',
         stopped: 'Stopped thinking',
       },
+      skill: {
+        going: 'Loading skill',
+        done: 'Loaded skill',
+        failed: "Couldn't load skill",
+        declined: 'Declined skill',
+        stopped: 'Stopped loading skill',
+      },
       other: {
         going: 'Calling',
         done: 'Called',
@@ -785,6 +792,8 @@ export const copy = {
         stopped: 'Stopped',
       },
     },
+    /** The tag beside a skill load's name in the work log, as Claude Code's own panel shows it. */
+    skillTag: 'skill',
     /** What a call works on when the stream named nothing. */
     someTarget: {
       read: 'a file',
@@ -795,6 +804,7 @@ export const copy = {
       search: 'the workspace',
       fetch: 'a page',
       think: '',
+      skill: 'a skill',
       other: 'a tool',
     },
     andMore: (first: string, n: number) => `${first} and ${n} more`,
@@ -808,6 +818,7 @@ export const copy = {
       search: (n: number) => `ran ${n} ${n === 1 ? 'search' : 'searches'}`,
       fetch: (n: number) => `fetched ${n} ${n === 1 ? 'page' : 'pages'}`,
       think: (n: number) => `thought ${n} ${n === 1 ? 'time' : 'times'}`,
+      skill: (n: number) => `loaded ${n} ${n === 1 ? 'skill' : 'skills'}`,
       other: (n: number) => `called ${n} ${n === 1 ? 'tool' : 'tools'}`,
     },
     groupFailed: (n: number) => `${n} failed`,

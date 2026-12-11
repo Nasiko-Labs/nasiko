@@ -846,11 +846,14 @@ impl Subagent {
     }
 }
 
-/// The turn's driver's view of its subagents: what the reply row keeps of them, and the
-/// [`TurnSubagents`] the permission path reads, kept current from the same updates.
+/// The turn's driver's view of its background work: what the reply row keeps of its subagents and
+/// of the background tasks it started (`coding::tasks`), and the [`TurnSubagents`] the permission
+/// path reads, kept current from the same updates.
 pub(crate) struct SubagentRecorder {
     directory: TurnSubagents,
     log: SubagentLog,
+    /// The background tasks the reply keeps.
+    tasks: super::tasks::TaskLog,
     /// Each kept subagent's tool calls, built as the turn's own are.
     calls: HashMap<String, TurnTelemetry>,
     /// The tool calls a reply kept of each subagent a recorder [`resumed`](Self::resumed) from it:
@@ -863,9 +866,36 @@ impl SubagentRecorder {
         Self {
             directory,
             log: SubagentLog::default(),
+            tasks: super::tasks::TaskLog::default(),
             calls: HashMap::new(),
             kept_calls: HashMap::new(),
         }
+    }
+
+    /// This recorder, going on from the background tasks a reply kept (`coding_agent.tasks`).
+    pub(crate) fn with_tasks(mut self, kept: Vec<super::tasks::KeptTask>) -> Self {
+        self.tasks = super::tasks::TaskLog::seeded(kept);
+        self
+    }
+
+    /// Fold a background task update sent on the session of the subagent `parent` (`None`: the
+    /// root). Whether what the reply keeps of the task changed.
+    pub(crate) fn observe_task(
+        &mut self,
+        parent: Option<&str>,
+        update: &nasiko_acp_client::AsyncTaskUpdate,
+    ) -> bool {
+        self.tasks.observe(parent, update, Utc::now()).is_some()
+    }
+
+    /// Whether one of its background tasks still runs.
+    pub(crate) fn tasks_running(&self) -> bool {
+        self.tasks.any_running()
+    }
+
+    /// Its background tasks, as the reply row keeps them.
+    pub(crate) fn kept_tasks(&self) -> Vec<super::tasks::KeptTask> {
+        self.tasks.kept()
     }
 
     /// A recorder that goes on from the subagents a reply kept (`coding_agent.subagents`, as

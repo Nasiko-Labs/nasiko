@@ -24,7 +24,7 @@ use super::cycle::Cycles;
 use super::end::{RootNews, RootRule};
 use crate::coding::lifecycle::TurnLease;
 use crate::coding::subagents::TurnSubagents;
-use crate::coding::turn::CycleOrigin;
+use crate::coding::turn::{CodingTurnEvent, CycleOrigin};
 use crate::sessions::model::SessionRow;
 use crate::sessions::process::{HarnessProcess, recorded_process};
 
@@ -100,6 +100,8 @@ pub(crate) struct Backlog<'a> {
     /// The turn's subagent directory, which learns the subagents the backlog names, so a
     /// permission request one of them sends during the turn names it.
     pub directory: &'a TurnSubagents,
+    /// The turn's stream, which is told the news of the carried tasks the backlog holds.
+    pub out_tx: Option<&'a tokio::sync::mpsc::UnboundedSender<CodingTurnEvent>>,
 }
 
 /// After the session is loaded and before the prompt goes out: read what waited for this
@@ -114,6 +116,7 @@ pub(crate) async fn drain_backlog(backlog: Backlog<'_>) {
         rule,
         mut carried,
         directory,
+        out_tx,
     } = backlog;
     let mut listen = match conn.listen(root.clone()) {
         Ok(listen) => listen,
@@ -128,6 +131,23 @@ pub(crate) async fn drain_backlog(backlog: Backlog<'_>) {
         let (transcript, update) = match event {
             SessionEvent::Root(TurnEvent::Update(update)) => (None, update),
             SessionEvent::Subagent { session_id, update } => (Some(session_id), update),
+            // A task an earlier reply launched, which ended (or changed) while no client was
+            // attached: that reply's news. Any other is no one's.
+            SessionEvent::AsyncTask(task) => {
+                if let Some(carried) = carried
+                    .as_deref_mut()
+                    .filter(|carried| carried.is_task_news(&task.update))
+                {
+                    carried.observe_task(&task.update);
+                    if let Some(out_tx) = out_tx {
+                        let _ = out_tx.send(CodingTurnEvent::Task {
+                            parent: None,
+                            update: task.update,
+                        });
+                    }
+                }
+                continue;
+            }
             // Its latest list of commands, which the turn would otherwise have recorded.
             SessionEvent::Root(TurnEvent::CommandsAvailable { commands }) => {
                 let listed = crate::coding::commands::from_agent(commands);

@@ -1848,6 +1848,8 @@ impl Wire {
             .enumerate()
             .filter_map(|(line, m)| {
                 let frame = match m["method"].as_str() {
+                    // The answer to the stop the async-task recorder sends through the inbox.
+                    None if m["id"] == ASYNC_STOP_ID => Some(json!({ "answer": m })),
                     None => m["result"]["stopReason"]
                         .as_str()
                         .map(|stop| json!({ "turn_end": stop })),
@@ -1991,7 +1993,12 @@ fn print_frames(frames: &[(usize, Value)], root: &str) {
             Some(kind @ ("agent_message_chunk" | "session_message_chunk")) => {
                 format!("{kind} {}", update["content"]["text"])
             }
+            Some(kind) if kind.starts_with("async_task_") => format!(
+                "{kind} {} {} {} {}",
+                update["asyncTaskId"], update["taskType"], update["state"], update["toolCallId"]
+            ),
             Some(kind) => format!("{kind} {}", update["toolCallId"]),
+            None if frame.get("answer").is_some() => format!("answer {}", frame["answer"]),
             None if frame.get("turn_end").is_some() => format!("turn_end {}", frame["turn_end"]),
             None if frame.get("permission_request").is_some() => format!(
                 "permission_request {}",
@@ -2049,6 +2056,7 @@ async fn record_background(scenario: BackgroundScenario) {
     };
     record_past_turn(PastTurnRecord {
         provenance,
+        folder: "subagents",
         name: scenario.name,
         setup: json!({
             "subagents_offered": true,
@@ -2072,7 +2080,9 @@ async fn record_background(scenario: BackgroundScenario) {
 /// What a run past the turn recorded.
 struct PastTurnRecord<'a> {
     provenance: Provenance,
-    /// The fixture's name, under `<adapter>/subagents/`.
+    /// The folder of the fixture, under `<adapter>/` (`subagents`, `async_tasks`).
+    folder: &'a str,
+    /// The fixture's name, under `<adapter>/<folder>/`.
     name: &'a str,
     /// How the run was set up, as the fixture says it.
     setup: Value,
@@ -2107,7 +2117,7 @@ fn record_past_turn(record: PastTurnRecord<'_>) {
     );
     let fixture = json!({
         "provenance": provenance_json(&record.provenance, &record.wire),
-        "scenario": format!("subagents/{}", record.name),
+        "scenario": format!("{}/{}", record.folder, record.name),
         "setup": record.setup,
         "root_session_id": record.root,
         "tool_schemas": schemas,
@@ -2123,7 +2133,7 @@ fn record_past_turn(record: PastTurnRecord<'_>) {
     };
     let text = scrubbed(&serde_json::to_string_pretty(&fixture).unwrap());
     assert_clean(&text, record.name);
-    let dir = format!("{}/subagents", record.provenance.adapter);
+    let dir = format!("{}/{}", record.provenance.adapter, record.folder);
     write_fixture(&out, &dir, record.name, &text);
 }
 
@@ -2354,6 +2364,7 @@ async fn codex_spawn_agent_past_turn() {
     };
     record_past_turn(PastTurnRecord {
         provenance,
+        folder: "subagents",
         name: "spawn_agent",
         setup: json!({
             "subagents_offered": true,
@@ -3398,4 +3409,516 @@ async fn codex_steer_cancel_then_prompt() {
 #[ignore = "needs Docker and the OpenCode harness image"]
 async fn opencode_steer_second_prompt() {
     record_opencode_steer(Steer::SecondPrompt, "opencode_steer_second_prompt").await;
+}
+
+// -------------------------------------------------------------------------------------------
+// Background tasks (`asyncTasks` declared): the shells, monitors and terminals an agent leaves
+// running past its reply, as Claude Code's and Codex's adapters report them.
+// -------------------------------------------------------------------------------------------
+
+/// The id of the `_session/async_task/stop` request the recorder sends through the `tee`'s inbox.
+const ASYNC_STOP_ID: &str = "async-stop-1";
+/// The command Claude Code leaves running that ends on its own.
+const ASYNC_BUILD: &str = "sleep 8; echo BUILD-OK";
+/// Codex's: long enough to outlive the short yield its call asks for.
+const CODEX_ASYNC_BUILD: &str = "sleep 10; echo BUILD-OK";
+/// The quiet command left running, which the recorder stops.
+const ASYNC_QUIET: &str = "sleep 600";
+/// The command of Claude Code's Monitor: one line, then it exits.
+const ASYNC_MONITOR: &str = "sleep 2; echo MONITOR-READY";
+/// What the turn's conversation answers when Claude Code tells its model that a task ended.
+const ASYNC_FOLLOWUP: &str = "FOLLOWUP: the build finished.";
+
+/// What the recorder watches for once the prompt is answered: the tool calls whose tasks it
+/// follows (each with the order the adapter announced it in, should its `toolCallId` differ), and
+/// when it stops the quiet one.
+struct AsyncWatch {
+    build: (&'static str, usize),
+    quiet: (&'static str, usize),
+    /// Stop the quiet task this long after the prompt was answered at the latest.
+    stop_after: Duration,
+    /// Stop it as soon as the build's task has ended and the wire has been quiet for 5 s.
+    early: bool,
+}
+
+impl Wire {
+    /// The `async_task_*` updates, in order.
+    fn async_updates(&self) -> impl Iterator<Item = &Value> {
+        self.0
+            .iter()
+            .filter(|m| m["method"] == "session/update")
+            .map(|m| &m["params"]["update"])
+            .filter(|u| {
+                u["sessionUpdate"]
+                    .as_str()
+                    .is_some_and(|kind| kind.starts_with("async_task_"))
+            })
+    }
+
+    /// The task the adapter announced for tool call `call`, else the `nth` it announced.
+    fn async_task_of(&self, (call, nth): (&str, usize)) -> Option<String> {
+        let spawned: Vec<&Value> = self
+            .async_updates()
+            .filter(|u| u["sessionUpdate"] == "async_task_spawned" && u["taskType"] != "turn")
+            .collect();
+        spawned
+            .iter()
+            .find(|u| u["toolCallId"] == call)
+            .or_else(|| spawned.get(nth))
+            .and_then(|u| u["asyncTaskId"].as_str().map(str::to_owned))
+    }
+
+    /// Whether the task of `call` has a state that is an end.
+    fn async_task_ended(&self, call: (&str, usize)) -> bool {
+        let Some(task) = self.async_task_of(call) else {
+            return false;
+        };
+        self.async_updates().any(|u| {
+            u["sessionUpdate"] == "async_task_state_update"
+                && u["asyncTaskId"] == task.as_str()
+                && !matches!(u["state"].as_str(), Some("running" | "paused"))
+        })
+    }
+}
+
+/// Read the wire once the prompt is answered; when `watch` says it is due, send
+/// `_session/async_task/stop` for the quiet task, then read on until its answer has come and the
+/// wire has been quiet for [`QUIET`], or for at most [`AFTER_TURN_LIMIT`].
+async fn read_async_tasks(tee: &Tee, root: &str, watch: &AsyncWatch) -> Vec<(usize, Value)> {
+    let start = tokio::time::Instant::now();
+    let (mut lines, mut changed) = (0, start);
+    let mut sent = Vec::new();
+    while start.elapsed() < AFTER_TURN_LIMIT {
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let wire = tee.wire();
+        if wire.0.len() != lines {
+            lines = wire.0.len();
+            changed = tokio::time::Instant::now();
+        }
+        let due = start.elapsed() >= watch.stop_after
+            || (watch.early
+                && wire.async_task_ended(watch.build)
+                && changed.elapsed() >= Duration::from_secs(5));
+        if sent.is_empty()
+            && due
+            && let Some(task) = wire.async_task_of(watch.quiet)
+        {
+            let stop = json!({ "jsonrpc": "2.0", "id": ASYNC_STOP_ID,
+                "method": "_session/async_task/stop",
+                "params": { "sessionId": root, "asyncTaskId": task } });
+            tee.send(&stop.to_string()).await;
+            sent.push((lines, stop));
+        }
+        let answered = wire
+            .0
+            .iter()
+            .any(|m| m["id"] == ASYNC_STOP_ID && m.get("method").is_none());
+        let nothing_to_stop = start.elapsed() >= watch.stop_after && sent.is_empty();
+        if (answered || nothing_to_stop) && changed.elapsed() >= QUIET {
+            break;
+        }
+    }
+    sent
+}
+
+/// Open a session on `launch`, run the prompt to its end, follow the tasks it leaves as `watch`
+/// says, and write the fixture `async_tasks/<name>`.
+async fn record_async_tasks(
+    tee: Tee,
+    model: ModelLog,
+    launch: Launch,
+    watch: AsyncWatch,
+    provenance: Provenance,
+    name: &str,
+    setup: Value,
+) {
+    let (conn, root) = open_session(&tee, &launch.command, launch.cwd, launch.config).await;
+    prompt_to_end(&conn, root.clone()).await;
+    let root = root.0.to_string();
+    let sent = read_async_tasks(&tee, &root, &watch).await;
+    stop_adapter(conn, launch.stop).await;
+    record_past_turn(PastTurnRecord {
+        provenance,
+        folder: "async_tasks",
+        name,
+        setup,
+        root,
+        wire: tee.wire(),
+        model: &model,
+        sent,
+    });
+}
+
+/// The input of a Monitor call, built from the schema the CLI offers: [`ASYNC_MONITOR`] and a
+/// description, and a plain value for any other field it requires.
+fn monitor_input(body: &Value) -> Option<Value> {
+    let tool = body["tools"]
+        .as_array()?
+        .iter()
+        .find(|tool| tool["name"] == "Monitor")?;
+    let schema = &tool["input_schema"];
+    let required = |name: &str| {
+        schema["required"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == name))
+    };
+    let mut input = serde_json::Map::new();
+    for (name, property) in schema["properties"].as_object()? {
+        let value = match (name.as_str(), property["type"].as_str()) {
+            ("command", _) => json!(ASYNC_MONITOR),
+            ("description", _) => json!("Wait for the ready line"),
+            (other, _) if !required(other) => continue,
+            (_, Some("number" | "integer")) => json!(30000),
+            (_, Some("boolean")) => json!(false),
+            _ => json!("x"),
+        };
+        input.insert(name.clone(), value);
+    }
+    Some(Value::Object(input))
+}
+
+/// The turn's call once its conversation holds `results` tool results: [`ASYNC_BUILD`], then
+/// [`ASYNC_QUIET`], each with Bash in the background, then a Monitor when the CLI offers one.
+fn async_task_call(body: &Value, tools: &[String], results: usize) -> Option<ToolUse> {
+    let bash = |id: &str, command: &str, description: &str| {
+        find_tool(tools, &["Bash"]).map(|name| ToolUse {
+            id: id.into(),
+            name,
+            input: json!({ "command": command, "description": description,
+                           "run_in_background": true }),
+        })
+    };
+    match results {
+        0 => bash("toolu_build", ASYNC_BUILD, "Build"),
+        1 => bash("toolu_quiet", ASYNC_QUIET, "Quiet wait"),
+        2 => Some(ToolUse {
+            id: "toolu_monitor".into(),
+            name: find_tool(tools, &["Monitor"])?,
+            input: monitor_input(body)?,
+        }),
+        _ => None,
+    }
+}
+
+/// A scripted Anthropic Messages server for the async-task scenario: the turn makes the calls of
+/// [`async_task_call`] and ends its reply `done`; a later request of the turn's conversation that
+/// holds a `<task-notification>` is answered [`ASYNC_FOLLOWUP`].
+async fn async_task_messages(State(model): State<ModelLog>, Json(body): Json<Value>) -> Response {
+    if body["stream"] != true {
+        return anthropic_message();
+    }
+    let tools = offered_tools(&body);
+    let results = tool_results(&body);
+    let notification = task_notification(&body);
+    model.offered(&body, &["Bash", "Monitor"]);
+    let next = (!tools.is_empty())
+        .then(|| async_task_call(&body, &tools, results))
+        .flatten();
+    let text = match (tools.is_empty(), notification.is_some()) {
+        (true, _) => "ok",
+        (false, true) => ASYNC_FOLLOWUP,
+        (false, false) => "done",
+    };
+    let index = model.asked(json!({
+        "conversation": conversation(&tools, false),
+        "tool_results": results,
+        "last_tool_result": last_tool_result(&body),
+        "task_notification": notification,
+        "answer": next.as_ref().map_or_else(
+            || json!(format!("text: {text}")),
+            |call| json!({ "tool_use": call.name, "input": call.input })),
+    }));
+    model.answered(index);
+    anthropic_stream(next.as_ref(), text)
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Claude Code harness image"]
+async fn claude_image_async_tasks() {
+    let tee = Tee::with_inbox();
+    let model = ModelLog::new(&tee);
+    let port = serve(
+        axum::Router::new()
+            .route("/v1/messages", post(async_task_messages))
+            .fallback(|| async { Json(json!({})) })
+            .with_state(model.clone()),
+    )
+    .await;
+    let mut launch = claude_background_launch(port, "");
+    launch.config.async_tasks = true;
+    let provenance = Provenance {
+        adapter: "claude-code",
+        adapter_package: CLAUDE_PACKAGE,
+        image: Some(claude_image()),
+        host_install: None,
+        rerecord: format!(
+            "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_IMAGE={} \
+             cargo test -p nasiko-server --test real_adapter_captures -- --ignored \
+             --test-threads=1 --exact claude_image_async_tasks",
+            claude_image()
+        ),
+    };
+    let watch = AsyncWatch {
+        build: ("toolu_build", 0),
+        quiet: ("toolu_quiet", 1),
+        stop_after: Duration::from_secs(45),
+        early: true,
+    };
+    let setup = json!({
+        "subagents_offered": true,
+        "async_tasks_declared": { "jetbrains": { "air": {
+            "version": 1, "capabilities": ["asyncTasks"] } } },
+        "turn": format!(
+            "Bash `{ASYNC_BUILD}` and Bash `{ASYNC_QUIET}`, both run_in_background: true, then a \
+             Monitor of `{ASYNC_MONITOR}` when the CLI offers one, then the reply `done`; a \
+             request holding a <task-notification> is answered `{ASYNC_FOLLOWUP}`"
+        ),
+        "permissions": "every request approved once through Nasiko's ask gate",
+        "after_turn": format!(
+            "read on; once the build's task ended and the wire was quiet for 5 s (or after {} s), \
+             sent _session/async_task/stop (id {ASYNC_STOP_ID}) for the quiet task; then read on \
+             until the wire was quiet for {} s, at most {} s",
+            watch.stop_after.as_secs(),
+            QUIET.as_secs(),
+            AFTER_TURN_LIMIT.as_secs()
+        ),
+    });
+    record_async_tasks(
+        tee,
+        model,
+        launch,
+        watch,
+        provenance,
+        "background_shells",
+        setup,
+    )
+    .await;
+}
+
+/// A scripted Responses server for Codex's async-task scenario: the turn runs
+/// [`CODEX_ASYNC_BUILD`], then [`ASYNC_QUIET`], each with `exec_command` and a short yield so it is
+/// left running, and ends its reply `done`.
+async fn codex_async_responses(State(model): State<ModelLog>, Json(body): Json<Value>) -> Response {
+    let tools = responses_tools(&body);
+    let outputs = body["input"].as_array().map_or(0, |items| {
+        items
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .count()
+    });
+    let exec = |id: &str, cmd: &str| {
+        json!({ "type": "function_call", "id": format!("fc_{id}"), "call_id": id,
+                "name": "exec_command",
+                "arguments": json!({ "cmd": cmd, "yield_time_ms": 1000 }).to_string() })
+    };
+    let item = if tools.iter().any(|t| t == "exec_command") {
+        match outputs {
+            0 => Some(exec("call_build", CODEX_ASYNC_BUILD)),
+            1 => Some(exec("call_quiet", ASYNC_QUIET)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let text = if tools.is_empty() { "ok" } else { "done" };
+    let exec_parameters = body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .find(|tool| tool["name"] == "exec_command")
+        .and_then(|tool| tool["parameters"]["properties"].as_object())
+        .map(|p| p.keys().cloned().collect::<Vec<_>>());
+    let index = model.asked(json!({
+        "conversation": conversation(&tools, false),
+        "function_call_outputs": outputs,
+        "last_input": body["input"].as_array().and_then(|items| items.last()).cloned(),
+        "exec_command_parameters": exec_parameters,
+        "answer": item.as_ref().map_or_else(
+            || json!(format!("text: {text}")),
+            |call| json!({ "function_call": call["name"], "arguments": call["arguments"] })),
+    }));
+    model.answered(index);
+    responses_stream(item.unwrap_or_else(|| {
+        json!({ "type": "message", "role": "assistant", "id": "msg_1",
+                "content": [{ "type": "output_text", "text": text }] })
+    }))
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image (NASIKO_CODEX_IMAGE)"]
+async fn codex_async_tasks() {
+    let tee = Tee::with_inbox();
+    let model = ModelLog::new(&tee);
+    let port = serve(
+        axum::Router::new()
+            .route("/v1/responses", post(codex_async_responses))
+            .with_state(model.clone()),
+    )
+    .await;
+    let (mut launch, home) = codex_launch(port);
+    // As Nasiko's turn driver offers them to Codex, and the capability under test.
+    launch.config.subagents = true;
+    launch.config.client_offer.terminal_output_meta = true;
+    launch.config.async_tasks = true;
+    let provenance = Provenance {
+        adapter: "codex",
+        adapter_package: CODEX_PACKAGE,
+        image: Some(codex_image()),
+        host_install: None,
+        rerecord: format!(
+            "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CODEX_IMAGE={} \
+             cargo test -p nasiko-server --test real_adapter_captures -- --ignored \
+             --test-threads=1 --exact codex_async_tasks",
+            codex_image()
+        ),
+    };
+    let watch = AsyncWatch {
+        build: ("call_build", 0),
+        quiet: ("call_quiet", 1),
+        stop_after: Duration::from_secs(60),
+        early: false,
+    };
+    let setup = json!({
+        "subagents_offered": true,
+        "terminal_output_meta": true,
+        "async_tasks_declared": { "jetbrains": { "air": {
+            "version": 1, "capabilities": ["asyncTasks"] } } },
+        "turn": format!(
+            "exec_command `{CODEX_ASYNC_BUILD}`, then exec_command `{ASYNC_QUIET}`, each with \
+             yield_time_ms 1000, then the reply `done`"
+        ),
+        "permissions": "every request approved once through Nasiko's ask gate",
+        "after_turn": format!(
+            "read on for {} s with no turn running, then sent _session/async_task/stop (id \
+             {ASYNC_STOP_ID}) for the quiet task; then read on until the wire was quiet for {} s, \
+             at most {} s",
+            watch.stop_after.as_secs(),
+            QUIET.as_secs(),
+            AFTER_TURN_LIMIT.as_secs()
+        ),
+    });
+    record_async_tasks(
+        tee,
+        model,
+        launch,
+        watch,
+        provenance,
+        "background_terminals",
+        setup,
+    )
+    .await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+// Claude Code loading one of its bundled skills, with an AIR capability declared (`asyncTasks`, as
+// the server declares it), so the Skill call's `_meta` names the skill.
+
+/// The bundled skills the scripted model may load: the first the CLI lists to its model.
+const SKILL_CANDIDATES: &[&str] = &["simplify", "verify", "debug", "dataviz", "code-review"];
+
+/// The first of [`SKILL_CANDIDATES`] the request lists (`- <name>:` or `- <name> (`), as Claude
+/// Code tells its model which skills the Skill tool can load.
+fn listed_skill(body: &Value) -> Option<&'static str> {
+    let text = body.to_string();
+    SKILL_CANDIDATES.iter().copied().find(|skill| {
+        text.contains(&format!("- {skill}:")) || text.contains(&format!("- {skill} ("))
+    })
+}
+
+/// A scripted Anthropic Messages server for the skill scenario: the turn's first request with
+/// tools loads [`listed_skill`] with the Skill tool, once; every other request answers `done`.
+async fn skill_messages(State(model): State<ModelLog>, Json(body): Json<Value>) -> Response {
+    if body["stream"] != true {
+        return anthropic_message();
+    }
+    let tools = offered_tools(&body);
+    model.offered(&body, &["Skill"]);
+    let loaded = model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.request["answer"]["tool_use"].is_string());
+    let skill = listed_skill(&body);
+    let next = match (find_tool(&tools, &["Skill"]), skill, loaded) {
+        (Some(name), Some(skill), false) => Some(ToolUse {
+            id: "toolu_skill".into(),
+            name,
+            input: json!({ "skill": skill }),
+        }),
+        _ => None,
+    };
+    let text = if tools.is_empty() { "ok" } else { "done" };
+    let index = model.asked(json!({
+        "conversation": conversation(&tools, false),
+        "tool_results": tool_results(&body),
+        "skill_listed": skill,
+        "answer": next.as_ref().map_or_else(
+            || json!(format!("text: {text}")),
+            |call| json!({ "tool_use": call.name, "input": call.input })),
+    }));
+    model.answered(index);
+    anthropic_stream(next.as_ref(), text)
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Claude Code harness image"]
+async fn claude_image_skill_call() {
+    let tee = Tee::with_inbox();
+    let model = ModelLog::new(&tee);
+    let port = serve(
+        axum::Router::new()
+            .route("/v1/messages", post(skill_messages))
+            .fallback(|| async { Json(json!({})) })
+            .with_state(model.clone()),
+    )
+    .await;
+    let mut launch = claude_background_launch(port, "");
+    launch.config.async_tasks = true;
+    let provenance = Provenance {
+        adapter: "claude-code",
+        adapter_package: CLAUDE_PACKAGE,
+        image: Some(claude_image()),
+        host_install: None,
+        rerecord: format!(
+            "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CLAUDE_IMAGE={} \
+             cargo test -p nasiko-server --test real_adapter_captures -- --ignored \
+             --test-threads=1 --exact claude_image_skill_call",
+            claude_image()
+        ),
+    };
+    let (conn, root) = open_session(&tee, &launch.command, launch.cwd, launch.config).await;
+    prompt_to_end(&conn, root.clone()).await;
+    // Whatever the adapter sends just after the answer (a title, usage) belongs to the record.
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    stop_adapter(conn, launch.stop).await;
+    let loaded = model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r.request["answer"]["tool_use"].is_string());
+    assert!(
+        loaded,
+        "the CLI offered no Skill tool or listed none of {SKILL_CANDIDATES:?}"
+    );
+    record_past_turn(PastTurnRecord {
+        provenance,
+        folder: "skills",
+        name: "skill_call",
+        setup: json!({
+            "subagents_offered": true,
+            "async_tasks_declared": { "jetbrains": { "air": {
+                "version": 1, "capabilities": ["asyncTasks"] } } },
+            "turn": format!(
+                "the first of {SKILL_CANDIDATES:?} the CLI lists, loaded with the Skill tool, \
+                 then the reply `done`"
+            ),
+            "permissions": "every request approved once through Nasiko's ask gate",
+        }),
+        root: root.0.to_string(),
+        wire: tee.wire(),
+        model: &model,
+        sent: Vec::new(),
+    });
 }

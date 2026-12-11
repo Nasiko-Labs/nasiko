@@ -73,6 +73,10 @@ impl Reader {
                 let arrival = if held { Arrival::Held } else { Arrival::Live };
                 Read::Event(self.event_of(notification, arrival), arrival)
             }
+            Taken::Task { task, held } => {
+                let arrival = if held { Arrival::Held } else { Arrival::Live };
+                Read::Event(SessionEvent::AsyncTask(*task), arrival)
+            }
             Taken::Commands(commands) => Read::Event(
                 SessionEvent::Root(TurnEvent::CommandsAvailable { commands }),
                 Arrival::Held,

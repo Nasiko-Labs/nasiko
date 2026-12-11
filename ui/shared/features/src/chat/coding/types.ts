@@ -65,22 +65,45 @@ export const backgroundSubagentSchema = z.looseObject({
 export type BackgroundSubagent = z.infer<typeof backgroundSubagentSchema>
 
 /**
- * A harness turn's background phase while it runs (the session's `bg:` lease): its A2A task (`tasks/resubscribe`,
- * `tasks/cancel`), since when, and its subagents. Each subagent is read on its own, so one this build cannot read drops
- * alone.
+ * One command an agent left running, as `GET /api/sessions/{id}` names it (the `task` event's fields): `state` is
+ * `running`, `completed`, `failed`, `stopped` or `lost`, read as a plain string.
  */
-export const sessionBackgroundSchema = z.looseObject({
-  task_id: z.string().min(1),
-  since: z.string().nullish(),
-  subagents: z
+export const backgroundTaskSchema = z.looseObject({
+  id: z.string().min(1),
+  kind: z.string().nullish(),
+  name: z.string().nullish(),
+  description: z.string().nullish(),
+  state: z.string().nullish(),
+  tool_call_id: z.string().nullish(),
+  /** The subagent that started it; null for the root's own. */
+  parent_id: z.string().nullish(),
+  started_at: z.string().nullish(),
+  ended_at: z.string().nullish(),
+})
+export type BackgroundTaskRow = z.infer<typeof backgroundTaskSchema>
+
+/** Each row read on its own: one this build cannot read drops alone. */
+const rowsOf = <T extends z.ZodType>(schema: T) =>
+  z
     .array(z.unknown())
     .nullish()
     .transform((rows) =>
       (rows ?? []).flatMap((row) => {
-        const read = backgroundSubagentSchema.safeParse(row)
-        return read.success ? [read.data] : []
+        const read = schema.safeParse(row)
+        return read.success ? [read.data as z.infer<T>] : []
       }),
-    ),
+    )
+
+/**
+ * A harness turn's background phase while it runs (the session's `bg:` lease): its A2A task (`tasks/resubscribe`,
+ * `tasks/cancel`), since when, its subagents and the commands left running. Each row is read on its own, so one this
+ * build cannot read drops alone. An older server sends no `tasks`.
+ */
+export const sessionBackgroundSchema = z.looseObject({
+  task_id: z.string().min(1),
+  since: z.string().nullish(),
+  subagents: rowsOf(backgroundSubagentSchema),
+  tasks: rowsOf(backgroundTaskSchema),
 })
 export type SessionBackground = z.infer<typeof sessionBackgroundSchema>
 

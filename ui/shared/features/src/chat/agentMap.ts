@@ -2,13 +2,22 @@
  * A coding session's agent map: every subagent its turns launched, from the same state each turn's card draws
  * (`shownCoding.ts` `turnCoding`), so the map and the inline rows always agree. Each entry is a subagent (or OpenCode's
  * call that delegates to another agent, which streams nothing of its own) with its card, the turn that launched it,
- * and what can be done about it. Pure: no DOM, no fetch, no clock.
+ * and what can be done about it; and each command an agent left running in the background (ACP `asyncTasks`: Claude
+ * Code's background shells, Codex's background terminals), with the call that started it when the turn has it. Pure: no
+ * DOM, no fetch, no clock.
  */
-import { codingTools, type CodingState, type CodingTool, type Subagent } from './codingEvents'
+import {
+  codingTools,
+  type CodingState,
+  type CodingTask,
+  type CodingTool,
+  type Subagent,
+} from './codingEvents'
 import {
   delegationCard,
   subagentCard,
   subagentTitle,
+  toolTarget,
   type SubagentCard,
   type SubagentPhase,
 } from './codingLog'
@@ -40,6 +49,15 @@ export type AgentEntry =
   | (EntryBase & { kind: 'subagent'; id: string; sub: Subagent; parentTitle?: string })
   /** A call that hands work to another agent (OpenCode's `task`): no id of its own to stop or read. */
   | (EntryBase & { kind: 'delegation'; tool: CodingTool })
+  /**
+   * A command left running in the background: what started it (`command`, the call's own words, when the turn has the
+   * call) and the subagent that did (`parentTitle`), when one did. No detail view: nothing to stop or read here.
+   */
+  | (EntryBase & { kind: 'task'; task: CodingTask; command?: string; parentTitle?: string })
+
+/** An agent of the map (a subagent, or a call that delegates to one): not a background command. */
+export type AgentOnly = Exclude<AgentEntry, { kind: 'task' }>
+export const isAgent = (e: AgentEntry): e is AgentOnly => e.kind !== 'task'
 
 const ACTIVE: ReadonlySet<SubagentPhase> = new Set(['asking', 'running'])
 /** Whether an entry is still at work (running, or waiting for a person's approval). */
@@ -48,6 +66,92 @@ export const atWork = (e: Pick<AgentEntry, 'card'>) => ACTIVE.has(e.card.phase)
 const startOf = (at: string | undefined) => {
   const ms = at ? Date.parse(at) : NaN
   return Number.isFinite(ms) ? ms : null
+}
+
+/**
+ * Where a background command stands, as its row's icon says it: `completed` is done, `failed` failed, `stopped`
+ * stopped. Once nothing follows it any more (`live` false), one still said to run is `unknown`, as a subagent is; so is
+ * one `lost` (carried to a harness process that no longer runs it).
+ */
+export function taskPhase(
+  task: Pick<CodingTask, 'state' | 'endedAt'>,
+  live: boolean,
+): SubagentPhase {
+  switch (task.state) {
+    case 'completed':
+      return 'done'
+    case 'failed':
+      return 'failed'
+    case 'stopped':
+      return 'stopped'
+    case 'lost':
+      return 'unknown'
+    case 'running':
+      return live ? 'running' : 'unknown'
+    default:
+      return task.endedAt ? 'done' : live ? 'running' : 'unknown'
+  }
+}
+
+/** A background command's name: its name, else its description, else "Background command". */
+export const taskTitle = (task: Pick<CodingTask, 'name' | 'description'>): string =>
+  task.name?.trim() || task.description?.trim() || agentCopy.agentMap.command
+
+/** A background command's card: its name, where it stands, and how long it ran once it ended. */
+export function taskCard(task: CodingTask, live: boolean): SubagentCard {
+  const phase = taskPhase(task, live)
+  const started = startOf(task.startedAt)
+  const ended = startOf(task.endedAt)
+  return {
+    title: taskTitle(task),
+    phase,
+    ms:
+      phase !== 'running' && started !== null && ended !== null && ended >= started
+        ? ended - started
+        : undefined,
+  }
+}
+
+/** The call `id` names in `coding` (the turn's or a subagent's): a saved reply's ids end in it (`<message>:<call>`). */
+function callOf(coding: CodingState, id: string): CodingTool | undefined {
+  const within = (s: CodingState): CodingTool | undefined => {
+    if (Object.hasOwn(s.tools, id)) return s.tools[id]
+    const key = s.order.find((k) => k.endsWith(`:${id}`))
+    return key ? s.tools[key] : undefined
+  }
+  const mine = within(coding)
+  if (mine) return mine
+  for (const subId of coding.subagentOrder) {
+    const sub = Object.hasOwn(coding.subagents, subId) ? coding.subagents[subId] : undefined
+    const theirs = sub && within(sub.coding)
+    if (theirs) return theirs
+  }
+  return undefined
+}
+
+function taskEntries(turn: MapTurn, coding: CodingState): AgentEntry[] {
+  return coding.taskOrder.flatMap((id) => {
+    const task = Object.hasOwn(coding.tasks, id) ? coding.tasks[id] : undefined
+    if (!task) return []
+    const call = task.toolCallId ? callOf(coding, task.toolCallId) : undefined
+    const parent =
+      task.parentId && Object.hasOwn(coding.subagents, task.parentId)
+        ? coding.subagents[task.parentId]
+        : undefined
+    return [
+      {
+        kind: 'task' as const,
+        key: `task:${id}`,
+        task,
+        card: taskCard(task, turn.live),
+        turnKey: turn.key,
+        turnText: turn.text,
+        startedAt: startOf(task.startedAt),
+        ...(call ? { command: toolTarget(call) } : {}),
+        ...(parent ? { parentTitle: subagentTitle(parent) } : {}),
+      },
+    ]
+  })
 }
 
 function subagentEntries(turn: MapTurn, coding: CodingState): AgentEntry[] {
@@ -104,6 +208,7 @@ export function agentEntries(turns: readonly MapTurn[]): AgentEntry[] {
     for (const entry of [
       ...subagentEntries(turn, turn.coding),
       ...delegationEntries(turn, turn.coding),
+      ...taskEntries(turn, turn.coding),
     ]) {
       const known = byKey.get(entry.key)
       byKey.set(
@@ -130,24 +235,31 @@ export function agentEntries(turns: readonly MapTurn[]): AgentEntry[] {
 }
 
 export interface AgentCounts {
+  /** The agents (subagents, and calls that delegate to one). */
   total: number
+  /** The background commands; absent is none. */
+  commands?: number
+  /** Agents and commands at work. */
   running: number
   asking: number
 }
 
 export function agentCounts(entries: readonly AgentEntry[]): AgentCounts {
+  const commands = entries.filter((e) => e.kind === 'task').length
   return {
-    total: entries.length,
+    total: entries.length - commands,
+    ...(commands ? { commands } : {}),
     running: entries.filter((e) => e.card.phase === 'running').length,
     asking: entries.filter((e) => e.card.phase === 'asking').length,
   }
 }
 
-/** "3 agents · 2 running · 1 needs approval": what the composer's chip says. */
+/** "3 agents · 1 command · 2 running · 1 needs approval": what the composer's chip says. */
 export function chipText(counts: AgentCounts): string {
   const t = agentCopy.agentMap
   return [
-    t.agents(counts.total),
+    counts.total || !counts.commands ? t.agents(counts.total) : null,
+    counts.commands ? t.commands(counts.commands) : null,
     counts.running ? t.running(counts.running) : null,
     counts.asking ? t.asking(counts.asking) : null,
   ]

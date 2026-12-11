@@ -23,6 +23,7 @@ use agent_client_protocol::v1::schema::{
     ToolKind,
 };
 use chrono::{DateTime, Utc};
+use nasiko_acp_client::{SKILL_KIND, skill_loaded};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -60,6 +61,11 @@ pub struct Event {
     /// The subagent whose activity this is (its session id); absent for the turn's own session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent: Option<String>,
+    /// On a background phase's stream: a change to a tool call the turn that launched the phase
+    /// left open (a Codex command left running), so that turn's call going on, never work of the
+    /// agent's own cycle. Absent otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub turn_call: bool,
     #[serde(flatten)]
     pub body: EventBody,
 }
@@ -93,6 +99,9 @@ pub enum EventBody {
     },
     /// What is known of one of the turn's subagents; a client merges these by `id`.
     Subagent(Box<SubagentEvent>),
+    /// What is known of one of the session's background tasks, sent whole whenever it changes; a
+    /// client merges these by `id` (`coding::tasks`).
+    Task(Box<super::tasks::KeptTask>),
     /// A person's message the agent took into the running turn, saved as `message_id`.
     Steered {
         message_id: Uuid,
@@ -124,6 +133,7 @@ impl EventBody {
             Self::Changes(_) => "changes",
             Self::Commands { .. } => "commands",
             Self::Subagent(_) => "subagent",
+            Self::Task(_) => "task",
             Self::Steered { .. } => "steered",
             Self::Warning { .. } => "warning",
             Self::Error { .. } => "error",
@@ -619,6 +629,8 @@ pub struct EventStream {
     settled: std::collections::HashSet<Uuid>,
     /// What is known of the turn's subagents.
     subagents: SubagentLog,
+    /// What is known of the session's background tasks.
+    tasks: super::tasks::TaskLog,
 }
 
 /// What a stream that goes on from an earlier one starts from ([`EventStream::seeded`]): a
@@ -634,6 +646,8 @@ pub struct StreamSeed {
     /// The `seq` the task's stream got to before this one: its first event is numbered after it.
     /// `0` for a task's first stream.
     pub last_seq: u64,
+    /// The background tasks as the earlier stream knew them.
+    pub tasks: Vec<super::tasks::KeptTask>,
 }
 
 /// A terminal as far as the stream knows it.
@@ -659,6 +673,7 @@ impl EventStream {
             order: Vec::new(),
             settled: std::collections::HashSet::new(),
             subagents: SubagentLog::default(),
+            tasks: super::tasks::TaskLog::default(),
         }
     }
 
@@ -736,6 +751,7 @@ impl EventStream {
             self.own(tool_id, subagent);
         }
         self.subagents.seed(&seed.subagents);
+        self.tasks = super::tasks::TaskLog::seeded(seed.tasks);
         self
     }
 
@@ -765,6 +781,7 @@ impl EventStream {
             session_id: self.session_id.clone(),
             turn_id: self.turn_id.clone(),
             subagent,
+            turn_call: false,
             body: super::event_mask::masked(body),
         }
     }
@@ -803,6 +820,17 @@ impl EventStream {
         self.event(EventBody::Commands { commands })
     }
 
+    /// A background task update, sent on the session of the subagent `parent` (`None`: the root):
+    /// the task as it stands now, when this changed it.
+    pub fn task(
+        &mut self,
+        parent: Option<&str>,
+        update: &nasiko_acp_client::AsyncTaskUpdate,
+    ) -> Option<Event> {
+        let task = self.tasks.observe(parent, update, Utc::now())?;
+        Some(self.event(EventBody::Task(Box::new(task))))
+    }
+
     /// A person's message the agent took into the turn.
     pub fn steered(&mut self, message_id: Uuid, text: String) -> Event {
         self.event(EventBody::Steered { message_id, text })
@@ -833,6 +861,14 @@ impl EventStream {
     /// A change to a tool call. `None` when it changes nothing a client shows.
     pub fn tool_update(&mut self, update: &ToolCallUpdate) -> Option<Event> {
         self.tool_update_in(None, update)
+    }
+
+    /// A change to a tool call the turn that launched this background phase left open, marked
+    /// `turn_call`. `None` when it changes nothing a client shows.
+    pub fn turn_call_update(&mut self, update: &ToolCallUpdate) -> Option<Event> {
+        let mut event = self.tool_update_in(None, update)?;
+        event.turn_call = true;
+        Some(event)
     }
 
     /// What one of the turn's own updates says about its subagents: one announced or patched, a
@@ -1353,7 +1389,6 @@ impl EventStream {
         }
         let mut tool = ToolEvent::default_for(&tool_id);
         tool.tool_name = changed(&mut record.name, fields.name);
-        tool.title = changed(&mut record.title, fields.title);
         // The files a call starts from are an input to its view (a path list, a Codex move's source).
         let mut locations_changed = false;
         if let Some(locations) = fields.locations {
@@ -1377,6 +1412,9 @@ impl EventStream {
             record.meta = meta;
             inputs_changed = true;
         }
+        // A skill load is titled by its skill, not by the adapter's `Load skill: <name>`.
+        let title = skill_of(record).or(fields.title);
+        tool.title = changed(&mut record.title, title);
         // The agent's first diffs, before the call runs, are its proposal and go in `args`. A
         // diff reported later is the change as applied: a block, when it differs.
         let diffs: Vec<AcpDiff> = fields
@@ -1573,10 +1611,13 @@ fn render_call(
         mcp: record.mcp.as_ref().map(McpCall::input),
     };
     let rendered = args::render_args(&call);
-    let kind = rendered
-        .as_ref()
-        .and_then(|r| r.kind)
-        .map_or_else(|| acp_kind.clone(), str::to_owned);
+    let kind = match skill_of(record) {
+        Some(_) => SKILL_KIND.to_owned(),
+        None => rendered
+            .as_ref()
+            .and_then(|r| r.kind)
+            .map_or_else(|| acp_kind.clone(), str::to_owned),
+    };
     let mut view_changed = false;
     let asked = match rendered {
         Some(rendered) => {
@@ -1935,6 +1976,15 @@ fn started(status: ToolStatus) -> bool {
     !matches!(
         status,
         ToolStatus::Pending | ToolStatus::AwaitingApproval | ToolStatus::Approved
+    )
+}
+
+/// The skill the call loads, once a frame has named it (`nasiko_acp_client::skill_loaded`).
+fn skill_of(record: &ToolRecord) -> Option<String> {
+    skill_loaded(
+        record.meta.as_ref().and_then(serde_json::Value::as_object),
+        record.name.as_deref(),
+        record.raw_input.as_ref(),
     )
 }
 
@@ -3518,5 +3568,55 @@ mod tests {
                 "a command's text names no file to read"
             );
         }
+    }
+
+    /// Claude Code loading a skill (`tests/fixtures/adapter_captures/claude-code/skills/
+    /// skill_call.json`): a `Skill` call titled `Load skill`, then the skill in its `_meta` and
+    /// input. The stream and the saved record both keep it as the skill, of kind `skill`.
+    #[test]
+    fn claudes_recorded_skill_load_streams_and_saves_as_its_skill() {
+        let fixture: serde_json::Value = serde_json::from_str(include_str!(
+            "../../tests/fixtures/adapter_captures/claude-code/skills/skill_call.json"
+        ))
+        .unwrap();
+        let updates: Vec<SessionUpdate> = fixture["frames"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|frame| serde_json::from_value(frame.get("update")?.clone()).ok())
+            .collect();
+        let mut s = stream();
+        let mut telemetry = nasiko_acp_client::TurnTelemetry::new(
+            "claude-code",
+            "Claude Code",
+            "sess_abc",
+            "turn_9",
+            "load a skill",
+            nasiko_acp_client::CapturePolicy::MetadataOnly,
+            Utc::now(),
+        );
+        let mut sent = Vec::new();
+        for update in &updates {
+            telemetry.observe(update, Utc::now());
+            match update {
+                SessionUpdate::ToolCall(call) => sent.push(json(&s.tool_call(call))),
+                SessionUpdate::ToolCallUpdate(u) => sent.extend(s.tool_update(u).map(|e| json(&e))),
+                _ => {}
+            }
+        }
+        let titles: Vec<&str> = sent.iter().filter_map(|e| e["title"].as_str()).collect();
+        assert_eq!(titles, ["Load skill", "simplify"], "{sent:#?}");
+        let kinds: Vec<&str> = sent
+            .iter()
+            .filter_map(|e| e["tool_kind"].as_str())
+            .collect();
+        assert_eq!(kinds.last(), Some(&"skill"), "{sent:#?}");
+        assert_eq!(sent.last().unwrap()["status"], "completed");
+
+        let saved = telemetry.finish(Utc::now()).unwrap().turn.tool_calls;
+        assert_eq!(
+            (saved[0].name.as_str(), saved[0].kind.as_str()),
+            ("simplify", "skill")
+        );
     }
 }

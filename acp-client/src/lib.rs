@@ -47,6 +47,7 @@
 //!
 //! NAS-836 · see `docs/TECH-2026-004-acp-coding-agent.md` §3.1/§3.4.
 
+mod async_tasks;
 mod capability;
 mod client_methods;
 mod commands;
@@ -58,6 +59,7 @@ mod modes;
 mod permission;
 mod reader;
 mod replay;
+mod skill;
 mod steering;
 mod subagents;
 mod telemetry;
@@ -65,6 +67,7 @@ mod tool_calls;
 mod transport;
 mod turn;
 
+pub use async_tasks::{AsyncTaskNotification, AsyncTaskUpdate, async_task_update};
 pub use capability::{NegotiatedCapabilities, RequiredCapabilities};
 pub use client_methods::{ClientMethods, ClientOffer};
 pub use commands::AgentCommand;
@@ -75,6 +78,7 @@ pub use modes::{AgentMode, ModeSurface, SessionModes, SetModeOutcome, current_mo
 pub use permission::{
     PermissionDelegate, PermissionPolicy, select_allow_option, select_reject_option,
 };
+pub use skill::{SKILL_KIND, skill_loaded};
 pub use steering::SteerOutcome;
 pub use telemetry::{TelemetryError, TurnTelemetry};
 pub use transport::connect_ws;

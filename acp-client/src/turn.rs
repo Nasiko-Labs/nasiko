@@ -5,6 +5,7 @@ use std::path::PathBuf;
 
 use agent_client_protocol::v1::schema::{McpServer, SessionId, SessionUpdate, StopReason};
 
+use crate::async_tasks::AsyncTaskNotification;
 use crate::commands::AgentCommand;
 use crate::error::AcpError;
 use crate::modes::SessionModes;
@@ -110,6 +111,10 @@ pub enum SessionEvent {
         /// Boxed for the same reason as [`TurnEvent::Update`].
         update: Box<SessionUpdate>,
     },
+    /// A background task update (the `asyncTasks` extension, read only when the connection
+    /// declared it: [`AcpConnectConfig::async_tasks`](crate::AcpConnectConfig::async_tasks)), on the
+    /// root session or a subagent's, as its `session_id` says. See [`crate::async_tasks`].
+    AsyncTask(AsyncTaskNotification),
 }
 
 /// When an event's update came, relative to the stream that reads it
@@ -146,13 +151,14 @@ impl TurnStream {
     }
 
     /// Await the next event of the session the turn was prompted on, or `None` once the stream is
-    /// exhausted. Its subagents' updates, when the connection offered subagents, are skipped; read
-    /// them with [`recv_with_subagents`](Self::recv_with_subagents) instead. Cancel-safe.
+    /// exhausted. Its subagents' updates, when the connection offered subagents, and its background
+    /// task updates are skipped; read them with [`recv_with_subagents`](Self::recv_with_subagents)
+    /// instead. Cancel-safe.
     pub async fn recv(&mut self) -> Option<TurnEvent> {
         loop {
             match self.recv_with_subagents().await? {
                 SessionEvent::Root(event) => return Some(event),
-                SessionEvent::Subagent { .. } => {}
+                SessionEvent::Subagent { .. } | SessionEvent::AsyncTask(_) => {}
             }
         }
     }

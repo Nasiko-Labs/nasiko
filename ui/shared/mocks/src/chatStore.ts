@@ -32,6 +32,7 @@ import {
   CODING_SESSION_LIMIT_TEXT,
   CODING_BACKGROUND_APPROVAL_PHASE,
   CODING_BACKGROUND_CARRIED_PHASE,
+  CODING_BACKGROUND_COMMANDS_PHASE,
   CODING_BACKGROUND_PHASE,
   CODING_BG_TASK,
   CODING_HITL,
@@ -546,16 +547,60 @@ function foldSubagentEvent(subs: SavedSubagent[], d: Data, replyAt: number) {
 }
 
 /**
+ * A turn's background commands as its saved reply keeps them (`coding_agent.tasks[]`): each `task` event's fields, the
+ * whole state each time.
+ */
+type SavedTask = Record<string, unknown> & { id: string }
+const TASK_STATE = [
+  'kind',
+  'name',
+  'description',
+  'state',
+  'tool_call_id',
+  'parent_id',
+  'started_at',
+  'ended_at',
+] as const
+function foldTaskEvent(tasks: SavedTask[], d: Data) {
+  if (d.event !== 'task' || typeof d.id !== 'string') return
+  let task = tasks.find((x) => x.id === d.id)
+  if (!task) {
+    task = { id: d.id }
+    tasks.push(task)
+  }
+  for (const key of TASK_STATE) if (d[key] !== undefined) task[key] = d[key]
+}
+
+/** `GET /api/sessions/{id}`'s `background.tasks[]`: each kept command, its fields or null. */
+const sessionTaskRows = (tasks: readonly SavedTask[]) =>
+  tasks.map((x) => {
+    const text = (key: (typeof TASK_STATE)[number]) => (typeof x[key] === 'string' ? x[key] : null)
+    return {
+      id: x.id,
+      kind: text('kind'),
+      name: text('name'),
+      description: text('description'),
+      state: text('state'),
+      tool_call_id: text('tool_call_id'),
+      parent_id: text('parent_id'),
+      started_at: text('started_at'),
+      ended_at: text('ended_at'),
+    }
+  })
+
+/**
  * A saved coding reply's `metadata`: its tool calls under `coding_agent`, or none when it made none; with subagents,
  * them too, and where each of the turn's own calls came in the reply (`reply_offsets`). The mock keeps those places
- * only for a turn with subagents, so the other scenarios' replies read back as they always have.
+ * only for a turn with subagents, so the other scenarios' replies read back as they always have. Background commands,
+ * when the turn left any, as `tasks`.
  */
 const codingReplyMetadata = (
   calls: readonly SavedToolCall[],
   subs: readonly SavedSubagent[] = [],
   offsets: Readonly<Record<string, number>> = {},
+  tasks: readonly SavedTask[] = [],
 ) =>
-  calls.length || subs.length
+  calls.length || subs.length || tasks.length
     ? {
         coding_agent: {
           capture_policy: 'metadata_only',
@@ -569,6 +614,7 @@ const codingReplyMetadata = (
                 })),
               }
             : {}),
+          ...(tasks.length ? { tasks: tasks.map((x) => ({ ...x })) } : {}),
         },
       }
     : null
@@ -1845,6 +1891,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     c,
     launch,
     subagents,
+    tasks,
     rewrite,
     ids,
     session,
@@ -1854,6 +1901,8 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     c: StoredChat
     launch: Promise<ChatMessage | null>
     subagents: SavedSubagent[]
+    /** The background commands its turn left (the phase's `task` events update them). */
+    tasks: SavedTask[]
     /** Rewrite the launching reply's metadata (with why the phase ended, once it has). */
     rewrite(ended: string | null): void
     ids: Parameters<typeof codingFrames>[1] & { bgTaskId: string }
@@ -1933,6 +1982,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
           started_at: typeof x.started_at === 'string' ? x.started_at : null,
           ended_at: typeof x.ended_at === 'string' ? x.ended_at : null,
         })),
+        tasks: sessionTaskRows(tasks),
       })
     const closeCycle = () => {
       const open = cycle
@@ -1980,6 +2030,13 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
           row.execution = { ...row.execution, origin: 'coding_agent', task_id: null }
           c.hitl.push(row)
           asked.add(d.id)
+          continue
+        }
+        // A background command's news: kept in the launching reply and the session's `background`.
+        if (d.event === 'task') {
+          foldTaskEvent(tasks, d)
+          rewrite(null)
+          publish()
           continue
         }
         if (typeof d.subagent === 'string' || d.event === 'subagent') {
@@ -2225,9 +2282,9 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     // Only a turn that runs starts its sandbox; one that cannot start leaves the session as it was.
     const launchesPhase =
       scenario === 'coding-background' ||
-      scenario === 'coding-background-long' ||
       scenario === 'coding-background-approval' ||
-      scenario === 'coding-background-carried'
+      scenario === 'coding-background-carried' ||
+      scenario === 'coding-background-commands'
     const runs =
       scenario === 'coding-plain' ||
       scenario === 'coding-subagents' ||
@@ -2274,6 +2331,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
     let reply = ''
     const toolCalls: SavedToolCall[] = []
     const subagents: SavedSubagent[] = []
+    const tasks: SavedTask[] = []
     /** Where each of the turn's own calls came in its reply. */
     const offsets: Record<string, number> = {}
     /** Something came after the reply's last piece: the next piece starts a paragraph (coding/reply.rs). */
@@ -2300,9 +2358,10 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
         c,
         launch,
         subagents,
+        tasks,
         rewrite: (ended) => {
           if (!savedReply) return
-          const meta = codingReplyMetadata(toolCalls, subagents, offsets)
+          const meta = codingReplyMetadata(toolCalls, subagents, offsets, tasks)
           savedReply.metadata = meta && {
             coding_agent: {
               ...meta.coding_agent,
@@ -2318,7 +2377,9 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
             ? CODING_BACKGROUND_APPROVAL_PHASE
             : scenario === 'coding-background-carried'
               ? CODING_BACKGROUND_CARRIED_PHASE
-              : CODING_BACKGROUND_PHASE,
+              : scenario === 'coding-background-commands'
+                ? CODING_BACKGROUND_COMMANDS_PHASE
+                : CODING_BACKGROUND_PHASE,
         carried: turnAsked,
       })
     }
@@ -2348,7 +2409,7 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
         if (reply.trim()) {
           savedReply = {
             ...msg(sessionId, 'assistant', reply, ctx.now()),
-            metadata: codingReplyMetadata(toolCalls, subagents, offsets),
+            metadata: codingReplyMetadata(toolCalls, subagents, offsets, tasks),
           }
           c.messages.push(savedReply)
           c.row = { ...c.row, updated_at: iso(ctx.now()) }
@@ -2401,6 +2462,11 @@ export function chatHandlers(ctx: ChatMockContext): HttpHandler[] {
             row.execution = { ...row.execution, origin: 'coding_agent', task_id: null }
             c.hitl.push(row)
             turnAsked.add(d.id)
+          }
+          // A background command is kept beside the reply, never in it.
+          if (d.event === 'task') {
+            foldTaskEvent(tasks, d)
+            continue
           }
           // A subagent's own text and calls are its own, never the reply's (coding/reply.rs).
           if (typeof d.subagent === 'string' || d.event === 'subagent') {

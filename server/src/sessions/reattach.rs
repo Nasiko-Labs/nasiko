@@ -443,6 +443,7 @@ impl Held<'_> {
                 places: taking.launch.places(),
                 message_id: Some(taking.launch.message_id),
             },
+            open_calls: taking.launch.open_calls.clone(),
             terminals,
         }))
     }
@@ -587,8 +588,11 @@ impl Held<'_> {
             entry,
             parts,
             launch,
+            open_calls,
             terminals,
         } = on;
+        let open_calls =
+            entry.followed_calls(crate::sessions::background::OpenCalls::of(open_calls));
         BackgroundPhase {
             task_id: self.task_id.clone(),
             entry,
@@ -604,6 +608,7 @@ impl Held<'_> {
             launch,
             questions: parts.questions,
             terminals,
+            open_calls,
             turn_registration: None,
         }
     }
@@ -725,7 +730,8 @@ impl PhaseParts {
     fn of(state: &AppState, taking: &mut TakingUp, root: &SessionId) -> Self {
         let directory = TurnSubagents::default();
         directory.set_root(root);
-        let subagents = SubagentRecorder::resumed(directory.clone(), &taking.launch.subagents);
+        let subagents = SubagentRecorder::resumed(directory.clone(), &taking.launch.subagents)
+            .with_tasks(crate::coding::tasks::read_stored(&taking.launch.tasks));
         let carried = taking.carried.take();
         if let Some(carried) = &carried {
             carried.introduce(&directory);
@@ -780,6 +786,8 @@ struct PhaseOn {
     entry: BackgroundEntry,
     parts: PhaseParts,
     launch: LaunchedReply,
+    /// The calls its turn left open that its launching reply still records running.
+    open_calls: Vec<String>,
     terminals: Option<OpenTerminals>,
 }
 

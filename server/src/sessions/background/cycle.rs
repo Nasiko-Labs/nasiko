@@ -96,6 +96,7 @@ impl Cycles {
             tool_calls,
             places: parts.places,
             subagents: Vec::new(),
+            tasks: Vec::new(),
             duration_ms: elapsed_ms(started_at, now),
             kind: ReplyKind::Background {
                 task_id: self.task_id.clone(),

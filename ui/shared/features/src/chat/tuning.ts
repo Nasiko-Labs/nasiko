@@ -144,6 +144,8 @@ const DEFAULTS = {
    * 8 KB).
    */
   MAX_SUBAGENTS: 100,
+  /** A coding session's background commands tracked per turn (`task` events, a saved reply's `tasks`). */
+  MAX_CODING_TASKS: 100,
   MAX_SUBAGENT_TEXT_CHARS: 8_000,
   /** A subagent's task longer than this (characters, or lines) shows folded, with Show all. */
   SUBAGENT_PROMPT_FOLD_CHARS: 280,

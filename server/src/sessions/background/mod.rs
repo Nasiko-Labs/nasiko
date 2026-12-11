@@ -120,6 +120,7 @@ use crate::coding::permission::TurnDeadline;
 use crate::coding::subagents::SubagentRecorder;
 use crate::sessions::model::SessionRow;
 use cycle::Cycles;
+pub(crate) use end::OpenCalls;
 use end::RootRule;
 
 /// What an `active_turn_id` held by a background phase begins with. No A2A task id does, and a
@@ -200,6 +201,10 @@ pub(crate) struct BackgroundEntry {
     /// The replica's stop (`ShutdownSignal`): once it fires, the phase gives its session up for
     /// another replica to take it up again ([`release`]). `None` never stops it so.
     pub shutdown: Option<crate::shutdown::ShutdownSignal>,
+    /// Whether a root tool call the turn leaves open is work the phase follows: Codex reports a
+    /// command it leaves running as a background task only after the prompt is answered, its call
+    /// open until the command exits (`codex/async_tasks/background_terminals.json`).
+    follows_open_calls: bool,
 }
 
 impl BackgroundEntry {
@@ -218,6 +223,10 @@ impl BackgroundEntry {
             process: None,
             approvals: None,
             shutdown: None,
+            follows_open_calls: matches!(
+                crate::coding::proxy::CodingAgentKind::from_harness_id(harness_id),
+                Ok(crate::coding::proxy::CodingAgentKind::Codex)
+            ),
         }
     }
 
@@ -252,6 +261,43 @@ impl BackgroundEntry {
         true
     }
 
+    /// Fold a background task update into the carried replies when it is news of one of their
+    /// tasks, which then is not the turn's. Whether it was.
+    pub(crate) fn carried_task_news(
+        &mut self,
+        update: &nasiko_acp_client::AsyncTaskUpdate,
+    ) -> bool {
+        let Some(carried) = self
+            .carried
+            .as_mut()
+            .filter(|carried| carried.is_task_news(update))
+        else {
+            return false;
+        };
+        carried.observe_task(update);
+        true
+    }
+
+    /// Of the root calls a turn left `open`, those the phase that follows it waits for: all of them
+    /// for a harness whose work goes on in them (Codex), none for another, whose open call is no
+    /// work the phase could see end.
+    pub(crate) fn followed_calls(&self, open: OpenCalls) -> OpenCalls {
+        if self.follows_open_calls {
+            open
+        } else {
+            OpenCalls::default()
+        }
+    }
+
+    /// Whether a background task runs: one the turn started, or a carried one.
+    pub(crate) fn tasks_running(&self, subagents: &SubagentRecorder) -> bool {
+        subagents.tasks_running()
+            || self
+                .carried
+                .as_ref()
+                .is_some_and(CarriedSubagents::tasks_running)
+    }
+
     /// The subagents at work: the turn's own and the carried ones.
     pub(crate) fn at_work(&self, subagents: &SubagentRecorder) -> HashSet<String> {
         let mut at_work = subagents.at_work();
@@ -270,22 +316,33 @@ impl BackgroundEntry {
         questions: &crate::coding::questions::TurnQuestions,
     ) -> crate::coding::events::StreamSeed {
         let mut known = subagents.known();
+        let mut tasks = subagents.kept_tasks();
         if let Some(carried) = &self.carried {
             known.extend(carried.known());
+            tasks.extend(carried.known_tasks());
         }
         crate::coding::events::StreamSeed {
             subagents: known,
             tool_owners: questions.calls_asked_on(&self.at_work(subagents)),
             last_seq: 0,
+            tasks,
         }
     }
 
     /// The id of a background phase to follow a turn whose prompt was just answered, when phases
-    /// are on and a subagent (its own, or a carried one) is still at work; `None` when the turn
-    /// simply ends.
-    pub(crate) fn task_for(&self, subagents: &SubagentRecorder) -> Option<String> {
+    /// are on and work goes on: a subagent (its own, or a carried one) at work, a background task
+    /// running, or, for a harness whose work goes on in them, a root tool call left `open`; `None`
+    /// when the turn simply ends.
+    pub(crate) fn task_for(
+        &self,
+        subagents: &SubagentRecorder,
+        open: &OpenCalls,
+    ) -> Option<String> {
         let enabled = !self.limits.max.is_zero();
-        (enabled && !self.at_work(subagents).is_empty()).then(|| uuid::Uuid::new_v4().to_string())
+        let works = !self.at_work(subagents).is_empty()
+            || self.tasks_running(subagents)
+            || (self.follows_open_calls && !open.is_empty());
+        (enabled && works).then(|| uuid::Uuid::new_v4().to_string())
     }
 }
 
@@ -322,7 +379,7 @@ mod tests {
             ..on
         };
         assert_eq!(
-            BackgroundEntry::for_harness(&on, "codex").task_for(&subagents),
+            BackgroundEntry::for_harness(&on, "codex").task_for(&subagents, &OpenCalls::default()),
             None
         );
         let announce: SessionUpdate = serde_json::from_value(serde_json::json!({
@@ -332,11 +389,11 @@ mod tests {
         subagents.observe(None, &announce);
         assert!(
             BackgroundEntry::for_harness(&on, "codex")
-                .task_for(&subagents)
+                .task_for(&subagents, &OpenCalls::default())
                 .is_some()
         );
         assert_eq!(
-            BackgroundEntry::for_harness(&off, "codex").task_for(&subagents),
+            BackgroundEntry::for_harness(&off, "codex").task_for(&subagents, &OpenCalls::default()),
             None
         );
     }

@@ -267,7 +267,8 @@ export type ChatScenario =
  * whose agent hands work to a subagent that starts one of its own and asks for an approval (`coding-subagents`), one
  * whose two subagents work on after its answer, in a background phase of their own (`coding-background`; with
  * `coding-background-approval` one of them asks for an approval while the phase runs, with `coding-background-carried`
- * the turn asked it and answered with it still pending), one whose turn carries on a subagent an earlier turn started
+ * the turn asked it and answered with it still pending, with `coding-background-commands` its agent also leaves the build
+ * running in the background), one whose turn carries on a subagent an earlier turn started
  * (`coding-carried`: sent while `coding-background`'s writer works), one
  * that says part of its reply and then fails (`coding-fails-midway`, opened the same way), a turn that never starts
  * (`coding-session-limit`, `coding-start-failed`), and three refusals before any frame (`coding-busy` HTTP 409
@@ -277,9 +278,9 @@ export type CodingScenario =
   | 'coding-plain'
   | 'coding-subagents'
   | 'coding-background'
-  | 'coding-background-long'
   | 'coding-background-approval'
   | 'coding-background-carried'
+  | 'coding-background-commands'
   | 'coding-carried'
   | 'coding-fails-midway'
   | 'coding-session-limit'
@@ -948,126 +949,6 @@ const codingBackground: MockFrame[] = [
   codingCompleted(CODING_BG_REPLY, { background_task_id: CODING_BG_TASK }),
 ]
 
-/** `coding-background-long`'s third subagent: real-session sizes, for stress-testing the work log and the agent map. */
-export const CODING_LONG_SUBAGENT = `${CODING_SESSION}:subagent:9`
-export const CODING_LONG_TITLE = 'UI prettier check'
-const longCommands = [
-  'ls /workspace/nasiko-cloud-rs/ui',
-  'cat /workspace/nasiko-cloud-rs/ui/package.json | grep -n prettier',
-  'cat /workspace/nasiko-cloud-rs/ui/.prettierrc.json',
-  'cat /workspace/nasiko-cloud-rs/ui/.prettierignore',
-  'node --version && npm --version && npx --version',
-  'mkdir -p /tmp/prettier-check && cd /tmp/prettier-check && npm init -y',
-  'cd /tmp/prettier-check && npm install prettier@3.9.9 prettier-plugin-tailwindcss@0.8.1 tailwindcss@4.3.3',
-  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --version',
-  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --check . --plugin prettier-plugin-tailwindcss',
-  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --check "shared/**/*.{ts,tsx,css,md}"',
-  'cd /workspace/nasiko-cloud-rs/ui && git status --short',
-  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "apps/**/*.{ts,tsx}"',
-  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "oss/**/*.{ts,tsx}"',
-  'cd /workspace/nasiko-cloud-rs/ui && cat .nvmrc',
-  'rm -rf /tmp/prettier-check',
-  'cd /workspace/nasiko-cloud-rs/ui && git status --short && git diff --stat',
-]
-const longTask = [
-  'Run the frontend formatting check (Prettier) for the UI at /workspace/nasiko-cloud-rs/ui and report the result. CHECK ONLY: do not modify any file in the repo (never `prettier --write` or `npm run format`).',
-  '',
-  "The repo's check is `format:check` in ui/package.json: `prettier --check .`, run from ui/. package.json pins `prettier` 3.9.9 and `prettier-plugin-tailwindcss` 0.8.1. Find and read the Prettier config and .prettierignore so you know which plugins and ignores apply.",
-  '',
-  'Environment constraints:',
-  '- ui/node_modules does not exist. Installing the whole pnpm workspace is heavy; prefer installing only what the check needs into a separate temp dir such as /tmp/prettier-check, and run that prettier against ui/ with the repo config.',
-  '- Node here is v22 (ui/.nvmrc asks for 24) and there is no python. npm and npx are available.',
-  "- A long cargo build is running in the background in this repo. Don't touch target/ or run cargo.",
-  '',
-  'Report back: pass or fail, the exact command you ran, the prettier version and which plugins loaded; if it fails, the count of files flagged and their paths (just the list, not diffs); any caveat that might make your result differ from CI.',
-].join('\n')
-export const CODING_LONG_REPORT = [
-  '**Result: pass.** `prettier --check .` from ui/ reports every file formatted.',
-  '',
-  '- Command: `/tmp/prettier-check/node_modules/.bin/prettier --check .` run from `/workspace/nasiko-cloud-rs/ui`',
-  '- Prettier 3.9.9 with `prettier-plugin-tailwindcss` 0.8.1 (loaded from `.prettierrc.json`); `.prettierignore` skips `dist/`, `storybook-static/` and the generated route tree.',
-  '- 2,131 files checked, 0 flagged.',
-  '',
-  'Caveats: Node 22 here, 24 in CI (Prettier does not depend on it); the temp install resolved `tailwindcss` 4.3.3, the version the plugin reads the stylesheet with. Nothing in the repo was changed: `git status` is clean, and /tmp/prettier-check was removed.',
-].join('\n')
-const longFacts = {
-  id: CODING_LONG_SUBAGENT,
-  parent_id: null,
-  parent_tool_id: 'toolu_bg_long',
-  title: CODING_LONG_TITLE,
-  role: 'general-purpose',
-  model: { id: 'claude-opus-5-5', name: 'Opus 5.5' },
-}
-/** The long subagent from start to its report: 16 shell calls titled "Bash" as Claude Code names them, one failing. */
-const longSubagentFrames = (seq: number): MockFrame[] => [
-  {
-    data: subagentEvent(seq, { ...longFacts, state: 'running', tool_calls: 0, prompt: longTask }),
-    delayMs: 30,
-  },
-  ...longCommands.map((cmd, i) => ({
-    data: childEvent(seq + 1 + i, CODING_LONG_SUBAGENT, {
-      event: 'tool',
-      tool_id: `${CODING_LONG_SUBAGENT}:call-${i + 1}`,
-      tool_kind: 'execute',
-      title: 'Bash',
-      status: i === 6 ? 'failed' : 'completed',
-      args: { view: 'command', cmd },
-    }),
-    delayMs: 15,
-  })),
-  {
-    data: childEvent(
-      seq + 1 + longCommands.length,
-      CODING_LONG_SUBAGENT,
-      { event: 'message', text: CODING_LONG_REPORT },
-      CODING_LONG_REPORT,
-    ),
-    delayMs: 20,
-  },
-  {
-    data: subagentEvent(seq + 2 + longCommands.length, {
-      ...longFacts,
-      state: 'idle',
-      stop_reason: 'end_turn',
-      ended_at: codingTsAfter(17 * 60_000 + 57_000),
-      tool_calls: longCommands.length,
-      report: CODING_LONG_REPORT,
-    }),
-    delayMs: 20,
-  },
-]
-/**
- * `coding-background`'s turn with a third subagent the size of a real one (a long task, 16 calls, a long report), for
- * stress-testing the work log and the agent map; its phase is `coding-background`'s.
- */
-const codingBackgroundLong: MockFrame[] = (() => {
-  const head = codingBackground.slice(0, 3)
-  const extra = longSubagentFrames(3)
-  const next = 3 + extra.length
-  return [
-    ...head,
-    ...extra,
-    {
-      data: childEvent(next, CODING_BG_MAPPER, {
-        event: 'tool',
-        tool_id: `${CODING_BG_MAPPER}:call-1`,
-        tool_kind: 'search',
-        title: 'Search for router definitions',
-        status: 'completed',
-        args: { view: 'paths', op: 'search', paths: [], count: 0, query: 'router.' },
-      }),
-      delayMs: 40,
-    },
-    {
-      data: codingEvent(next + 1, { event: 'message', text: CODING_BG_REPLY }, CODING_BG_REPLY),
-      delayMs: 60,
-    },
-    { data: codingEvent(next + 2, { event: 'message', text: CODING_BG_REPLY, final: true }) },
-    backgroundNamed(),
-    codingCompleted(CODING_BG_REPLY, { background_task_id: CODING_BG_TASK }),
-  ]
-})()
-
 /** One of the background phase's frames: the same coding frames a turn sends, under the phase's own task. */
 const bgEvent = (body: { event: string } & Record<string, unknown>, text?: string) =>
   codingEvent(0, body, text)
@@ -1215,6 +1096,112 @@ export const CODING_BACKGROUND_PHASE: BackgroundFrame[] = [
     data: bgEvent({ event: 'message', text: CODING_BG_CYCLES[1] }, CODING_BG_CYCLES[1]),
     delayMs: 200,
   },
+]
+
+// ── A turn that also leaves commands running in the background (ACP `asyncTasks`, coding/events.rs `task`) ──────────
+
+/** Claude Code's background shells (`claude-code/async_tasks/background_shells.json`): the CLI's own shell ids. */
+export const CODING_BG_BUILD = 'b0denx6a0'
+export const CODING_BG_BUILD_NAME = 'Build the app'
+export const CODING_BG_BUILD_COMMAND = 'npm run build'
+export const CODING_BG_LINT = 'b4lint7q2'
+export const CODING_BG_LINT_NAME = 'Lint the project'
+const buildCall = 'toolu_bg_build'
+const lintCall = 'toolu_bg_lint'
+/** What `coding-background-commands`' turn answers, its agents and its build still at work. */
+export const CODING_BG_COMMANDS_REPLY =
+  "I've started two agents in the background and left the build running. I'll report back when they finish."
+
+/** A `task` event: the whole state of one background command each time. */
+const taskBody = (body: Record<string, unknown>) => ({
+  event: 'task',
+  kind: 'shell',
+  parent_id: null,
+  started_at: CODING_TS,
+  ...body,
+})
+const buildTask = { id: CODING_BG_BUILD, name: CODING_BG_BUILD_NAME, tool_call_id: buildCall }
+const lintTask = { id: CODING_BG_LINT, name: CODING_BG_LINT_NAME, tool_call_id: lintCall }
+/** A root Bash call run in the background: it completes at once, its command goes on. */
+const backgroundedCall = (seq: number, toolId: string, cmd: string) =>
+  codingEvent(seq, {
+    event: 'tool',
+    tool_id: toolId,
+    tool_kind: 'execute',
+    title: cmd,
+    status: 'completed',
+    args: { view: 'command', cmd, cwd: '/workspace' },
+  })
+
+/** The bundled skill `coding-background-commands`' agent loads first (`claude-code/skills/skill_call.json`). */
+export const CODING_SKILL = 'simplify'
+/** A skill load as the stream reports it: `Load skill` of kind `other` at first, then named by its skill, of kind `skill`. */
+const skillLoad = (title: string, kind: string, status: string) => ({
+  event: 'tool',
+  tool_id: 'toolu_skill',
+  tool_kind: kind,
+  title,
+  status,
+})
+
+/**
+ * `coding-background-commands`' turn: as `coding-background`'s, and its agent loads a skill, then runs the build and the
+ * linter in the background (Bash `run_in_background`); the linter ends during the turn, the build still runs when it answers.
+ */
+const codingBackgroundCommands: MockFrame[] = [
+  codingBackground[0]!,
+  {
+    data: subagentEvent(1, {
+      ...mapperFacts,
+      state: 'running',
+      tool_calls: 0,
+      prompt: CODING_BG_MAPPER_TASK,
+    }),
+    delayMs: 60,
+  },
+  {
+    data: subagentEvent(2, {
+      ...writerFacts,
+      state: 'running',
+      tool_calls: 0,
+      prompt: CODING_BG_WRITER_TASK,
+    }),
+    delayMs: 40,
+  },
+  { data: codingEvent(3, skillLoad('Load skill', 'other', 'pending')), delayMs: 40 },
+  { data: codingEvent(4, skillLoad(CODING_SKILL, 'skill', 'completed')), delayMs: 20 },
+  { data: backgroundedCall(5, buildCall, CODING_BG_BUILD_COMMAND), delayMs: 40 },
+  { data: codingEvent(6, taskBody({ ...buildTask, state: 'running' })), delayMs: 20 },
+  { data: backgroundedCall(7, lintCall, 'npm run lint'), delayMs: 40 },
+  { data: codingEvent(8, taskBody({ ...lintTask, state: 'running' })), delayMs: 20 },
+  {
+    data: codingEvent(
+      9,
+      taskBody({ ...lintTask, state: 'completed', ended_at: codingTsAfter(3_000) }),
+    ),
+    delayMs: 60,
+  },
+  {
+    data: codingEvent(
+      10,
+      { event: 'message', text: CODING_BG_COMMANDS_REPLY },
+      CODING_BG_COMMANDS_REPLY,
+    ),
+    delayMs: 60,
+  },
+  { data: codingEvent(11, { event: 'message', text: CODING_BG_COMMANDS_REPLY, final: true }) },
+  backgroundNamed(),
+  codingCompleted(CODING_BG_COMMANDS_REPLY, { background_task_id: CODING_BG_TASK }),
+]
+
+/** `coding-background-commands`' phase: as `CODING_BACKGROUND_PHASE`, the build ending before the agent's last cycle. */
+export const CODING_BACKGROUND_COMMANDS_PHASE: BackgroundFrame[] = [
+  ...CODING_BACKGROUND_PHASE.slice(0, -1),
+  {
+    data: bgEvent(taskBody({ ...buildTask, state: 'completed', ended_at: codingTsAfter(16_000) })),
+    delayMs: 200,
+  },
+  ...CODING_BACKGROUND_PHASE.slice(-1),
 ]
 
 const writerBash = `${CODING_BG_WRITER}:call-2`
@@ -1863,10 +1850,11 @@ export const CHAT_SCENARIOS: Record<ChatScenario, MockFrame[]> = {
   'coding-plain': codingPlain,
   'coding-subagents': codingSubagents,
   'coding-background': codingBackground,
-  'coding-background-long': codingBackgroundLong,
   // The same turn; its phase is `CODING_BACKGROUND_APPROVAL_PHASE` (chatStore.ts picks it by scenario).
   'coding-background-approval': codingBackground,
   'coding-background-carried': codingBackgroundCarried,
+  // Its phase is `CODING_BACKGROUND_COMMANDS_PHASE`.
+  'coding-background-commands': codingBackgroundCommands,
   'coding-carried': codingCarried,
   'coding-fails-midway': codingFailsMidway,
   'coding-session-limit': [

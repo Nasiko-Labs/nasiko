@@ -25,9 +25,12 @@ import {
   applyCoding,
   emptyCoding,
   subagentOf,
+  taskOf,
+  withTask,
   type CodingEvent,
   type CodingLogItem,
   type CodingState,
+  type CodingTask,
   type CodingTool,
   type Subagent,
 } from '../codingEvents'
@@ -206,6 +209,9 @@ function withCodingEvent(before: BackgroundState, e: CodingEvent): BackgroundSta
   // A replay (a new read gets the task's recent frames again, with their `seq`): what was folded once is not again.
   if (e.kind !== 'mode' && e.seq !== undefined && e.seq <= before.lastSeq) return before
   const s = seen(before, e)
+  // A call the turn left open (Codex) going on: the turn's own call, never work of a cycle. Its end is saved on the
+  // turn's reply, which the page reads again once the phase is over.
+  if (e.kind === 'tool' && e.turnCall) return s
   if (rootWork(e)) return inCycle(s, e)
   // The mode a cycle runs in, said once at the phase's start: kept with the cycle that is open, if any.
   if (e.kind === 'mode') return openCycle(s) ? inCycle(s, e) : s
@@ -332,8 +338,14 @@ export function cycleTag(m: Pick<ChatMessage, 'role' | 'metadata'>): CycleTag | 
   }
 }
 
-/** The session's own word on a running phase's subagents, as facts to lay over a turn's (`overlaySubagentFacts`). */
-export function sessionBackgroundNews(bg: SessionBackground): CodingState {
+/**
+ * The session's own word on a running phase's subagents and background commands, as facts to lay over a turn's
+ * (`overlaySubagentFacts`).
+ */
+export function sessionBackgroundNews(
+  bg: Pick<SessionBackground, 'task_id' | 'since' | 'subagents'> &
+    Partial<Pick<SessionBackground, 'tasks'>>,
+): CodingState {
   const subagents: Record<string, Subagent> = {}
   const order: string[] = []
   for (const row of bg.subagents) {
@@ -357,7 +369,22 @@ export function sessionBackgroundNews(bg: SessionBackground): CodingState {
     }
     order.push(row.id)
   }
-  return { ...emptyCoding(), subagents, subagentOrder: order }
+  let news: CodingState = { ...emptyCoding(), subagents, subagentOrder: order }
+  for (const row of bg.tasks ?? []) {
+    if (row.kind === 'turn') continue
+    news = withTask(news, {
+      id: row.id,
+      kind: row.kind ?? undefined,
+      name: row.name ?? undefined,
+      description: row.description ?? undefined,
+      state: row.state ?? undefined,
+      toolCallId: row.tool_call_id ?? undefined,
+      parentId: row.parent_id ?? null,
+      startedAt: row.started_at ?? undefined,
+      endedAt: row.ended_at ?? undefined,
+    })
+  }
+  return news
 }
 
 const own = <T>(record: Record<string, T>, key: string): T | undefined =>
@@ -463,7 +490,8 @@ function adopt(s: CodingState, sub: Subagent): CodingState {
 type Merge = (known: Subagent, news: Subagent) => Subagent
 
 function overlay(base: CodingState, over: CodingState, merge: Merge): CodingState {
-  if (!over.subagentOrder.length && !Object.keys(over.approvals).length) return base
+  if (!over.subagentOrder.length && !Object.keys(over.approvals).length && !over.taskOrder.length)
+    return base
   let s = base
   for (const id of over.subagentOrder) {
     const news = subagentOf(over, id)
@@ -471,13 +499,19 @@ function overlay(base: CodingState, over: CodingState, merge: Merge): CodingStat
     const known = subagentOf(s, id)
     s = known ? { ...s, subagents: { ...s.subagents, [id]: merge(known, news) } } : adopt(s, news)
   }
+  // A later word on a background command replaces what was known of it, its start kept the earliest.
+  for (const id of over.taskOrder) {
+    const news = taskOf(over, id)
+    if (news) s = withTask(s, news)
+  }
   return { ...s, approvals: { ...s.approvals, ...over.approvals } }
 }
 
 /**
  * `over`'s subagents (a background phase's news) laid over a turn's own: what it says of a known one replaces what was
  * known, its own work is added to what that one had done, and one the turn never saw joins it. Their approvals join the
- * turn's, so a request a subagent asked for in the background is drawn in that subagent's row. `base` is never mutated.
+ * turn's, so a request a subagent asked for in the background is drawn in that subagent's row. Its background commands
+ * are laid over the turn's the same way. `base` is never mutated.
  */
 export const overlaySubagents = (base: CodingState, over: CodingState): CodingState =>
   overlay(base, over, (known, news) => ({
@@ -497,16 +531,26 @@ const approvalOf = (a: CodingState['approvals'][string]): string | undefined =>
   a.subagent ?? a.askedBy?.id
 
 /**
- * `s`'s subagents that `keep` takes (and their approvals), as news to lay over another turn (`overlaySubagents`); null
- * when it takes none. Nothing of the turn's own work comes with them.
+ * `s`'s subagents that `keep` takes (and their approvals), and its background commands that `keepTask` takes, as news to
+ * lay over another turn (`overlaySubagents`); null when it takes none. Nothing of the turn's own work comes with them.
  */
-export function pickSubagents(s: CodingState, keep: (id: string) => boolean): CodingState | null {
+export function pickSubagents(
+  s: CodingState,
+  keep: (id: string) => boolean,
+  keepTask: (id: string) => boolean = () => false,
+): CodingState | null {
   const order = s.subagentOrder.filter(keep)
-  if (!order.length) return null
+  const taskOrder = s.taskOrder.filter(keepTask)
+  if (!order.length && !taskOrder.length) return null
   const subagents: Record<string, Subagent> = {}
   for (const id of order) {
     const sub = subagentOf(s, id)
     if (sub) subagents[id] = sub
+  }
+  const tasks: Record<string, CodingTask> = {}
+  for (const id of taskOrder) {
+    const task = taskOf(s, id)
+    if (task) tasks[id] = task
   }
   const approvals = Object.fromEntries(
     Object.entries(s.approvals).filter(([, a]) => {
@@ -514,7 +558,7 @@ export function pickSubagents(s: CodingState, keep: (id: string) => boolean): Co
       return who !== undefined && keep(who)
     }),
   )
-  return { ...emptyCoding(), subagents, subagentOrder: order, approvals }
+  return { ...emptyCoding(), subagents, subagentOrder: order, approvals, tasks, taskOrder }
 }
 
 /**

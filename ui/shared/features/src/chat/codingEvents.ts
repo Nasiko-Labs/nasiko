@@ -19,6 +19,8 @@
  *   `thought`, `plan`, `tool` and `approval` events carry the envelope field `subagent` (its id); they are its own log,
  *   never the turn's reply, and its calls' ids are `<subagent>:<call id>`, so they never meet the turn's own.
  * - `changes`: the turn's changed files, by path; `source` says whether git or the agent's own diffs said so.
+ * - `task`: a command the agent left running in the background (ACP `asyncTasks`: Claude Code's background shells,
+ *   Codex's background terminals), its whole state each time; merged by `id`. Kept for the agent map, never in the log.
  * The legacy `tool_call` frame is not read here. A call's `blocks` (what it produced) are kept only as text, and only
  * for a call that delegates to another agent (OpenCode's `task`), whose card shows it as the report.
  *
@@ -157,6 +159,8 @@ const toolEventSchema = z.looseObject({
   event: z.literal('tool'),
   seq: lenient(z.number()),
   subagent: subagentTag,
+  /** A background phase's update of a call its turn left open (Codex): the turn's own call, not the phase's work. */
+  turn_call: lenient(z.boolean()),
   tool_id: z.string().min(1),
   tool_kind: lenient(z.string()),
   tool_name: lenient(z.string()),
@@ -295,6 +299,26 @@ const subagentEventSchema = z.looseObject({
   tool_calls: lenient(z.number()),
   prompt: lenient(z.string()),
   report: lenient(z.string()),
+})
+
+/**
+ * A command the agent left running (`coding/events.rs`'s `task` event, from ACP `asyncTasks`): `kind` is the adapter's
+ * task type (`shell`, `workflow`, …), `state` `running`, `completed`, `failed`, `stopped` or `lost` (read as a plain
+ * string). `parent_id` names the subagent whose session started it; the envelope's `subagent` says the same.
+ */
+const taskEventSchema = z.looseObject({
+  event: z.literal('task'),
+  seq: lenient(z.number()),
+  subagent: subagentTag,
+  id: z.string().min(1),
+  kind: lenient(z.string()),
+  name: lenient(z.string()),
+  description: lenient(z.string()),
+  state: lenient(z.string()),
+  tool_call_id: lenient(z.string()),
+  parent_id: lenient(z.string().nullable()),
+  started_at: lenient(z.string()),
+  ended_at: lenient(z.string()),
 })
 
 /** A fact about the turn, not about one call (`changes_incomplete`). */
@@ -454,11 +478,28 @@ export interface Subagent extends SubagentFacts {
   coding: CodingState
 }
 
+/** A command the agent left running in the background, as its `task` events (or a saved reply) said. */
+export interface CodingTask {
+  id: string
+  /** The adapter's task type: `shell`, `workflow`, … */
+  kind?: string
+  name?: string
+  description?: string
+  /** `running`, `completed`, `failed`, `stopped`, `lost`, or another word. */
+  state?: string
+  /** The call that started it, in its session's transcript. */
+  toolCallId?: string
+  /** The subagent whose session started it; `null` for the turn's own. */
+  parentId?: string | null
+  startedAt?: string
+  endedAt?: string
+}
+
 /** The events a subagent's own log takes (the turn's own approvals map keeps its approvals). */
 type SubagentActivity = Extract<CodingEvent, { kind: 'tool' | 'plan' | 'message' | 'thought' }>
 
 export type CodingEvent =
-  | { kind: 'tool'; seq?: number; subagent?: string; tool: CodingTool }
+  | { kind: 'tool'; seq?: number; subagent?: string; turnCall?: boolean; tool: CodingTool }
   | { kind: 'approval'; seq?: number; approval: CodingApproval }
   | { kind: 'plan'; seq?: number; subagent?: string; entries: PlanEntry[] }
   | { kind: 'message'; seq?: number; subagent?: string; text: string; final: boolean }
@@ -467,6 +508,7 @@ export type CodingEvent =
   | { kind: 'error'; seq?: number; failure: CodingFailure }
   | { kind: 'changes'; seq?: number; files: FileDiff[]; removed: string[]; source?: string }
   | { kind: 'subagent'; seq?: number; facts: SubagentFacts }
+  | { kind: 'task'; seq?: number; task: CodingTask }
   | { kind: 'mode'; frame: ModeFrame }
 
 export interface CodingState {
@@ -512,6 +554,9 @@ export interface CodingState {
   subagentOrder: string[]
   /** The subagent that acted last, while `latest` is `subagent`. */
   latestSubagent: string | null
+  /** The commands the agent (or one of its subagents) left running, by id, with the order they were first seen. */
+  tasks: Record<string, CodingTask>
+  taskOrder: string[]
 }
 
 export const emptyCoding = (): CodingState => ({
@@ -533,6 +578,8 @@ export const emptyCoding = (): CodingState => ({
   subagents: {},
   subagentOrder: [],
   latestSubagent: null,
+  tasks: {},
+  taskOrder: [],
 })
 
 /** The text a call produced (its `text` blocks), cut to what a card shows; `undefined` when it produced none. */
@@ -571,6 +618,7 @@ export function parseCodingEvent(d: Record<string, unknown>): CodingEvent | null
         kind: 'tool',
         seq: t.seq,
         subagent: t.subagent,
+        ...(t.turn_call ? { turnCall: true } : {}),
         tool: {
           id: t.tool_id,
           kind: t.tool_kind,
@@ -678,6 +726,27 @@ export function parseCodingEvent(d: Record<string, unknown>): CodingEvent | null
           toolCalls: a.tool_calls,
           prompt: a.prompt,
           report: a.report,
+        },
+      }
+    }
+    case 'task': {
+      const r = taskEventSchema.safeParse(d)
+      // Claude Code's own unprompted cycle is a task too (`turn`); the server sends none, and none is listed.
+      if (!r.success || r.data.kind === 'turn') return null
+      const t = r.data
+      return {
+        kind: 'task',
+        seq: t.seq,
+        task: {
+          id: t.id,
+          kind: t.kind,
+          name: t.name,
+          description: t.description,
+          state: t.state,
+          toolCallId: t.tool_call_id,
+          parentId: t.parent_id ?? t.subagent ?? null,
+          startedAt: t.started_at,
+          endedAt: t.ended_at,
         },
       }
     }
@@ -789,6 +858,35 @@ function withSubagent(s: CodingState, facts: SubagentFacts): CodingState {
   return { ...placed(s, sub), latest: 'subagent', latestSubagent: sub.id }
 }
 
+/** The earlier of two instants as the server wrote them (one that doesn't parse loses to one that does). */
+export function earliestAt(a: string | undefined, b: string | undefined): string | undefined {
+  if (!a || !b) return a ?? b
+  const [ta, tb] = [Date.parse(a), Date.parse(b)]
+  if (Number.isNaN(tb)) return a
+  return Number.isNaN(ta) || tb < ta ? b : a
+}
+
+/** `known` with what a later word says of the same command: its fields that it sets, its start the earliest known. */
+export function laterTask(known: CodingTask | undefined, news: CodingTask): CodingTask {
+  const merged = merge(known, news)
+  const startedAt = earliestAt(known?.startedAt, news.startedAt)
+  return startedAt === undefined ? merged : { ...merged, startedAt }
+}
+
+/** `s` with `task` merged into its commands (a new one past the cap is not tracked). */
+export function withTask(s: CodingState, task: CodingTask): CodingState {
+  const prev = own(s.tasks, task.id)
+  if (!prev && s.taskOrder.length >= tuning.MAX_CODING_TASKS) return s
+  return {
+    ...s,
+    tasks: { ...s.tasks, [task.id]: laterTask(prev, task) },
+    taskOrder: prev ? s.taskOrder : [...s.taskOrder, task.id],
+  }
+}
+
+/** A command the turn knows, by id. */
+export const taskOf = (s: CodingState, id: string): CodingTask | undefined => own(s.tasks, id)
+
 /**
  * A subagent's own message, thought, plan or call, folded into its log as the turn's own are into the turn's (its text
  * is never the turn's reply). Activity from a subagent no `subagent` event reported is still kept: it is placed under
@@ -820,6 +918,9 @@ export function applyCoding(s: CodingState, e: CodingEvent): CodingState {
   switch (e.kind) {
     case 'subagent':
       return withSubagent(next, e.facts)
+    // A command is the turn's, whoever started it (its `parentId` says which subagent): never in a log.
+    case 'task':
+      return withTask(next, e.task)
     case 'tool': {
       const prev = own(next.tools, e.tool.id)
       // A flood of calls: stop tracking new ones rather than grow without bound.
@@ -1011,7 +1112,8 @@ export function hasCodingContent(s: CodingState): boolean {
     s.thoughts !== '' ||
     s.mode !== null ||
     s.notices.length > 0 ||
-    s.subagentOrder.length > 0
+    s.subagentOrder.length > 0 ||
+    s.taskOrder.length > 0
   )
 }
 

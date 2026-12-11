@@ -52,6 +52,7 @@ use uuid::Uuid;
 use super::carried::{AT_WORK, is_at_work, mark_lost};
 use super::{LEASE_PREFIX, lease_turn_id};
 use crate::coding::lifecycle::TurnLease;
+use crate::coding::tasks;
 use crate::coding::turn::BackgroundEnd;
 use crate::sessions::model::SessionRow;
 use crate::sessions::process::{HarnessProcess, Reached};
@@ -71,6 +72,11 @@ pub(crate) struct Interrupted {
     pub process: Option<HarnessProcess>,
     /// Its `coding_agent.subagents`, as last written.
     pub subagents: Vec<Value>,
+    /// Its `coding_agent.tasks`, as last written.
+    pub tasks: Vec<Value>,
+    /// The ids of its saved tool calls still `running` or `pending`: the calls its turn left open
+    /// (a Codex command left running), which a phase taken up again still follows.
+    pub open_calls: Vec<String>,
     /// Whether it records an end (`background_ended`).
     pub ended: bool,
     /// Whether its phase was stopping its subagents when it let its session go
@@ -84,14 +90,16 @@ type LaunchRow = (
     DateTime<Utc>,
     Option<sqlx::types::Json<HarnessProcess>>,
     Option<sqlx::types::Json<Vec<Value>>>,
+    Option<sqlx::types::Json<Vec<Value>>>,
+    Option<sqlx::types::Json<Vec<Value>>>,
     bool,
     bool,
 );
 
 impl Interrupted {
-    /// Whether it last recorded a subagent at work.
+    /// Whether it last recorded work: a subagent at work, or a background task running.
     pub(crate) fn has_work(&self) -> bool {
-        self.subagents.iter().any(is_at_work)
+        self.subagents.iter().any(is_at_work) || self.tasks.iter().any(tasks::stored_running)
     }
 
     /// The subagents it last recorded at work, which a connection taking it up adopts.
@@ -125,7 +133,8 @@ pub(crate) async fn launching_reply(
 ) -> sqlx::Result<Option<Interrupted>> {
     let row: Option<LaunchRow> = sqlx::query_as(
         "SELECT id, timestamp, metadata #> '{coding_agent,process}', \
-                metadata #> '{coding_agent,subagents}', \
+                metadata #> '{coding_agent,subagents}', metadata #> '{coding_agent,tasks}', \
+                metadata #> '{coding_agent,tool_calls}', \
                 metadata #> '{coding_agent,background_ended}' IS NOT NULL, \
                 COALESCE(metadata #> '{coding_agent,background_released,stop_asked}' = 'true', false) \
          FROM chat_messages \
@@ -138,16 +147,29 @@ pub(crate) async fn launching_reply(
     .fetch_optional(db)
     .await?;
     Ok(row.map(
-        |(message_id, launched_at, process, subagents, ended, stop_asked)| Interrupted {
-            message_id,
-            task_id: task_id.to_owned(),
-            launched_at,
-            process: process.map(|process| process.0),
-            subagents: subagents.map(|kept| kept.0).unwrap_or_default(),
-            ended,
-            stop_asked,
+        |(message_id, launched_at, process, subagents, tasks, calls, ended, stop_asked)| {
+            Interrupted {
+                message_id,
+                task_id: task_id.to_owned(),
+                launched_at,
+                process: process.map(|process| process.0),
+                subagents: subagents.map(|kept| kept.0).unwrap_or_default(),
+                tasks: tasks.map(|kept| kept.0).unwrap_or_default(),
+                open_calls: still_open(calls.map(|kept| kept.0).unwrap_or_default()),
+                ended,
+                stop_asked,
+            }
         },
     ))
+}
+
+/// The ids of the saved tool calls in `calls` still `running` or `pending`.
+fn still_open(calls: Vec<Value>) -> Vec<String> {
+    calls
+        .into_iter()
+        .filter(|call| matches!(call["status"].as_str(), Some("running" | "pending")))
+        .filter_map(|call| call["id"].as_str().map(str::to_owned))
+        .collect()
 }
 
 /// What becomes of a phase given up without an end.
@@ -294,12 +316,14 @@ pub(crate) async fn record_end(
     let Ending { reason, lose } = ending;
     let at = Utc::now();
     let lost = lose.then(|| Value::Array(mark_lost(&launch.subagents, at)));
+    let lost_tasks = lose.then(|| Value::Array(tasks::mark_lost(&launch.tasks, at)));
     let ended = serde_json::json!({ "reason": reason.as_str(), "at": at });
     let recorded = sqlx::query(
         "UPDATE chat_messages \
          SET metadata = jsonb_set( \
                CASE WHEN $3::jsonb IS NULL THEN metadata \
-                    ELSE jsonb_set(metadata, '{coding_agent,subagents}', $3::jsonb) END, \
+                    ELSE jsonb_set(jsonb_set(metadata, '{coding_agent,subagents}', $3::jsonb), \
+                                   '{coding_agent,tasks}', $6::jsonb) END, \
                '{coding_agent,background_ended}', \
                COALESCE(metadata #> '{coding_agent,background_released}', '{}'::jsonb) || $2) \
          WHERE id = $1 AND metadata ? 'coding_agent' \
@@ -312,6 +336,7 @@ pub(crate) async fn record_end(
     .bind(lost.map(sqlx::types::Json))
     .bind(&lease.owner)
     .bind(lease.fence)
+    .bind(lost_tasks.map(sqlx::types::Json))
     .execute(db)
     .await;
     match recorded {
@@ -360,8 +385,12 @@ pub(crate) async fn close_interrupted(db: &PgPool, lease: &TurnLease, except: Op
     }
 }
 
-/// A launching reply whose subagents lived in a process that stopped.
-type InProcessRow = (Uuid, Option<sqlx::types::Json<Vec<Value>>>);
+/// A launching reply whose subagents and tasks lived in a process that stopped.
+type InProcessRow = (
+    Uuid,
+    Option<sqlx::types::Json<Vec<Value>>>,
+    Option<sqlx::types::Json<Vec<Value>>>,
+);
 
 /// The harness process `process` of `session_id` stopped (a suspend, a forced restart of its
 /// harness): write every subagent the session's launching replies recorded at work in it lost, and
@@ -369,7 +398,8 @@ type InProcessRow = (Uuid, Option<sqlx::types::Json<Vec<Value>>>);
 /// A reply rewritten since it was read is left to whoever wrote it. Best effort: logged.
 pub(crate) async fn lose_in_process(db: &PgPool, session_id: &str, process: &HarnessProcess) {
     let rows: sqlx::Result<Vec<InProcessRow>> = sqlx::query_as(&format!(
-        "SELECT m.id, m.metadata #> '{{coding_agent,subagents}}' FROM chat_messages m \
+        "SELECT m.id, m.metadata #> '{{coding_agent,subagents}}', \
+                m.metadata #> '{{coding_agent,tasks}}' FROM chat_messages m \
          WHERE m.session_id = $1 AND m.role = 'assistant' \
            AND m.metadata #> '{{coding_agent,background_task_id}}' IS NOT NULL \
            AND m.metadata #> '{{coding_agent,process}}' = $2 \
@@ -388,23 +418,32 @@ pub(crate) async fn lose_in_process(db: &PgPool, session_id: &str, process: &Har
     };
     let at = Utc::now();
     let stopped = serde_json::json!({ "reason": BackgroundEnd::Stopped.as_str(), "at": at });
-    for (message_id, subagents) in rows {
+    for (message_id, subagents, tasks) in rows {
         let stored = subagents
             .as_ref()
             .map(|kept| kept.0.clone())
             .unwrap_or_default();
+        let stored_tasks = tasks
+            .as_ref()
+            .map(|kept| kept.0.clone())
+            .unwrap_or_default();
         let lost = Value::Array(mark_lost(&stored, at));
+        let lost_tasks = Value::Array(tasks::mark_lost(&stored_tasks, at));
         let written = sqlx::query(
             "UPDATE chat_messages \
-             SET metadata = jsonb_set(jsonb_set(metadata, '{coding_agent,subagents}', $2), \
+             SET metadata = jsonb_set(jsonb_set(jsonb_set(metadata, '{coding_agent,subagents}', $2), \
+                   '{coding_agent,tasks}', $5), \
                    '{coding_agent,background_ended}', \
                    COALESCE(metadata #> '{coding_agent,background_ended}', $3)) \
-             WHERE id = $1 AND metadata #> '{coding_agent,subagents}' IS NOT DISTINCT FROM $4",
+             WHERE id = $1 AND metadata #> '{coding_agent,subagents}' IS NOT DISTINCT FROM $4 \
+               AND metadata #> '{coding_agent,tasks}' IS NOT DISTINCT FROM $6",
         )
         .bind(message_id)
         .bind(sqlx::types::Json(&lost))
         .bind(sqlx::types::Json(&stopped))
         .bind(&subagents)
+        .bind(sqlx::types::Json(&lost_tasks))
+        .bind(&tasks)
         .execute(db)
         .await;
         if let Err(e) = written {
@@ -511,9 +550,22 @@ mod tests {
             launched_at: Utc::now(),
             process: Some(process("boot", 1)),
             subagents: vec![json!({ "id": "worker", "state": state, "reply_offset": 4 })],
+            tasks: Vec::new(),
+            open_calls: Vec::new(),
             ended: false,
             stop_asked: false,
         }
+    }
+
+    #[test]
+    fn a_saved_call_still_running_or_pending_is_one_its_turn_left_open() {
+        let calls = vec![
+            json!({ "id": "a", "status": "running" }),
+            json!({ "id": "b", "status": "pending" }),
+            json!({ "id": "c", "status": "succeeded" }),
+            json!({ "status": "running" }),
+        ];
+        assert_eq!(still_open(calls), ["a", "b"]);
     }
 
     const HOUR: Duration = Duration::from_secs(3600);

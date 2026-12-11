@@ -220,7 +220,7 @@ impl OwnedTurn {
             }
         };
         outlet.started();
-        let frames = crate::coding::sse::frames(
+        let frames = crate::coding::sse::frames_seeded(
             started.events,
             crate::coding::sse::StreamIds {
                 task_id,
@@ -233,6 +233,7 @@ impl OwnedTurn {
                     agent_id: target.agent_id,
                 })),
             },
+            started.seed,
         );
         futures::pin_mut!(frames);
         while let Some(frame) = futures::StreamExt::next(&mut frames).await {
@@ -385,6 +386,9 @@ fn not_started_reason(error: &CodingTurnError, session_id: &str) -> (&'static st
 /// A turn that has started: its events, and its sandbox's workspace to read diffs from.
 struct StartedTurn {
     events: mpsc::UnboundedReceiver<CodingTurnEvent>,
+    /// What the turn's stream starts from: the tasks earlier replies left alive, as they stood
+    /// before this connection read anything, so their news this turn reads goes out as theirs.
+    seed: crate::coding::events::StreamSeed,
     files: Arc<dyn crate::coding::files::SessionFiles>,
     /// What the turn's approval cards were shown with, which its answers are held to.
     approvals: Arc<ApprovalGuard>,
@@ -1237,6 +1241,13 @@ async fn begin_prompt(
     // process they live in, and the terminals they hold.
     let reached = process.as_ref().map(|reached| &reached.process);
     let mut carried = background::confirm_carried(&state.db, lease, carried, reached).await;
+    let seed = crate::coding::events::StreamSeed {
+        tasks: carried
+            .as_ref()
+            .map(background::CarriedSubagents::known_tasks)
+            .unwrap_or_default(),
+        ..Default::default()
+    };
     if let Some(carried) = &carried {
         background::adopt_carried_subagents(&conn, &req.session, carried);
         background::adopt_kept_terminals(&state.db, ctx.session_id(), carried, &terminals).await;
@@ -1368,6 +1379,7 @@ async fn begin_prompt(
     tokio::spawn(driver.run());
     Ok(StartedTurn {
         events,
+        seed,
         files,
         approvals,
     })
@@ -1448,6 +1460,7 @@ async fn take_session_up(
         rule: RootRule::for_harness(&req.target.harness_id),
         carried: up.carried,
         directory: &ctx.subagents,
+        out_tx: Some(up.out_tx),
     })
     .await;
     Ok(acp_session)
@@ -1546,6 +1559,7 @@ pub(super) fn client_side(
 ) -> ClientSide {
     ClientSide {
         offer: crate::coding::client_methods::offer_for(harness_id),
+        async_tasks: crate::coding::client_methods::reports_async_tasks(harness_id),
         gate: Some(mode_gate(mode)),
         events: events.clone(),
         terminals: crate::coding::client_methods::TurnTerminals::default(),
@@ -1913,6 +1927,8 @@ struct ShimTarget<'a> {
 /// what Nasiko learns of them is reported (TECH-2026-019 §4, §7).
 pub(super) struct ClientSide {
     pub(super) offer: nasiko_acp_client::ClientOffer,
+    /// Whether the agent's adapter is asked to report its background tasks (`coding::tasks`).
+    async_tasks: bool,
     gate: Option<GateSpec>,
     events: mpsc::UnboundedSender<CodingTurnEvent>,
     /// The terminals the agent opens this turn, released when the turn ends.
@@ -2130,6 +2146,7 @@ impl ShimLink {
             // A harness that runs subagents (Claude Code) shows them as their own sessions, which
             // the turn streams and keeps; one that does not ignores the offer.
             subagents: true,
+            async_tasks: client.async_tasks,
             ..Default::default()
         };
         let headers = upgrade_headers(&self.routing, bearer);

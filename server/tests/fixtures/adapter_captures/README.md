@@ -147,6 +147,45 @@ Things a reader of these files should know:
     a message came from only in `usage_update` `_meta` (`_claude/origin`).
   - The scripted model names every message `msg_1`, so Claude Code merges the turn's assistant
     messages into one (`assistant: tool_use, tool_use` in a `layout`); a real model's would be apart.
+- A skill load (`claude-code/skills/skill_call.json`, recorded 2026-12-11 in the harness image,
+  `claude_image_skill_call`): with `asyncTasks` declared, as the server declares it, the scripted model
+  loads the first bundled skill the CLI lists (`simplify`) with the `Skill` tool. The call is
+  `tool_call` (`name: "Skill"`, title `Load skill`, kind `other`, `_meta.claudeCode.toolName`), then a
+  `tool_call_update` naming the skill (`_meta.jetbrains.air.skill.name`, `rawInput.skill`, title
+  `Load skill: simplify`), then `completed` with `rawOutput` `Launching skill: simplify`. No permission
+  request.
+- Background tasks (`*/async_tasks/`, recorded 2026-12-11 in the harness images,
+  `claude_image_async_tasks` and `codex_async_tasks`): the client declares the AIR extension's
+  `asyncTasks` capability at `initialize` (`_meta.jetbrains.air = {"version": 1, "capabilities":
+  ["asyncTasks"]}`) beside `subagents`, and the adapters report the commands a turn leaves running
+  as `async_task_spawned`, `async_task_progress` and `async_task_state_update` session updates (not
+  in the ACP schema; our client logs them as undecodable and drops them). The turn leaves a command
+  that ends on its own (`sleep 8|10; echo BUILD-OK`) and a quiet one (`sleep 600`) running and ends
+  its reply; the recorder reads on, then stops the quiet one with `_session/async_task/stop`
+  (`{sessionId, asyncTaskId}`, id `async-stop-1`, answered `{"stopped": true}`, kept as an `answer`
+  frame). Same fields as the subagent files. What they show:
+  - Claude Code (`background_shells`): Bash with `run_in_background: true`. Each shell is announced
+    during the turn, right after its permission request (`taskType: "shell"`, `name` and
+    `description` the call's description, `canStop`, `showInTranscript: false`, `toolCallId`; the
+    `asyncTaskId` is the CLI's shell id), then a progress update carries its `outputFilePath` (under
+    `/tmp/claude-<uid>/`, outside the workspace). The Bash call itself completes at once, its last
+    `tool_call_update` marked `_meta.jetbrains.air.asyncTasks.backgrounded`. When the build ends
+    (`state: "completed"`), the CLI starts a model turn of its own on the task notification; the
+    adapter wraps it in a task of its own (`taskType: "turn"`, `name: "Claude is working"`,
+    `description` the notification's summary, no `toolCallId`), whose text and `usage_update`
+    (`_claude/origin` `task-notification`) come between its spawn and its `completed`. The stop is
+    `state: "stopped"`, then the adapter's acknowledgement as transcript text (`> **Task stopped by
+    user:** Quiet wait.`): the client declares no `notice` support. The CLI's `Monitor` tool was not
+    offered, so no monitor was recorded. Declaring `asyncTasks` also adds
+    `_meta.jetbrains.air.commandTitle` to the Bash call's first update.
+  - Codex (`background_terminals`): `exec_command` with `yield_time_ms: 1000`. The calls stay
+    `in_progress` through the turn; only after `turn_end` is each one marked `backgrounded` and
+    announced (`taskType: "shell"`, `name` the command, `asyncTaskId` and `toolCallId` the call id; no
+    description, no output file). The build's end comes with no turn running: its output in
+    `_meta.terminal_output`, `state: "completed"`, then the call's own `completed` update with its
+    `terminal_exit`. The stop is `state: "stopped"`, the answer, and the call's `failed` update
+    (exit 137). Codex starts no turn on its own; its one later model request is a prompt-suggestion
+    side request that writes nothing to the wire.
 - The model is a scripted server on the recording machine; no real model ran.
 - Paths are `/tmp/...` inside the container (OpenCode, Codex) or `/tmp/capture-ws/...` on the
   machine (Claude Code). Ids (`toolCallId` is the script's, `sessionId`, `turn_id`) are random.
@@ -234,6 +273,14 @@ and `codex_steer_*` for `second_prompt`, `steering_request` and `cancel_then_pro
     cargo test -p nasiko-server --test real_adapter_captures \
       -- --ignored --test-threads=1 _steer_
 
+Background tasks (needs Docker and both harness images):
+
+    NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures \
+    NASIKO_CLAUDE_IMAGE=nasiko/harness-claude-code:0.1.0 \
+    NASIKO_CODEX_IMAGE=nasiko/harness-codex:0.1.0 \
+    cargo test -p nasiko-server --test real_adapter_captures \
+      -- --ignored --test-threads=1 _async_tasks
+
 A re-recording replaces the files, so review the diff: a changed shape is what these are for.
 Record a new adapter version into the same files only after bumping the pin in
 `oss/agents/harnesses/<harness>/Dockerfile`, and say so in the commit.
@@ -256,3 +303,7 @@ Record a new adapter version into the same files only after bumping the pin in
   a second message sent while the model's answer streams rather than while it thinks.
 - OpenCode's subagents: its `task` tool runs the subagent inside the tool call unless
   `OPENCODE_EXPERIMENTAL_BACKGROUND_SUBAGENTS=true`, which the image does not set.
+- Background tasks: Claude Code's `Monitor` (not offered by the CLI in the image), its workflow tasks,
+  a shell a subagent leaves running, a stop of the `turn` task, the client declaring `notice`
+  support, and what `session/load` does to a task still running. OpenCode has no such tasks: its
+  model backgrounds a command with `&`, which nothing reports.

@@ -61,6 +61,14 @@ pub fn offer_for(harness_id: &str) -> ClientOffer {
     }
 }
 
+/// Whether the adapter of the harness `harness_id` reports the work its agent leaves running past
+/// a reply as background tasks (`coding::tasks`), when asked: Claude Code's and Codex's do
+/// (`tests/fixtures/adapter_captures/{claude-code,codex}/async_tasks/`); OpenCode's has no such
+/// thing.
+pub fn reports_async_tasks(harness_id: &str) -> bool {
+    matches!(harness_id, "claude-code" | "codex")
+}
+
 /// The mode's answer to one write or command, and what to show for it.
 struct Judged {
     allowed: bool,

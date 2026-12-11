@@ -110,6 +110,45 @@ fn meta_text<'a>(
     value.as_str()
 }
 
+/// A session's own tool calls reported and not yet completed or failed, kept from its updates.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OpenCalls(HashSet<String>);
+
+impl OpenCalls {
+    /// The calls `ids`, open.
+    pub(crate) fn of(ids: impl IntoIterator<Item = String>) -> Self {
+        Self(ids.into_iter().collect())
+    }
+
+    /// Keep them current from `update`.
+    pub(crate) fn track(&mut self, update: &SessionUpdate) {
+        let (id, status) = match update {
+            SessionUpdate::ToolCall(call) => (&call.tool_call_id.0, Some(call.status)),
+            SessionUpdate::ToolCallUpdate(change) => (&change.tool_call_id.0, change.fields.status),
+            _ => return,
+        };
+        match status {
+            Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
+                self.0.remove(id.as_ref());
+            }
+            Some(_) => {
+                self.0.insert(id.to_string());
+            }
+            None => {}
+        }
+    }
+
+    /// Whether none is open.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The ids of those open.
+    pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+}
+
 /// What a background phase knows of whether its root is idle, kept from the root's updates, the
 /// moments its subagents stop or start working, and whether the root waits for a person.
 #[derive(Debug)]
@@ -125,7 +164,7 @@ pub(crate) struct RootWatch {
     /// Whether a cycle that opened after the subagents last went idle has closed (Claude Code).
     cycle_closed: bool,
     /// The root's tool calls reported and not yet completed or failed.
-    open_calls: HashSet<String>,
+    open_calls: OpenCalls,
     /// Whether the root waits for a person's answer.
     asking: bool,
     last_root_frame: Instant,
@@ -142,7 +181,7 @@ impl RootWatch {
             seq: 0,
             cycle_opened: None,
             cycle_closed: false,
-            open_calls: HashSet::new(),
+            open_calls: OpenCalls::default(),
             asking: false,
             last_root_frame: now,
             subagents_idle_since: None,
@@ -153,7 +192,7 @@ impl RootWatch {
     pub(crate) fn root(&mut self, update: &SessionUpdate, now: Instant) -> RootNews {
         self.seq += 1;
         self.last_root_frame = now;
-        self.track_calls(update);
+        self.open_calls.track(update);
         if is_work(update) && self.cycle_opened.is_none() {
             self.cycle_opened = Some(self.seq);
         }
@@ -167,7 +206,17 @@ impl RootWatch {
         news
     }
 
-    /// Whether any subagent is at work, as of `now`.
+    /// The root's tool calls its turn left open: the root is busy until each is completed or failed.
+    pub(crate) fn adopt_open_calls(&mut self, open: OpenCalls) {
+        self.open_calls = open;
+    }
+
+    /// Stop waiting for the root calls `ids`: the phase no longer follows them.
+    pub(crate) fn forget_calls(&mut self, ids: &HashSet<String>) {
+        self.open_calls.0.retain(|id| !ids.contains(id));
+    }
+
+    /// Whether any subagent (or background task, which counts as one here) is at work, as of `now`.
     pub(crate) fn note_subagents(&mut self, at_work: bool, now: Instant) {
         self.seq += 1;
         match (at_work, self.subagents_idle_since) {
@@ -226,7 +275,7 @@ impl RootWatch {
     /// Whether the root is at work whatever its harness last said: a tool call of its open, or a
     /// person asked.
     fn root_busy(&self) -> bool {
-        self.asking || !self.open_calls.is_empty() || self.says_idle == Some(false)
+        self.asking || !self.open_calls.0.is_empty() || self.says_idle == Some(false)
     }
 
     /// A cycle closed: it ends the phase only if it opened after the subagents last went idle,
@@ -236,24 +285,6 @@ impl RootWatch {
         self.cycle_closed = self
             .subagents_idle_since
             .is_some_and(|(_, idle_at)| opened > idle_at);
-    }
-
-    /// Keep the root's open tool calls current from `update`.
-    fn track_calls(&mut self, update: &SessionUpdate) {
-        let (id, status) = match update {
-            SessionUpdate::ToolCall(call) => (&call.tool_call_id.0, Some(call.status)),
-            SessionUpdate::ToolCallUpdate(change) => (&change.tool_call_id.0, change.fields.status),
-            _ => return,
-        };
-        match status {
-            Some(ToolCallStatus::Completed | ToolCallStatus::Failed) => {
-                self.open_calls.remove(id.as_ref());
-            }
-            Some(_) => {
-                self.open_calls.insert(id.to_string());
-            }
-            None => {}
-        }
     }
 
     /// The root's silence counts from its last frame, never from before the subagents went idle:
@@ -369,6 +400,139 @@ mod tests {
     fn a_codex_phase_ends_when_its_children_are_idle_and_its_thread_said_idle() {
         // 24: the child goes idle; the root's thread said idle before the prompt was answered.
         assert_eq!(ends_at(CODEX_SPAWN_AGENT, RootRule::ThreadStatus), Some(24));
+    }
+
+    const CLAUDE_TASKS: &str = include_str!(
+        "../../../tests/fixtures/adapter_captures/claude-code/async_tasks/background_shells.json"
+    );
+    const CODEX_TASKS: &str = include_str!(
+        "../../../tests/fixtures/adapter_captures/codex/async_tasks/background_terminals.json"
+    );
+
+    /// What a recorded background-task run comes to, replayed as a turn and the phase after it read
+    /// it: every update through the ACP client's reading of task updates, the stream's event builder
+    /// and the phase's end rule (a running task counts as work at work).
+    #[derive(Debug, Default)]
+    struct TaskReplay {
+        /// Each `task` event the stream sent: the task's id and state.
+        events: Vec<(String, String)>,
+        /// Whether a turn's own call was still open when the prompt was answered.
+        open_at_answer: bool,
+        /// Whether a task ran when the prompt was answered.
+        running_at_answer: bool,
+        /// The frames on which a cycle of the agent's own closed.
+        cycles_closed: Vec<usize>,
+        /// The frame the phase ends on.
+        ends_at: Option<usize>,
+    }
+
+    fn replay_tasks(fixture: &str, rule: RootRule) -> TaskReplay {
+        use crate::coding::events::{EventBody, EventStream};
+        let parsed: Value = serde_json::from_str(fixture).unwrap();
+        let root = parsed["root_session_id"].as_str().unwrap();
+        let mut stream = EventStream::new("s".into(), "t".into(), "agent".into());
+        let mut tasks = crate::coding::tasks::TaskLog::default();
+        let mut open = OpenCalls::default();
+        let mut watch: Option<RootWatch> = None;
+        let mut replay = TaskReplay::default();
+        let start = Instant::now();
+        for (n, frame) in parsed["frames"].as_array().unwrap().iter().enumerate() {
+            let now = start + Duration::from_secs(n as u64 + 1);
+            if frame.get("turn_end").is_some() {
+                replay.open_at_answer = !open.is_empty();
+                replay.running_at_answer = tasks.any_running();
+                let mut phase_watch = RootWatch::new(rule, now);
+                phase_watch.adopt_open_calls(open.clone());
+                watch = Some(phase_watch);
+                continue;
+            }
+            let (Some(raw), Some(session)) = (frame.get("update"), frame["session_id"].as_str())
+            else {
+                continue;
+            };
+            let parent = (session != root).then_some(session);
+            if let Some(task) = nasiko_acp_client::async_task_update(raw) {
+                tasks.observe(parent, &task, chrono::Utc::now());
+                if let Some(event) = stream.task(parent, &task)
+                    && let EventBody::Task(kept) = event.body
+                {
+                    replay.events.push((kept.id, kept.state));
+                }
+            } else if !raw["sessionUpdate"]
+                .as_str()
+                .unwrap()
+                .starts_with("async_task")
+            {
+                let update: SessionUpdate = serde_json::from_value(raw.clone()).unwrap();
+                match watch.as_mut() {
+                    None => open.track(&update),
+                    Some(watch) if parent.is_none() => {
+                        if matches!(watch.root(&update, now), RootNews::CycleClosed(_)) {
+                            replay.cycles_closed.push(n);
+                        }
+                    }
+                    Some(_) => {}
+                }
+            }
+            if let Some(watch) = watch.as_mut() {
+                watch.note_subagents(tasks.any_running(), now);
+                if replay.ends_at.is_none() && watch.finished(now) {
+                    replay.ends_at = Some(n);
+                }
+            }
+        }
+        replay
+    }
+
+    fn task_states(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(id, state)| ((*id).to_owned(), (*state).to_owned()))
+            .collect()
+    }
+
+    #[test]
+    fn claudes_background_shells_hold_the_phase_past_the_follow_up_their_end_starts() {
+        let replay = replay_tasks(CLAUDE_TASKS, RootRule::CycleMarker);
+        assert_eq!(
+            replay.events,
+            task_states(&[
+                ("b0denx6a0", "running"),
+                ("b8lxm9egi", "running"),
+                ("b0denx6a0", "completed"),
+                ("b8lxm9egi", "stopped"),
+            ]),
+            "each shell started and ended; the cycle's own task is no task"
+        );
+        assert!(replay.running_at_answer, "a phase follows the turn");
+        assert!(!replay.open_at_answer);
+        // 21: the cycle the build's end started closes, while the quiet shell still runs.
+        assert_eq!(replay.cycles_closed, [21]);
+        assert_eq!(
+            replay.ends_at, None,
+            "not while the quiet shell ran; after its stop, the notice Claude wrote opened a cycle \
+             only its safety net closes"
+        );
+    }
+
+    #[test]
+    fn codexs_terminals_announced_after_the_answer_hold_the_phase_until_their_calls_end() {
+        let replay = replay_tasks(CODEX_TASKS, RootRule::ThreadStatus);
+        assert_eq!(
+            replay.events,
+            task_states(&[
+                ("call_build", "running"),
+                ("call_quiet", "running"),
+                ("call_build", "completed"),
+                ("call_quiet", "stopped"),
+            ])
+        );
+        assert!(
+            replay.open_at_answer && !replay.running_at_answer,
+            "Codex names no task before its answer, only calls left open"
+        );
+        // 25: the quiet terminal's call ends, the last open one.
+        assert_eq!(replay.ends_at, Some(25));
     }
 
     #[test]
