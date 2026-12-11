@@ -101,6 +101,9 @@ pub struct GitHubRepo {
 pub struct CloneArchive {
     /// In-memory `tar.gz` of the cloned repository (`.git` directory stripped).
     pub archive_bytes: Vec<u8>,
+    /// The commit the archive holds: the branch's head when it was read. A change made from these
+    /// files (Doctor's pull request) starts from it, never from a head that moved since.
+    pub commit_sha: String,
     /// Suggested S3 key: `github/{repo_full_name}/{branch}.tar.gz`.
     pub s3_key: String,
 }

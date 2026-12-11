@@ -109,6 +109,25 @@ impl HttpClient {
         Self::parse(resp).await
     }
 
+    /// POST a JSON body with a Bearer token; deserialize the response body into `T`.
+    pub async fn post_json_authed<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> Result<T> {
+        let resp = self
+            .inner
+            .post(self.url(path))
+            .bearer_auth(token)
+            .header("Accept", "application/vnd.github+json")
+            .json(body)
+            .send()
+            .await
+            .map_err(Error::Http)?;
+        Self::parse(resp).await
+    }
+
     /// Raw send — returns the `reqwest::Response` so callers can inspect
     /// status and body before mapping to a domain error.
     pub async fn send_raw(&self, req: RequestBuilder) -> Result<reqwest::Response> {

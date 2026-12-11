@@ -465,7 +465,10 @@ impl GitHubService {
         validate_repo_full_name(repo_full_name)?;
         validate_branch_name(branch)?;
 
-        let path = format!("/repos/{repo_full_name}/tarball/{branch}");
+        // The branch's head first, then the archive of exactly that commit: the archive and the
+        // commit it says it holds can never differ, however the branch moves meanwhile.
+        let commit_sha = self.head_commit(token, repo_full_name, branch).await?;
+        let path = format!("/repos/{repo_full_name}/tarball/{commit_sha}");
         let resp = self
             .api_client
             .send_raw(self.api_client.get_req(&path).bearer_auth(token))
@@ -506,7 +509,29 @@ impl GitHubService {
         Ok(CloneArchive {
             archive_bytes,
             s3_key,
+            commit_sha,
         })
+    }
+
+    /// The full sha of `branch`'s head commit.
+    async fn head_commit(&self, token: &str, repo_full_name: &str, branch: &str) -> Result<String> {
+        let sha = self
+            .api_client
+            .get_text_authed(
+                &format!("/repos/{repo_full_name}/commits/{branch}"),
+                token,
+                "application/vnd.github.sha",
+            )
+            .await?;
+        let sha = sha.trim().to_string();
+        if is_commit_sha(&sha) {
+            Ok(sha)
+        } else {
+            Err(Error::GitHubApi {
+                status: 200,
+                message: format!("{repo_full_name}@{branch} did not resolve to a commit"),
+            })
+        }
     }
 
     // ── Input validation (lightweight, no network) ───────────────────────────
@@ -667,6 +692,11 @@ pub(crate) fn validate_repo_full_name(name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// A full 40-character hex commit sha.
+pub(crate) fn is_commit_sha(sha: &str) -> bool {
+    sha.len() == 40 && sha.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Reject branch names that contain shell-unsafe or git-unsafe characters.
@@ -831,6 +861,41 @@ mod tests {
             names,
             ["oss/server/benches/a-rather-long-directory-name/control_plane.rs"]
         );
+    }
+
+    /// The archive is read at the commit the branch pointed to, and says which: a change made
+    /// from these files can then start from exactly that commit.
+    #[tokio::test]
+    async fn a_clone_reads_and_records_the_branch_head_commit() {
+        const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+        let mut server = mockito::Server::new_async().await;
+        let head = server
+            .mock("GET", "/repos/owner/repo/commits/main")
+            .match_header("accept", "application/vnd.github.sha")
+            .with_body(format!("{SHA}\n"))
+            .create_async()
+            .await;
+        let tarball = server
+            .mock("GET", format!("/repos/owner/repo/tarball/{SHA}").as_str())
+            .with_body(make_github_tarball("owner-repo-0123456"))
+            .create_async()
+            .await;
+
+        let archive = test_svc("https://github.com", &server.url())
+            .clone_to_archive("tok", "owner/repo", "main")
+            .await
+            .unwrap();
+        assert_eq!(archive.commit_sha, SHA);
+        assert!(!archive.archive_bytes.is_empty());
+        head.assert_async().await;
+        tarball.assert_async().await;
+    }
+
+    #[test]
+    fn only_a_full_hex_sha_is_a_commit() {
+        assert!(is_commit_sha("0123456789abcdef0123456789abcdef01234567"));
+        assert!(!is_commit_sha("main"));
+        assert!(!is_commit_sha("0123456"));
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! GitHub integration for the Nasiko platform.
 //!
-//! Provides GitHub OAuth (connect flow only), repository listing, and repository
-//! cloning as an in-memory `tar.gz` archive.  This crate contains **no database
+//! Provides GitHub OAuth (connect flow only), repository listing, repository
+//! cloning as an in-memory `tar.gz` archive, and proposing a change as a pull request.  This crate contains **no database
 //! access** — token persistence and the user-authentication login flow belong to
 //! the calling control plane.
 //!
@@ -25,6 +25,7 @@ pub mod config;
 pub mod error;
 pub mod history;
 pub mod models;
+pub mod pull_request;
 pub mod service;
 
 pub(crate) mod http;
@@ -32,4 +33,5 @@ pub(crate) mod http;
 pub use config::GitHubConfig;
 pub use error::{Error, Result};
 pub use models::{AccessToken, CloneArchive, GitHubRepo, GitHubUser, OAuthStateClaims};
+pub use pull_request::{FileChange, PullRequest};
 pub use service::GitHubService;
