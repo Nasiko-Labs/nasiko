@@ -336,14 +336,71 @@ pub(crate) async fn fetch_agent_card_with_retry(
     } else {
         agent_url
     };
-    for attempt in 1..=30u32 {
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+    // A fixed handful of tries gave up on agents that start slowly (a large Python image takes
+    // well over a minute to listen), leaving the previous version's card stored; back off up to
+    // `CARD_FETCH_WAIT` instead.
+    let deadline = tokio::time::Instant::now() + CARD_FETCH_WAIT;
+    let mut pause = CARD_FETCH_FIRST_PAUSE;
+    let mut attempt = 0u32;
+    while tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(pause).await;
+        attempt += 1;
         if fetch_and_apply_agent_card(&db, &http, Some(&backend), agent_id, &agent_url).await {
             return;
         }
         tracing::debug!(%agent_id, attempt, "agent card fetch attempt failed");
+        pause = (pause * 2).min(CARD_FETCH_MAX_PAUSE);
     }
-    tracing::warn!(%agent_id, url = %agent_url, "agent card fetch: giving up after retries");
+    tracing::warn!(%agent_id, url = %agent_url, attempt, "agent card fetch: giving up after retries");
+}
+
+/// How long a deploy keeps trying to read a reachable agent's card.
+const CARD_FETCH_WAIT: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+/// The pause before the first card read; it doubles after each miss, up to
+/// [`CARD_FETCH_MAX_PAUSE`].
+const CARD_FETCH_FIRST_PAUSE: std::time::Duration = std::time::Duration::from_secs(3);
+/// The longest pause between card reads.
+const CARD_FETCH_MAX_PAUSE: std::time::Duration = std::time::Duration::from_secs(30);
+/// Card reads a refresh tries before giving up: the agent is already up when it asks for one.
+const CARD_REFRESH_ATTEMPTS: u32 = 5;
+/// The pause between a refresh's card reads.
+const CARD_REFRESH_PAUSE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Re-reads the card `agent_id` serves now and stores it. Called when the agent's own new process
+/// registers its task store: the deploy-time fetch ([`fetch_agent_card_with_retry`]) can miss a
+/// slow start or read the previous version's pod mid-rollout, and keeps the old card when it
+/// does, which leaves durable recovery off for an agent whose current card opts in. The agent is
+/// reached the way the agent proxy reaches it: the runtime's live address, else the stored URL.
+pub(crate) async fn refresh_agent_card(state: crate::state::AppState, agent_id: Uuid) {
+    let container_id = nasiko_runtime::ContainerId::from_uuid(agent_id);
+    let url = match state.runtime.endpoint(&container_id).await {
+        Ok(url) if !url.is_empty() => url,
+        _ => {
+            let stored: Option<Option<String>> =
+                sqlx::query_scalar("SELECT url FROM agents WHERE id = $1")
+                    .bind(agent_id)
+                    .fetch_optional(&state.db)
+                    .await
+                    .unwrap_or_default();
+            match stored.flatten().filter(|url| !url.is_empty()) {
+                Some(url) => url,
+                None => {
+                    tracing::warn!(%agent_id, "agent card refresh: the agent has no address");
+                    return;
+                }
+            }
+        }
+    };
+    for attempt in 1..=CARD_REFRESH_ATTEMPTS {
+        let backend = Some(&state.llm_backend);
+        if fetch_and_apply_agent_card(&state.db, &state.http_client, backend, agent_id, &url).await
+        {
+            tracing::info!(%agent_id, attempt, "agent card refreshed from the running agent");
+            return;
+        }
+        tokio::time::sleep(CARD_REFRESH_PAUSE).await;
+    }
+    tracing::warn!(%agent_id, %url, "agent card refresh: the agent's card could not be read");
 }
 
 /// On failure of a first-time deploy (no prior successful `agent_builds`), delete

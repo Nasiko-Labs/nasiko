@@ -79,16 +79,19 @@ PS> Get-AuthenticodeSignature "$env:LOCALAPPDATA\Programs\nasiko\nasiko.exe"    
 
 ## Resource use
 
-Each release's memory, CPU and network use on macOS is measured on the binary that ships: `nasiko status`,
+Each release's memory, CPU and network use on macOS and on Windows is measured on the binary that ships: `nasiko status`,
 `nasiko agents status`, one `nasiko chat` turn, and the background import of a small and a large Claude Code
 history, then a check that nothing is left running. The figures are published with the release as
-`nasiko/cli-resources:<version>`. To measure a build yourself (macOS, `python3`, no network needed):
+`nasiko/cli-resources:<version>` (macOS) and `nasiko/cli-resources-windows:<version>`. To measure a build
+yourself (macOS, `python3`, no network needed):
 
 ```console
 $ scripts/measure-cli.sh "$(command -v nasiko)" > resources.json
 ```
 
 The method and every field are described in [`scripts/measure-cli/measure.py`](../scripts/measure-cli/measure.py).
+On Windows the measurement uses the account's real profile folder, so it runs only on a throwaway machine:
+[`scripts/measure-cli/on_windows.py`](../scripts/measure-cli/on_windows.py) says how and why.
 
 ## Options
 

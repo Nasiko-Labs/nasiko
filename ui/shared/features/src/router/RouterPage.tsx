@@ -1,15 +1,18 @@
 /**
- * The LLM router page (plan §4). Order: title + "How routing works" → tabs: Your agents (then Shared with you, the
- * agents others own) · Your configs · Providers (`?tab=`, one at a time). The routing summary is the Agents table's own filter tabs, the only thing it filters. It shows configured routing and who pays, not observed calls (R-L5).
+ * The LLM router page (plan §4). Order: title + "How routing works" → Needs you → Your configs → Agents (the viewer's
+ * own, then the ones others shared with them) → Budgets, where a layer adds them. The routing summary is the Agents
+ * table's own filter tabs, the only thing it filters. It shows configured routing and who pays, not observed calls
+ * (R-L5). Providers have their own page (ProvidersPage); its "Use in a config" arrives here as `?provider=&model=`.
  *
- *   useOwnedAgents ─► ids ─► useRowReads (limiter, 4 at a time) ─► rows ─┬─► summary strip / counts / Affects N
+ *   useOwnedAgents ─► ids ─► useRowReads (limiter, 4 at a time) ─► rows ─┬─► filter tabs / counts / Affects N
  *   useConfigs · useSecrets · useCatalog · useCustomProviders ───────────┴─► sections and sheets
  */
 import { useQuery } from '@tanstack/react-query'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useNavigate } from '@tanstack/react-router'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
-import { Tabs, TabsContent, TabsList, TabsTrigger } from '@nasiko/ui/primitives/tabs'
-import { useOwnedAgents } from '@nasiko/features/agents/api'
+import { Tabs, TabsList, TabsTrigger } from '@nasiko/ui/primitives/tabs'
+import { directoryQuery, useOwnedAgents } from '@nasiko/features/agents/api'
 import { ErrorState } from '@nasiko/features/observability/StateCard'
 import { meQuery } from '@nasiko/data-access/auth'
 import { siblingsAround } from '@nasiko/app-core/siblings'
@@ -19,25 +22,25 @@ import {
   useCatalog,
   useConfigs,
   useCustomProviders,
-  useRegistry,
   useRowReads,
   useRowsFollowConfigs,
   useSecrets,
   useSetDefault,
   useUsageByAgent,
 } from './api'
-import { AgentsSection, type AgentRow, type SpendState } from './components/AgentsSection'
+import type { SpendState } from './components/agentCells'
+import { AgentsSection, type AgentRow } from './components/AgentsSection'
 import { Announcer } from './components/bits'
 import { RouterTitle } from './components/HowRouting'
 import { ConfigSheet, type EditorMode } from './components/ConfigSheet'
 import { ConfigsSection } from './components/ConfigsSection'
-import { CustomProviderSheet, type CustomMode } from './components/CustomProviderSheet'
 import { DeleteConfigDialog } from './components/DeleteConfigDialog'
-import { ProvidersSection } from './components/ProvidersSection'
+import { NeedsYou } from './components/NeedsYou'
 import { RoutingSheet } from './components/RoutingSheet'
-import { SharedSection } from './components/SharedSection'
 import { copy } from './copy'
 import { routerError } from './errors'
+import { needsYou } from './needs'
+import { readDismissed, writeDismissed } from './prefs'
 import {
   attachedAgents,
   catalogIndex,
@@ -47,11 +50,15 @@ import {
   summarize,
   type ClearableField,
 } from './routing'
-import { ROUTER_TABS, type RouterSearch, type RouterTab, type SourceFilter } from './search'
+import type { RouterSearch, SourceFilter } from './search'
 import { SPEND_LIMIT } from './tuning'
 import type { AgentUsage, LlmConfig } from './types'
 
-const FILTER_SOURCE: Record<SourceFilter, 'attached' | 'owner-default' | 'none'> = {
+/** The routing source each filter of the viewer's own agents keeps; `shared` is the other owners' agents instead. */
+const FILTER_SOURCE: Record<
+  Exclude<SourceFilter, 'shared'>,
+  'attached' | 'owner-default' | 'none'
+> = {
   attached: 'attached',
   default: 'owner-default',
   none: 'none',
@@ -89,14 +96,23 @@ function Page({
     [owned.data],
   )
   const ids = useMemo(() => agents.map((a) => a.id), [agents])
+  const directory = useQuery(directoryQuery)
+  const viewer = me?.sub
+  const sharedAgents = useMemo(
+    () =>
+      (directory.data ?? [])
+        .filter((a) => !!viewer && a.owner_id !== viewer)
+        .sort((a, b) => (a.display_name || a.name).localeCompare(b.display_name || b.name)),
+    [directory.data, viewer],
+  )
   const { reads, retry } = useRowReads(ids)
   const configs = useConfigs()
   useRowsFollowConfigs(configs.data)
   const secrets = useSecrets()
   const catalog = useCatalog()
   const custom = useCustomProviders()
-  const registry = useRegistry()
-  const usage = useUsageByAgent(ids.length > 0)
+  const usage = useUsageByAgent(ids.length + sharedAgents.length > 0)
+  const navigate = useNavigate()
   const setDefault = useSetDefault()
   // Budgets are Enterprise only (docs/requirements/budgets.md): a layer may add the tab, and the OSS build has none.
   const budgetSlot = useSlots().budgets
@@ -104,11 +120,18 @@ function Page({
   const BudgetsTab = budgetSlot.RouterTab
   const announce = useAnnounce()
 
-  const [editor, setEditor] = useState<EditorMode | null>(null)
+  // Arriving from Model providers with a provider and model: the editor opens on them, and the URL drops both.
+  const [editor, setEditor] = useState<EditorMode | null>(() =>
+    search.provider
+      ? { kind: 'create', preset: { provider: search.provider, model: search.model ?? '' } }
+      : null,
+  )
+  useEffect(() => {
+    if (search.provider) setSearch({ provider: undefined, model: undefined })
+  }, [search.provider, setSearch])
   const [routingFor, setRoutingFor] = useState<string | null>(null)
   // The agents table's order when the sheet opened from it, for the sheet's Previous/Next; [] from elsewhere.
   const [routingOrder, setRoutingOrder] = useState<readonly string[]>([])
-  const [customMode, setCustomMode] = useState<CustomMode | null>(null)
   const [deleting, setDeleting] = useState<LlmConfig | null>(null)
   const [updated, setUpdated] = useState<ReadonlyMap<string, number>>(new Map())
 
@@ -125,7 +148,24 @@ function Page({
     [agents, reads],
   )
   const summary = useMemo(() => summarize(reads), [reads])
+  const [dismissed, setDismissed] = useState<ReadonlySet<string>>(readDismissed)
+  const needs = useMemo(
+    () =>
+      needsYou({
+        custom: custom.data,
+        configs: configs.data,
+        rows,
+        catalog: catalog.data,
+        viewer: me?.sub,
+        dismissed,
+      }),
+    [custom.data, configs.data, rows, catalog.data, me?.sub, dismissed],
+  )
   const customLabels = useMemo(() => (custom.data ?? []).map((c) => c.label), [custom.data])
+  const customNames = useMemo(
+    () => new Map((custom.data ?? []).map((c) => [c.label, c.display_name])),
+    [custom.data],
+  )
   const idx = useMemo(() => catalogIndex(catalog.data), [catalog.data])
   const secretNames = useMemo(() => secrets.data?.map((s) => s.name), [secrets.data])
   const warnings = useCallback(
@@ -135,7 +175,8 @@ function Page({
   )
 
   const spend: SpendState = useMemo(() => {
-    const owned = new Set(ids)
+    // Calls billed to the viewer on a shared agent are theirs too, so those rows show them.
+    const owned = new Set([...ids, ...sharedAgents.map((a) => a.id)])
     const byAgent = new Map<string, AgentUsage>()
     let dropped = 0
     for (const u of usage.data ?? []) {
@@ -146,16 +187,22 @@ function Page({
       byAgent,
       dropped,
       failed: usage.isError,
-      pending: usage.isPending && ids.length > 0,
+      pending: usage.isPending && owned.size > 0,
       partial: (usage.data?.length ?? 0) >= SPEND_LIMIT,
       anyUnpriced: [...byAgent.values()].some((u) => u.traces > 0 && u.total_cost_usd === 0),
     }
-  }, [usage.data, usage.isError, usage.isPending, ids])
+  }, [usage.data, usage.isError, usage.isPending, ids, sharedAgents])
 
   const source = search.source
-  const filtered = source
-    ? rows.filter((r) => r.read.state === 'ok' && r.read.routing.source === FILTER_SOURCE[source])
-    : rows
+  const sharedOnly = source === 'shared'
+  const filtered = sharedOnly
+    ? []
+    : source
+      ? rows.filter((r) => r.read.state === 'ok' && r.read.routing.source === FILTER_SOURCE[source])
+      : rows
+  // A routing filter is about the viewer's own agents, so it leaves the shared ones out.
+  const showShared = !source || sharedOnly
+  const sharedCount = directory.data ? String(sharedAgents.length) : '…'
   const filterLabel = search.source ? copy.filterNames[search.source] : null
   const routingAgent = routingFor ? agentById.get(routingFor) : undefined
   const routingStep = routingFor ? siblingsAround(routingOrder, routingFor) : null
@@ -198,35 +245,13 @@ function Page({
     el?.scrollIntoView({ block: 'center' })
     el?.focus()
   }
-  // Every tab stays mounted (inactive ones `hidden`, so each keeps its state); a jump into another tab focuses once
-  // that tab is shown.
-  // `#router-budgets` (Needs you, the session ledger) opens the Budgets tab.
-  const wanted: RouterTab =
-    search.tab ??
-    (typeof window !== 'undefined' && window.location.hash === '#router-budgets'
-      ? 'budgets'
-      : 'agents')
-  const tab: RouterTab = wanted === 'budgets' && !hasBudgets ? 'agents' : wanted
-  const pendingFocus = useRef<(() => void) | null>(null)
-  useEffect(() => {
-    const focus = pendingFocus.current
-    pendingFocus.current = null
-    focus?.()
-  }, [tab])
-  const goTo = (t: RouterTab, focus: () => void) => {
-    if (t === tab) return focus()
-    pendingFocus.current = focus
-    setSearch({ tab: t === 'agents' ? undefined : t })
-  }
-  /** A summary tile (or "Show them") filters Your agents, so it opens their tab. */
+  /** A filter tab (or "Show them") narrows the agents table. */
   const showAgents = (next: SourceFilter | undefined, focus = false) => {
-    setSearch({ source: next, tab: undefined })
-    if (!focus) return
-    if (tab === 'agents') focusSection('router-agents')
-    else pendingFocus.current = () => focusSection('router-agents')
+    setSearch({ source: next })
+    if (focus) focusSection('router-agents')
   }
 
-  // The tab's own `#router-budgets` scroll waits on the page's other reads (it owns the rest).
+  // Budgets' own `#router-budgets` scroll waits on the page's other reads (it owns the rest).
   const pageReady = !owned.isPending && reads.every((r) => r.state !== 'pending')
 
   if (owned.isError && !owned.data) {
@@ -261,116 +286,111 @@ function Page({
         <PageLoader label={copy.loading} />
       ) : (
         <>
-          <Tabs
-            value={tab}
-            onValueChange={(t) =>
-              setSearch({
-                tab: t === 'configs' || t === 'providers' || t === 'budgets' ? t : undefined,
+          <NeedsYou
+            needs={needs}
+            onUseProvider={(provider, model) =>
+              setEditor({ kind: 'create', preset: { provider, model } })
+            }
+            onDismiss={(id) =>
+              setDismissed((prev) => {
+                const next = new Set(prev).add(id)
+                writeDismissed(next)
+                return next
               })
             }
-          >
-            <TabsList
-              data-tour="router-tabs"
-              variant="line"
-              aria-label={copy.anchorsLabel}
-              className="w-full max-w-full justify-start overflow-x-auto shadow-[inset_0_-1px_0_var(--color-border)]"
-            >
-              {ROUTER_TABS.filter((t) => t !== 'budgets' || hasBudgets).map((t) => (
-                <TabsTrigger key={t} value={t} className="flex-none px-3">
-                  {copy.anchors[t]}
-                </TabsTrigger>
-              ))}
-            </TabsList>
-            <TabsContent value="agents" keepMounted hidden={tab !== 'agents'} className="pt-4">
-              <AgentsSection
-                filters={
-                  <SourceTabs
-                    value={source}
-                    onChange={(v) => showAgents(v)}
-                    tabs={[
-                      {
-                        value: 'all',
-                        label: copy.filterAll,
-                        count: String(summary.total),
-                        name: copy.summaryAgents(String(summary.total)),
-                      },
-                      {
-                        value: 'default',
-                        label: copy.filterNames.default,
-                        count: kpiCount(summary.onDefault),
-                        name: copy.summaryDefault(countText(summary.onDefault), defaultDetail),
-                        title: defaultDetail ?? copy.kpiNoDefault,
-                      },
-                      {
-                        value: 'attached',
-                        label: copy.filterNames.attached,
-                        count: kpiCount(summary.attached),
-                        name: copy.summaryAttached(countText(summary.attached)),
-                        title: copy.kpiAttachedNote,
-                      },
-                      {
-                        value: 'none',
-                        label: copy.filterNames.none,
-                        count: kpiCount(summary.none),
-                        name: copy.summaryNone(countText(summary.none)),
-                        title: copy.kpiNoneNote,
-                      },
-                    ]}
-                  />
-                }
-                rows={filtered}
-                total={rows.length}
-                spend={spend}
-                updated={updated}
-                onChange={(a, order) => {
-                  setRoutingFor(a.id)
-                  setRoutingOrder(order)
-                }}
-                onRetry={retry}
-                onShowConfig={(id) => goTo('configs', () => focusEl(`config-${id}`))}
-                filterLabel={filterLabel}
+            onChangeRouting={(id) => {
+              setRoutingFor(id)
+              setRoutingOrder([])
+            }}
+            onSeeProvider={() => void navigate({ to: '/providers' })}
+          />
+          <ConfigsSection
+            configs={configs}
+            reads={reads}
+            warnings={warnings}
+            onNew={() => setEditor({ kind: 'create' })}
+            onEdit={(c) => setEditor({ kind: 'edit', config: c })}
+            onDuplicate={(c) => onDuplicate(c)}
+            onDelete={setDeleting}
+            onDefault={onDefault}
+          />
+          <AgentsSection
+            filters={
+              <SourceTabs
+                value={source}
+                onChange={(v) => showAgents(v)}
+                tabs={[
+                  {
+                    value: 'all',
+                    label: copy.filterAll,
+                    count: String(summary.total + sharedAgents.length),
+                    name: copy.summaryAgents(String(summary.total + sharedAgents.length)),
+                  },
+                  {
+                    value: 'default',
+                    label: copy.filterNames.default,
+                    count: kpiCount(summary.onDefault),
+                    name: copy.summaryDefault(countText(summary.onDefault), defaultDetail),
+                    title: defaultDetail ?? copy.kpiNoDefault,
+                  },
+                  {
+                    value: 'attached',
+                    label: copy.filterNames.attached,
+                    count: kpiCount(summary.attached),
+                    name: copy.summaryAttached(countText(summary.attached)),
+                    title: copy.kpiAttachedNote,
+                  },
+                  {
+                    value: 'none',
+                    label: copy.filterNames.none,
+                    count: kpiCount(summary.none),
+                    name: copy.summaryNone(countText(summary.none)),
+                    title: copy.kpiNoneNote,
+                  },
+                  {
+                    value: 'shared',
+                    label: copy.filterNames.shared,
+                    count: sharedCount,
+                    name: copy.summaryShared(sharedCount),
+                  },
+                ]}
               />
-              {me?.sub ? <SharedSection viewer={me.sub} configs={configs.data} /> : null}
-            </TabsContent>
-            <TabsContent value="configs" keepMounted hidden={tab !== 'configs'} className="pt-4">
-              <ConfigsSection
-                configs={configs}
-                reads={reads}
-                warnings={warnings}
-                onNew={() => setEditor({ kind: 'create' })}
-                onEdit={(c) => setEditor({ kind: 'edit', config: c })}
-                onDuplicate={(c) => onDuplicate(c)}
-                onDelete={setDeleting}
-                onDefault={onDefault}
-              />
-            </TabsContent>
-            {hasBudgets && BudgetsTab ? (
-              <TabsContent value="budgets" keepMounted hidden={tab !== 'budgets'} className="pt-4">
-                <BudgetsTab
-                  agents={agents.map((a) => ({ id: a.id, name: a.display_name || a.name }))}
-                  agentName={agentLabel}
-                  announce={announce}
-                  pageReady={pageReady}
-                />
-              </TabsContent>
-            ) : null}
-            <TabsContent
-              value="providers"
-              keepMounted
-              hidden={tab !== 'providers'}
-              className="pt-4"
-            >
-              <ProvidersSection
-                catalog={catalog}
-                custom={custom}
-                registry={registry}
-                superuser={superuser}
-                viewer={me?.sub}
-                onAdd={() => setCustomMode({ kind: 'create' })}
-                onEdit={(p) => setCustomMode({ kind: 'edit', provider: p })}
-              />
-            </TabsContent>
-          </Tabs>
+            }
+            rows={filtered}
+            total={rows.length}
+            spend={spend}
+            updated={updated}
+            onChange={(a, order) => {
+              setRoutingFor(a.id)
+              setRoutingOrder(order)
+            }}
+            onRetry={retry}
+            onShowConfig={(id) => focusEl(`config-${id}`)}
+            filterLabel={filterLabel}
+            configs={configs.data}
+            onBulkSaved={(changed, at) =>
+              setUpdated((m) => {
+                const next = new Map(m)
+                for (const id of changed) next.set(id, at)
+                return next
+              })
+            }
+            sharedOnly={sharedOnly}
+            shared={{
+              agents: showShared ? sharedAgents : [],
+              count: sharedAgents.length,
+              failed: showShared && directory.isError && !directory.data,
+              onRetry: () => void directory.refetch(),
+            }}
+          />
+          {hasBudgets && BudgetsTab ? (
+            <BudgetsTab
+              agents={agents.map((a) => ({ id: a.id, name: a.display_name || a.name }))}
+              agentName={agentLabel}
+              announce={announce}
+              pageReady={pageReady}
+            />
+          ) : null}
         </>
       )}
 
@@ -380,10 +400,11 @@ function Page({
         configs={configs.data}
         catalog={catalog}
         customLabels={customLabels}
+        customNames={customNames}
         reads={reads}
         onDuplicate={(src, without) => onDuplicate(src, without)}
         onSetDefault={(c) => onDefault(c, true)}
-        onFocusAgents={() => goTo('agents', () => focusSection('router-agents'))}
+        onFocusAgents={() => focusSection('router-agents')}
       />
       <RoutingSheet
         target={
@@ -413,7 +434,6 @@ function Page({
         onClose={() => setRoutingFor(null)}
         onSaved={(id, at) => setUpdated((m) => new Map(m).set(id, at))}
       />
-      <CustomProviderSheet mode={customMode} onClose={() => setCustomMode(null)} />
       <DeleteConfigDialog
         config={deleting}
         reads={reads}

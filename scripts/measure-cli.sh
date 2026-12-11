@@ -5,6 +5,8 @@
 # the numbers are the CLI's own and the same on every run. Method and fields: measure-cli/measure.py.
 #
 # Usage: oss/scripts/measure-cli.sh <path/to/nasiko> > resources.json
+# On Windows (NAS-2029) the same measurement is `python oss/scripts/measure-cli/measure.py <path\to\nasiko.exe>`,
+# from an elevated shell on a throwaway machine: measure-cli/on_windows.py says why.
 # Needs python3 (no packages). With passwordless sudo (CI's macOS runners) it also records every
 # host the process talks to, from a packet capture filtered to it.
 # Sizes: SMALL="20 10", LARGE="1000 40" (sessions, turns per session); REPEAT=5 runs per command.

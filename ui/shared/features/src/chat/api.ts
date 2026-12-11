@@ -187,6 +187,20 @@ export async function uploadChatFiles(
 }
 
 /**
+ * Ask the agent for the reply to a direct chat's failed last turn (`POST /api/chat/sessions/{id}/collect`,
+ * `oss/server/src/chat/collect.rs`): a durable agent finishes a task cut off by a restart, and the server
+ * writes its reply over the failed turn. True once history holds the reply. The server waits up to 75 s
+ * for the task to settle, so this sets no deadline of its own.
+ */
+export async function collectReply(sessionId: string): Promise<boolean> {
+  const body = await apiFetch<{ collected?: unknown }>(
+    `${SESSIONS}/${encodeURIComponent(sessionId)}/collect`,
+    { method: 'POST', timeout: 0 },
+  )
+  return body?.collected === true
+}
+
+/**
  * Dictation: `POST /api/transcribe` (`oss/server/src/transcribe.rs`, not in the OpenAPI spec), one multipart `file`,
  * answered `{text}` by OpenAI Whisper on the user's saved OpenAI key or the server's.
  */

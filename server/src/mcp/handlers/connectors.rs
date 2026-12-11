@@ -1,6 +1,7 @@
 //! Custom MCP connector registration + probe.
 
 use axum::extract::State;
+use nasiko_mcp_gateway::connectors::PrivateNetworkAccess;
 use nasiko_mcp_gateway::error::McpError;
 use serde::{Deserialize, Deserializer};
 use utoipa::ToSchema;
@@ -10,6 +11,18 @@ use super::super::openapi::McpEnvelope;
 use super::super::{ApiError, ApiResponse, AppJson, AppPath, parse_user, service};
 use crate::auth::Claims;
 use crate::state::AppState;
+
+/// Whether the caller may add or change a connector on a private network the operator opened
+/// (`MCP_PRIVATE_NETWORKS`): an admin may, meaning role `admin` or a superuser
+/// (`AuthService::can_manage_users`, read from the database, so a demotion takes effect at once).
+async fn private_network_access(state: &AppState, claims: &Claims) -> PrivateNetworkAccess {
+    let identity = claims.clone().into();
+    if state.auth.can_manage_users(&identity).await {
+        PrivateNetworkAccess::Allowed
+    } else {
+        PrivateNetworkAccess::Denied
+    }
+}
 
 #[derive(Debug, Deserialize, ToSchema)]
 pub struct CreateConnector {
@@ -53,6 +66,7 @@ fn default_auth_type() -> String {
         (status = 201, description = "Connector created — `data` is the connector view", body = McpEnvelope),
         (status = 400, description = "Invalid request body", body = McpEnvelope),
         (status = 401, description = "Missing or invalid session"),
+        (status = 403, description = "The URL is on a private network and the caller is not an admin", body = McpEnvelope),
     ),
 )]
 pub async fn create(
@@ -61,9 +75,11 @@ pub async fn create(
     AppJson(body): AppJson<CreateConnector>,
 ) -> Result<ApiResponse, ApiError> {
     let owner = parse_user(&claims)?;
+    let access = private_network_access(&state, &claims).await;
     let view = service::connectors::create(
         &state,
         owner,
+        access,
         service::connectors::NewConnectorInput {
             name: body.name,
             url: body.url,
@@ -144,7 +160,15 @@ pub async fn update(
         oauth_send_resource: body.oauth_send_resource,
     };
     Ok(ApiResponse::ok(
-        service::connectors::update(&state, caller, claims.is_superuser, id, input).await?,
+        service::connectors::update(
+            &state,
+            caller,
+            claims.is_superuser,
+            id,
+            input,
+            private_network_access(&state, &claims).await,
+        )
+        .await?,
         "Connector updated successfully",
     ))
 }
@@ -229,15 +253,17 @@ pub struct ProbeRequest {
     responses(
         (status = 200, description = "Probe result — `data` describes the detected transport/auth type", body = McpEnvelope),
         (status = 400, description = "Unreachable or invalid MCP server URL", body = McpEnvelope),
+        (status = 403, description = "The URL is on a private network and the caller is not an admin", body = McpEnvelope),
     ),
 )]
 pub async fn probe(
     State(state): State<AppState>,
-    _claims: Claims,
+    claims: Claims,
     AppJson(body): AppJson<ProbeRequest>,
 ) -> Result<ApiResponse, ApiError> {
+    let access = private_network_access(&state, &claims).await;
     Ok(ApiResponse::ok(
-        service::connectors::probe(&state, &body.url).await?,
+        service::connectors::probe(&state, &body.url, access).await?,
         "Connector probed successfully",
     ))
 }

@@ -1019,6 +1019,24 @@ pub(crate) async fn import_registry(
     detached(registry_import(state, claims, req)).await
 }
 
+/// `/import/registry` for in-process callers (the control-plane MCP tools):
+/// same host vetting, build and deploy, run detached like the route.
+pub(crate) async fn import_registry_reference(
+    state: AppState,
+    claims: Claims,
+    reference: String,
+) -> Response {
+    detached(registry_import(
+        state,
+        claims,
+        RegistryImportRequest {
+            reference,
+            credential: None,
+        },
+    ))
+    .await
+}
+
 async fn registry_import(state: AppState, claims: Claims, req: RegistryImportRequest) -> Response {
     let owner_id = match claims.user_uuid() {
         Ok(id) => id,

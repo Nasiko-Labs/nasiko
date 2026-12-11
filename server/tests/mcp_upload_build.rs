@@ -243,6 +243,7 @@ async fn upload_builds_deploys_and_serves_real_tools() {
         headers: HashMap::new(),
         transport: "streamable_http".to_string(),
         trusted: true,
+        private_network: false,
         system: false,
         tool_names: vec![],
         instructions: None,

@@ -28,6 +28,7 @@ import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } fro
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
+import { ParallelGroup } from './ParallelGroup'
 import { RequestCard, type RequestActions } from './RequestCard'
 import { CodingActivity } from './CodingActivity'
 import {
@@ -69,7 +70,12 @@ function StepChip({ step }: { step: Step }) {
         aria-controls={step.detail ? detailId : undefined}
         onClick={() => setOpen((v) => !v)}
       >
-        <StepIcon status={step.status} /> <span className="truncate">{step.name}</span>
+        <StepIcon status={step.status} />{' '}
+        <span className="truncate">
+          {step.name === 'run_dynamic_workflow'
+            ? copy.delegateLabel(step.subTasks?.length ?? 0)
+            : step.name}
+        </span>
         {step.durationMs ? (
           <span className="tabular-nums">{fmtLatency(step.durationMs)}</span>
         ) : null}
@@ -118,6 +124,11 @@ function StepChips({ steps, live }: { steps: Step[]; live: boolean }) {
           ))}
         </ul>
       ) : null}
+      {steps
+        .filter((s) => s.subTasks?.length)
+        .map((s) => (
+          <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
+        ))}
     </div>
   )
 }

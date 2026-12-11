@@ -659,6 +659,78 @@ impl AgentScaling for ParksEveryAgent {
     }
 }
 
+/// [`ParksEveryAgent`], but keeping awake the agents `kept_awake` (SQL over `agents`) is true for.
+struct KeepsSomeAwake {
+    parks_every_agent: ParksEveryAgent,
+    kept_awake: &'static str,
+}
+
+#[async_trait]
+impl AgentScaling for KeepsSomeAwake {
+    async fn begin_deploy(&self, agent_id: Uuid) -> Box<dyn AgentDeploy> {
+        self.parks_every_agent.begin_deploy(agent_id).await
+    }
+
+    async fn is_autoscaled(&self, agent_id: Uuid) -> sqlx::Result<bool> {
+        self.parks_every_agent.is_autoscaled(agent_id).await
+    }
+
+    fn agent_became_durable(&self, agent_id: Uuid) {
+        self.parks_every_agent.agent_became_durable(agent_id)
+    }
+
+    fn observe_hitl_store(
+        &self,
+        store: Arc<dyn nasiko_hitl::HitlStore>,
+    ) -> Arc<dyn nasiko_hitl::HitlStore> {
+        self.parks_every_agent.observe_hitl_store(store)
+    }
+
+    fn honours_resident_policy(&self) -> bool {
+        false
+    }
+
+    fn kept_awake_sql(&self) -> Option<&'static str> {
+        Some(self.kept_awake)
+    }
+}
+
+/// An agent the edition keeps awake is never parked, and its condition is negated as a whole: with
+/// an `OR` in it, neither agent it names is parked (unbracketed, `NOT a OR b` would park the second
+/// agent whatever else holds), while an agent it does not name still is.
+#[tokio::test]
+#[serial]
+async fn agents_the_edition_keeps_awake_are_never_parked() {
+    let runtime = WorkloadRuntime::answering_at(String::new());
+    let server = server_over(&runtime).await;
+    let resident = || Seed {
+        policy: "resident",
+        ..Seed::idle()
+    };
+    let first = seed_agent(&server, &runtime, resident()).await;
+    let second = seed_agent(&server, &runtime, resident()).await;
+    let other = seed_agent(&server, &runtime, Seed::idle()).await;
+    // A test's condition names its own rows, so it is built once and leaked to be `'static`.
+    let kept_awake: &'static str =
+        Box::leak(format!("agents.id = '{first}' OR agents.id = '{second}'").into_boxed_str());
+    let mut state = server.state.clone();
+    state.agent_scaling = Arc::new(KeepsSomeAwake {
+        parks_every_agent: ParksEveryAgent(state.agent_scaling.clone()),
+        kept_awake,
+    });
+
+    sweep(&state, &mut ReaperMemory::default(), SweepScope::Full)
+        .await
+        .expect("sweep");
+
+    assert_eq!(status(&server, first).await, "running");
+    assert_eq!(status(&server, second).await, "running");
+    assert_eq!(runtime.replicas_of(second), Some(1));
+    assert_eq!(status(&server, other).await, "parked");
+    assert_eq!(runtime.replicas_of(other), Some(0));
+    server.cleanup().await;
+}
+
 /// Where an edition does not honour `resident`, an idle resident framework agent is parked like
 /// any other; harness and coding agents still never are.
 #[tokio::test]

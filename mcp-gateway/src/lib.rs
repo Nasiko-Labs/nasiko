@@ -22,6 +22,7 @@
 pub mod agent_tokens;
 pub mod aggregator;
 pub mod authorizer;
+pub mod builtin_catalog;
 pub mod cache;
 pub mod catalog;
 pub mod config;
@@ -29,6 +30,7 @@ pub mod connect;
 pub mod connectors;
 pub mod credentials;
 pub mod description_backfill;
+pub mod egress;
 pub mod endpoint_refresh;
 pub mod entitlements;
 pub mod error;

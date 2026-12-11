@@ -595,7 +595,6 @@ where
         turn_recorder: std::sync::Arc::new(chat::discovered_turns::DiscoveredAgentSessions::new(
             state.db.clone(),
         )),
-        content_guardrail: state.content_guardrail.clone(),
         ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
             .with_config_cache(state.llm_config_cache.clone())
             .with_attachment_store(state.attachment_store.clone())

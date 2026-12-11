@@ -26,7 +26,14 @@ import {
   statusLine,
   type FlowStep,
 } from './activity'
-import { emptyTurn, reduceSseEvent, replyText, routedReplyText, type TurnState } from './a2aReducer'
+import {
+  emptyTurn,
+  reduceSseEvent,
+  replyText,
+  routedReplyText,
+  type Step,
+  type TurnState,
+} from './a2aReducer'
 import { copy, errorCopy, policyCopy } from './copy'
 import { clearDrafts, moveDraft, readDraft, writeDraft } from './drafts'
 import { dispatchError } from './errors'
@@ -269,6 +276,16 @@ describe('reducer on routed frames (§5.3, §5.7)', () => {
     ])
     expect(agentsAsked(s)).toEqual(['a'])
     expect(agentActivity(s.steps, true).map((a) => a.summary)).toEqual(['completed'])
+  })
+
+  it('a relayed run_dynamic_workflow stays out of top-level attribution', () => {
+    const lane = { stepIndex: 0, agent: 'x', status: 'success' as const }
+    const base = { kind: 'agent' as const, status: 'ok' as const, name: 'run_dynamic_workflow' }
+    const steps = [
+      { ...base, key: 'p1', subTasks: [{ ...lane, agent: 'top' }] },
+      { ...base, key: 'p2', via: 'b', subTasks: [{ ...lane, agent: 'nested' }] },
+    ] as unknown as Step[]
+    expect(agentsAsked({ steps })).toEqual(['top'])
   })
 
   it('awaiting_human is kept, and the routed reply is artifact text only (sub_content is activity)', () => {

@@ -9,7 +9,9 @@ use reqwest::StatusCode;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
+use crate::builtin_catalog::{self, BuiltinMcp};
 use crate::error::{McpError, Result};
+use crate::net::{OutboundClient, UrlNetwork};
 use crate::oauth::ClientOnboarding;
 use crate::permissions;
 use crate::provider::first_str;
@@ -85,7 +87,20 @@ fn bounded_description(description: Option<String>) -> Option<String> {
     })
 }
 
+/// The built-in a server stands for: an `mcp_server` at a built-in's URL.
+fn builtin_of(c: &McpConnector) -> Option<&'static BuiltinMcp> {
+    (c.provider_type == "mcp_server")
+        .then(|| c.url.as_deref().and_then(builtin_catalog::for_url))
+        .flatten()
+}
+
 pub fn connector_dto(c: &McpConnector) -> Value {
+    // A server with no logo of its own takes the built-in's when it points at the same URL, so a
+    // hand-added Linear looks like the shipped one.
+    let logo_url = c
+        .logo_url
+        .clone()
+        .or_else(|| builtin_of(c).map(|b| b.logo.to_string()));
     json!({
         "connector_id": c.id,
         "provider_type": c.provider_type,
@@ -98,12 +113,13 @@ pub fn connector_dto(c: &McpConnector) -> Value {
         "credential_header_name": c.credential_header_name,
         "description": c.description,
         "display_name": c.display_name,
-        "logo_url": c.logo_url,
+        "logo_url": logo_url,
         "is_active": c.active(),
         "oauth_configured": c.oauth_configured(),
         "oauth_scopes": c.oauth_scopes,
         "oauth_send_resource": c.oauth_send_resource,
         "source_kind": c.source_kind,
+        "private_network": c.private_network,
         "build_status": c.build_status,
         "setup_status": c.setup_status,
         "setup_error": c.setup_error,
@@ -275,14 +291,46 @@ pub(crate) async fn probe_initialize(
     Ok((auth_type, status.as_u16(), metadata))
 }
 
+/// Whether a caller may point a connector at a private network the operator opened
+/// (`MCP_PRIVATE_NETWORKS`): an admin may, and the platform's own boot-time registrations
+/// (`SEED_CONNECTORS`, the built-in catalog), which the operator configured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrivateNetworkAccess {
+    Allowed,
+    Denied,
+}
+
+/// Where `url` is, refusing a private one to a caller without [`PrivateNetworkAccess`]. The
+/// refusal is the one an address outside every opened range gets, so a caller who may not add a
+/// private connector can't use the probe to learn which internal hosts and ports are opened.
+async fn connector_url_network(
+    state: &McpState,
+    url: &str,
+    access: PrivateNetworkAccess,
+) -> Result<UrlNetwork> {
+    let network = crate::net::classify_connector_url(&state.egress, url).await?;
+    if network == UrlNetwork::Private && access == PrivateNetworkAccess::Denied {
+        return Err(McpError::BadRequest(
+            "url resolves to a disallowed (private/internal) address".into(),
+        ));
+    }
+    Ok(network)
+}
+
 /// `POST /connectors/probe` — detect a server's auth type without storing anything.
-pub async fn probe_connector_view(state: &McpState, url: &str) -> Result<Value> {
+pub async fn probe_connector_view(
+    state: &McpState,
+    url: &str,
+    access: PrivateNetworkAccess,
+) -> Result<Value> {
     let url = url.trim_end_matches('/').to_string();
-    crate::net::validate_public_url(&url).await?;
-    // Guarded client: `validate_public_url` is a one-shot pre-check; the probe
-    // itself must go through the SSRF/DNS-rebinding-guarded client so a rebinding
-    // DNS can't point it at an internal address between the two resolutions.
-    probe_server(&state.guarded_http_client, &url).await
+    let private = connector_url_network(state, &url, access).await? == UrlNetwork::Private;
+    // The classification is a one-shot pre-check; the probe itself goes through
+    // the client whose resolver enforces the same rules, so a rebinding DNS
+    // can't point it elsewhere between the two resolutions.
+    let mut view = probe_server(&state.outbound(private), &url).await?;
+    view["private_network"] = json!(private);
+    Ok(view)
 }
 
 /// How the probe tells the user to onboard an OAuth client, from what the
@@ -324,30 +372,30 @@ fn oauth_probe_view(url: &str, onboarding: Option<ClientOnboarding>) -> Value {
     })
 }
 
-async fn probe_server(http: &reqwest::Client, url: &str) -> Result<Value> {
+async fn probe_server(outbound: &OutboundClient, url: &str) -> Result<Value> {
     // Primary: RFC 9728 direct discovery — the MCP spec's own recommended
     // method, and deterministic when a server implements it (unlike guessing
     // from a bare unauthenticated response, which is a real, verified source
     // of false classifications — see classify_response's doc comment).
-    if let Some(rm) = crate::oauth::fetch_protected_resource_metadata(http, url).await {
+    if let Some(rm) = crate::oauth::fetch_protected_resource_metadata(outbound, url).await {
         // One extra hop: check the authorization-server metadata so the
         // frontend knows whether client credentials are required or can be
         // obtained via DCR (RFC 7591), and whether a secret is needed.
-        let onboarding = crate::oauth::as_client_onboarding(http, &rm).await;
+        let onboarding = crate::oauth::as_client_onboarding(outbound, &rm).await;
         return Ok(oauth_probe_view(url, onboarding));
     }
 
     // Fallback: no well-known metadata found (either the server doesn't
     // support OAuth, or — confirmed live for at least one real server,
     // Atlassian — it does but doesn't publish RFC 9728 metadata at all).
-    let (detected, status, metadata) = probe_initialize(http, url)
+    let (detected, status, metadata) = probe_initialize(outbound.http(), url)
         .await
         .map_err(|e| McpError::Backend(format!("could not reach MCP server: {e}")))?;
 
     if detected == DetectedAuthType::OAuth2 {
         // Some servers (Entra ID behind API Management) publish authorization
         // server metadata at their own origin instead of RFC 9728 documents.
-        let onboarding = crate::oauth::origin_client_onboarding(http, url).await;
+        let onboarding = crate::oauth::origin_client_onboarding(outbound, url).await;
         let mut resp = oauth_probe_view(url, onboarding);
         resp["instructions"] = json!(metadata.description_fallback());
         return Ok(resp);
@@ -357,7 +405,7 @@ async fn probe_server(http: &reqwest::Client, url: &str) -> Result<Value> {
         // A plain Bearer challenge can still front a server that is its own
         // authorization server (MCP 2025-03-26 style, e.g. Atlassian); agree
         // with discovery, which would authorize it through the origin.
-        if let Some(onboarding) = crate::oauth::origin_client_onboarding(http, url).await {
+        if let Some(onboarding) = crate::oauth::origin_client_onboarding(outbound, url).await {
             let mut resp = oauth_probe_view(url, Some(onboarding));
             resp["instructions"] = json!(metadata.description_fallback());
             return Ok(resp);
@@ -413,11 +461,13 @@ pub struct NewConnectorInput {
     pub oauth_send_resource: Option<bool>,
 }
 
-/// Register a custom MCP connector owned by `owner_id` (private until shared).
+/// Register a custom MCP connector owned by `owner_id` (private until shared). A URL on a
+/// private network the operator opened needs [`PrivateNetworkAccess::Allowed`].
 pub async fn register_connector(
     state: &McpState,
     owner_id: Uuid,
     input: NewConnectorInput,
+    access: PrivateNetworkAccess,
 ) -> Result<McpConnector> {
     if !AUTH_TYPES.contains(&input.auth_type.as_str()) {
         return Err(McpError::BadRequest(format!(
@@ -430,7 +480,8 @@ pub async fn register_connector(
         ));
     }
     check_text_limits(input.display_name.as_deref(), input.description.as_deref())?;
-    crate::net::validate_public_url(&input.url).await?;
+    let private_network =
+        connector_url_network(state, &input.url, access).await? == UrlNetwork::Private;
     crate::net::validate_connector_headers(
         input
             .headers
@@ -496,7 +547,7 @@ pub async fn register_connector(
     // Never blocks or fails registration — a server requiring auth even for
     // `initialize` (e.g. Notion) or one that simply doesn't set `instructions`
     // just leaves both `None`, same as before this existed.
-    let probed = probe_initialize(&state.guarded_http_client, &input.url)
+    let probed = probe_initialize(state.outbound(private_network).http(), &input.url)
         .await
         .map(|(_, _, metadata)| metadata)
         .unwrap_or_default();
@@ -545,6 +596,7 @@ pub async fn register_connector(
             build_status: None,
             oauth_scopes: oauth_scopes.clone(),
             oauth_send_resource: input.oauth_send_resource,
+            private_network,
             ..Default::default()
         },
     )
@@ -620,12 +672,15 @@ pub struct UpdateConnectorInput {
 
 /// Update an owned custom connector (owner or admin). Avoids the destructive
 /// delete+recreate that would CASCADE away every connected user's credentials.
+/// A new URL is classified again, so moving a connector onto (or keeping it on) a
+/// private network needs [`PrivateNetworkAccess::Allowed`]; other changes don't.
 pub async fn update_connector(
     state: &McpState,
     caller: Uuid,
     is_admin: bool,
     id: Uuid,
     input: UpdateConnectorInput,
+    access: PrivateNetworkAccess,
 ) -> Result<McpConnector> {
     let connector = repo::get_connector_by_id(&state.db, id)
         .await?
@@ -677,9 +732,10 @@ pub async fn update_connector(
         ));
     }
     check_text_limits(input.display_name.as_deref(), input.description.as_deref())?;
-    if let Some(url) = &input.url {
-        crate::net::validate_public_url(url).await?;
-    }
+    let private_network = match &input.url {
+        Some(url) => Some(connector_url_network(state, url, access).await? == UrlNetwork::Private),
+        None => None,
+    };
     crate::net::validate_connector_headers(
         input
             .headers
@@ -720,11 +776,21 @@ pub async fn update_connector(
             is_active: input.is_active,
             oauth_scopes: input.oauth_scopes,
             oauth_send_resource: input.oauth_send_resource,
+            private_network,
         },
     )
     .await?;
     tracing::info!(name = %updated.name, "updated mcp connector");
     Ok(updated)
+}
+
+/// The tools to show on a card: the ones a sync found, else what a built-in offered when the
+/// catalog was written, since a server that wants a sign-in has none to read until someone connects.
+fn shown_tool_count(synced: i64, c: &McpConnector) -> i64 {
+    if synced > 0 {
+        return synced;
+    }
+    builtin_of(c).map_or(0, |b| i64::from(b.tool_count))
 }
 
 /// `GET /api/mcp/connectors` — custom connectors visible to the caller,
@@ -813,6 +879,16 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         .collect()
     };
 
+    // The platform's own copies of built-in servers (`mcp_builtin_connectors`); a hand-added server at
+    // the same URL, or an admin's own of the same name, is not one.
+    let builtins: HashSet<Uuid> = if ids.is_empty() {
+        HashSet::new()
+    } else {
+        repo::builtin_connector_ids(&state.db, &ids)
+            .await
+            .unwrap_or_default()
+    };
+
     let mut created_by_you = Vec::new();
     let mut shared_with_you = Vec::new();
 
@@ -821,10 +897,15 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
         let owner = c.owner_id.and_then(|oid| owners.get(&oid));
         let owner_username = owner.map(|(username, _)| username);
         let mut dto = connector_dto(c);
-        dto["official"] = json!(owner.is_some_and(|(_, is_superuser)| *is_superuser));
+        let official = owner.is_some_and(|(_, is_superuser)| *is_superuser);
+        dto["official"] = json!(official);
+        dto["builtin"] = json!(builtins.contains(&c.id));
         dto["is_owner"] = json!(is_owner);
         dto["version"] = json!(version_map.get(&c.id));
-        dto["tool_count"] = json!(tool_counts.get(&c.id).copied().unwrap_or(0));
+        dto["tool_count"] = json!(shown_tool_count(
+            tool_counts.get(&c.id).copied().unwrap_or(0),
+            c
+        ));
         dto["is_connected"] = json!(connected_set.contains(&c.id));
         dto["owner_username"] = json!(owner_username);
 
@@ -880,6 +961,11 @@ pub async fn get_connector_view(
     let mut dto = connector_dto(&connector);
     dto["is_owner"] = json!(connector.owner_id == Some(user_id));
     dto["official"] = json!(owned_by_superuser(state, connector.owner_id).await);
+    dto["builtin"] = json!(
+        repo::builtin_connector_ids(&state.db, &[connector_id])
+            .await
+            .is_ok_and(|ids| ids.contains(&connector_id))
+    );
 
     // Tools — full list with names and UI-summarized descriptions (see
     // `permissions::summarize_description`'s doc for why this is shared).
@@ -1610,9 +1696,12 @@ mod tests {
             .create_async()
             .await;
 
-        let view = probe_server(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-            .await
-            .expect("probe succeeds");
+        let view = probe_server(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("probe succeeds");
 
         assert_eq!(view["auth_type"], "oauth2");
         assert_eq!(view["supports_dcr"], false);
@@ -1668,9 +1757,12 @@ mod tests {
             .create_async()
             .await;
 
-        let view = probe_server(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-            .await
-            .expect("probe succeeds");
+        let view = probe_server(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("probe succeeds");
 
         assert_eq!(view["auth_type"], "oauth2");
         assert_eq!(view["supports_dcr"], true);
@@ -1681,9 +1773,12 @@ mod tests {
         let mut server = mockito::Server::new_async().await;
         mount_plain_bearer_server(&mut server).await;
 
-        let view = probe_server(&reqwest::Client::new(), &format!("{}/mcp", server.url()))
-            .await
-            .expect("probe succeeds");
+        let view = probe_server(
+            &OutboundClient::public(reqwest::Client::new()),
+            &format!("{}/mcp", server.url()),
+        )
+        .await
+        .expect("probe succeeds");
 
         assert_eq!(view["auth_type"], "bearer");
         assert_eq!(view["requires"], "api_key_input");
@@ -1965,5 +2060,85 @@ mod tests {
             metadata.description_fallback().as_deref(),
             Some("Full guide.")
         );
+    }
+
+    fn server_at(url: &str, logo_url: Option<&str>) -> McpConnector {
+        McpConnector {
+            id: Uuid::new_v4(),
+            provider_type: "mcp_server".into(),
+            owner_id: None,
+            name: "linear".into(),
+            display_name: None,
+            logo_url: logo_url.map(str::to_string),
+            description: None,
+            instructions: None,
+            auth_config_id: None,
+            auth_scheme: None,
+            use_composio_managed: None,
+            url: Some(url.into()),
+            transport: Some("streamable_http".into()),
+            auth_type: Some("oauth2".into()),
+            url_param_name: None,
+            credential_header_name: None,
+            headers: None,
+            is_active: Some(true),
+            oauth_authorization_endpoint: None,
+            oauth_token_endpoint: None,
+            oauth_client_id: None,
+            oauth_client_secret: None,
+            oauth_scopes: None,
+            oauth_send_resource: None,
+            source_kind: crate::repo::SourceKind::ExternalUrl,
+            auto_enable: false,
+            build_status: None,
+            container_image_tag: None,
+            setup_status: None,
+            setup_error: None,
+            private_network: false,
+            created_at: chrono::Utc::now(),
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    fn linear() -> &'static BuiltinMcp {
+        builtin_catalog::for_url("https://mcp.linear.app/mcp").unwrap()
+    }
+
+    #[test]
+    fn a_built_in_with_no_synced_tools_shows_the_count_the_catalog_remembers() {
+        let at_linear = server_at("https://mcp.linear.app/mcp", None);
+        assert_eq!(
+            shown_tool_count(0, &at_linear),
+            i64::from(linear().tool_count)
+        );
+        assert_eq!(shown_tool_count(7, &at_linear), 7, "a real sync wins");
+        let elsewhere = server_at("https://example.com/mcp", None);
+        assert_eq!(shown_tool_count(0, &elsewhere), 0);
+    }
+
+    #[test]
+    fn a_server_at_a_built_in_url_without_a_logo_gets_the_built_in_logo() {
+        for url in ["https://mcp.linear.app/mcp", "https://mcp.linear.app/mcp/"] {
+            let dto = connector_dto(&server_at(url, None));
+            assert_eq!(dto["logo_url"], linear().logo);
+        }
+    }
+
+    #[test]
+    fn an_explicit_logo_wins_and_an_unknown_url_stays_without_one() {
+        let own = connector_dto(&server_at(
+            "https://mcp.linear.app/mcp",
+            Some("https://x/l.png"),
+        ));
+        assert_eq!(own["logo_url"], "https://x/l.png");
+        let other = connector_dto(&server_at("https://example.com/mcp", None));
+        assert!(other["logo_url"].is_null());
+    }
+
+    #[test]
+    fn a_system_connector_never_takes_a_built_in_logo() {
+        let mut system = server_at("https://mcp.linear.app/mcp", None);
+        system.provider_type = "system".into();
+        assert!(connector_dto(&system)["logo_url"].is_null());
     }
 }

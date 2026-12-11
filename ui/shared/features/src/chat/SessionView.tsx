@@ -15,6 +15,7 @@ import { StateCard } from '@nasiko/features/observability/StateCard'
 import { ApiError } from '@nasiko/data-access/client'
 import { downloadText } from '@nasiko/ui/lib/download'
 import {
+  collectReply,
   historyPages,
   sessionRows,
   useCancelRequest,
@@ -300,7 +301,19 @@ function SessionView({
     if (status === 'unconfirmed') void refetchHistory()
   }, [status, refetchHistory])
 
-  const refresh = () => void invalidateChat(client, sessionId)
+  const refresh = () => {
+    void invalidateChat(client, sessionId)
+    // A direct chat's failed turn: a durable agent may have finished it after a restart, so ask it.
+    // Once the reply is saved, the turn is known to have ended and a new message needs no warning.
+    if (!agent) return
+    void collectReply(sessionId)
+      .then((collected) => {
+        if (!collected) return
+        registry.clearExecutionUnknown(sessionId)
+        return invalidateChat(client, sessionId)
+      })
+      .catch(() => undefined)
+  }
   const lastUser = [...turns].reverse().find((t) => t.user)?.user ?? null
 
   const doSend = async () => {

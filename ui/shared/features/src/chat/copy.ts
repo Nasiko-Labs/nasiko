@@ -525,6 +525,22 @@ export const copy = {
   imageLink: (alt: string) => (alt ? `Image: ${alt}` : 'Image'),
   tools: (n: number) => (n === 1 ? '1 tool' : `${n} tools`),
   steps: 'Steps',
+  parallelTasks: (n: number) => (n === 1 ? '1 parallel task' : `${n} parallel tasks`),
+  subTaskStatus: {
+    started: 'Running',
+    working: 'Running',
+    success: 'Done',
+    failed: 'Failed',
+    awaiting_human: 'Waiting for you',
+  } as Record<'started' | 'working' | 'success' | 'failed' | 'awaiting_human', string>,
+  parallelAgents: (n: number) => (n === 1 ? '1 agent' : `${n} agents in parallel`),
+  delegateLabel: (n: number) =>
+    n ? `Running ${n === 1 ? '1 agent' : `${n} agents in parallel`}` : 'Running agents in parallel',
+  agentTools: (tools: readonly string[]) =>
+    Array.isArray(tools) ? tools.join(' · ') : String(tools ?? ''),
+  subTaskTokens: (inp: number, out: number) => `${inp} in · ${out} out`,
+  viewRun: 'View run',
+  runId: (id: string) => `Run ${id.slice(0, 8)}`,
   stepRunning: 'running',
   stepFailed: 'failed',
   stepDone: 'done',

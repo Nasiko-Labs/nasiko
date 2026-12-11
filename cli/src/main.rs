@@ -308,7 +308,16 @@ enum ContextStrategyCommands {
     },
 }
 
+/// Before any TLS: rustls's aws-lc-rs provider for the whole process. ureq uses the process default when there is
+/// one and ring otherwise, and ring has no ML-KEM; with aws-lc-rs every connection offers the hybrid post-quantum key
+/// exchange X25519MLKEM768 first (rustls's `prefer-post-quantum`), so what the CLI sends to a server (sign-in tokens,
+/// agent images, secrets) can't be recorded now and decrypted later. Servers without it get X25519, as before.
+fn install_tls_provider() {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 fn main() -> Result<()> {
+    install_tls_provider();
     let cli = Cli::parse();
     nasiko::config::enable_default_cloud();
 
@@ -484,6 +493,17 @@ impl<W: std::io::Write> std::io::Write for IgnoreBrokenPipe<W> {
 mod tests {
     use super::*;
     use nasiko::EvalLocalCommands;
+
+    /// NAS-2001: the provider `main` installs offers the hybrid post-quantum key exchange first, so every server that
+    /// supports it gets it.
+    #[test]
+    fn the_tls_provider_offers_the_post_quantum_hybrid_first() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        assert_eq!(
+            provider.kx_groups.first().map(|g| g.name()),
+            Some(rustls::NamedGroup::X25519MLKEM768)
+        );
+    }
 
     #[test]
     fn parses_local_eval_harvest_and_tasks() {

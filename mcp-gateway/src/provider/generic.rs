@@ -94,6 +94,10 @@ pub struct GenericMcpProvider {
     guarded: reqwest::Client,
     /// Client for Composio backends; defaults to `guarded`.
     composio: reqwest::Client,
+    /// Client for backends on a private network the operator opened
+    /// (`server.private_network`): `net::private_http_client`. Defaults to `guarded`, which
+    /// refuses every private address, so a provider built without one fails closed.
+    private: reqwest::Client,
     /// The platform's own shared client — used only for `server.trusted ==
     /// true` (an uploaded-build connector's URL, resolved by
     /// `ContainerRuntime::endpoint()`, never user-typed). See `net.rs`'s
@@ -119,6 +123,7 @@ impl GenericMcpProvider {
     pub fn new(guarded: reqwest::Client, plain: reqwest::Client) -> Self {
         Self {
             composio: guarded.clone(),
+            private: guarded.clone(),
             guarded,
             plain,
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -154,12 +159,28 @@ impl GenericMcpProvider {
         self
     }
 
-    /// The client to use for one backend, per its `trusted` flag and kind.
+    /// Use `client` (`net::private_http_client`) for private-network backends instead of
+    /// `guarded`.
+    pub fn with_private_client(mut self, client: reqwest::Client) -> Self {
+        self.private = client;
+        self
+    }
+
+    /// The client for private-network backends, for the connector's own probe and OAuth
+    /// traffic (`McpState::outbound`).
+    pub fn private_client(&self) -> &reqwest::Client {
+        &self.private
+    }
+
+    /// The client to use for one backend, per its `trusted` and `private_network` flags and
+    /// its kind.
     fn client_for(&self, server: &MCPServerConfig) -> &reqwest::Client {
         if server.trusted {
             &self.plain
         } else if server.kind == ServerType::Composio {
             &self.composio
+        } else if server.private_network {
+            &self.private
         } else {
             &self.guarded
         }

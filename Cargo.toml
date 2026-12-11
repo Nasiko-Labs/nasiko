@@ -31,7 +31,6 @@ members = [
     "hitl",
     "agent-proxy",
     "llm-router",
-    "content-guardrail",
     "tool-compact",
     "mcp-gateway",
     "cli",
@@ -77,7 +76,6 @@ nasiko-spa = { path = "spa" }
 nasiko-coding-policy = { path = "coding-policy" }
 nasiko-oci = { path = "oci" }
 nasiko-llm-router = { path = "llm-router" }
-nasiko-content-guardrail = { path = "content-guardrail" }
 nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }

@@ -3339,6 +3339,11 @@ export interface components {
              *     for a model that has only this, and cost is still not tracked for it.
              */
             unit_price?: number | null;
+            /**
+             * @description Whether the model can call tools, as the provider's own listing states it. Absent
+             *     when the listing says nothing (most providers), which is not a "no".
+             */
+            supports_tools?: boolean | null;
         };
         /** @description A single `(provider, tier)` → model row. */
         ModelMapping: {

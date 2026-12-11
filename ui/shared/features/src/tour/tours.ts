@@ -403,9 +403,9 @@ export const TOURS: Record<TourId, readonly TourStep[]> = {
       body: 'Opens a five-step explainer of how a call finds its model.',
     },
     {
-      target: 'router-tabs',
-      title: 'Tabs',
-      body: 'Agents shows what each agent uses. A config is a saved model, provider and key: add one with New config and set one as the default. Providers lists where calls can go.',
+      target: 'router-configs',
+      title: 'Your configs',
+      body: 'A config is a saved model, provider and key. Add one with New config, and set one as the default for every agent without its own.',
     },
     {
       target: 'router-agent-filters',
@@ -415,8 +415,8 @@ export const TOURS: Record<TourId, readonly TourStep[]> = {
     {
       target: 'router-agents',
       side: 'top',
-      title: 'Your agents',
-      body: 'The model, key and config each one uses, and its spend. Change routing from the row.',
+      title: 'Agents',
+      body: 'The model, key and config each one uses, and its spend. Change routing from the row, or tick several to give them one config. Agents shared with you take your choice from their own row.',
     },
   ],
 

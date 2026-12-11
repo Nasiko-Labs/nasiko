@@ -16,10 +16,12 @@ use crate::error::OrchestratorError;
 use crate::events::{OrchestratorEvent, PolicyRejectionKind};
 use crate::guard::CallGuard;
 use crate::policy::DelegationPolicy;
+use crate::recovery::CutReplyRecoverer;
 use crate::registry::{AgentInfo, AgentRegistry, RegistrySource};
 use crate::tool::with_call_target;
 use crate::tool::{A2aTool, A2aToolError};
 use nasiko_types::agent_call::AgentCallHandle;
+use tracing::Instrument as _;
 
 /// The outcome of one `toolset.call()`, with a real pause recovered from `rig`'s type-erased
 /// `Result<String, ToolSetError>` instead of being indistinguishable from an ordinary failure.
@@ -67,27 +69,130 @@ fn classify_tool_result(result: &Result<String, ToolSetError>) -> ToolOutcome {
 /// End one agent call's in-flight handle (see `CallGuard::before_call`) once `toolset.call()`
 /// has returned. A pause is the agent answering with a question, so only an ordinary error
 /// counts as a failed call. The handle is dropped here, which is what ends the call's span.
-fn finish_agent_call(
-    handle: Option<Box<dyn AgentCallHandle>>,
-    result: &Result<String, ToolSetError>,
-) {
-    let Some(mut handle) = handle else {
-        return;
-    };
+/// Returns the agents the guard admitted, so the caller can balance them with `after_call`.
+fn finish_agent_call(call: GuardedCall, result: &Result<String, ToolSetError>) -> Vec<String> {
     let paused = matches!(
         classify_tool_result(result),
         ToolOutcome::AwaitingHuman { .. }
     );
-    handle.set_succeeded(result.is_ok() || paused);
+    let failed_workflow = result
+        .as_ref()
+        .is_ok_and(|out| call.primary.is_none() && workflow_failed(DYNAMIC_WORKFLOW_TOOL, out));
+    for mut handle in call.handles {
+        handle.set_succeeded((result.is_ok() && !failed_workflow) || paused);
+    }
+    call.agents
+}
+
+/// The built-in fan-out tool (`nasiko_orchestrator::maf::delegate::TOOL_NAME`). It runs agent
+/// calls, so it goes through the same policy, flow-guard and retry gates as `call_agent_*`.
+const DYNAMIC_WORKFLOW_TOOL: &str = "run_dynamic_workflow";
+
+/// Agent names of a `run_dynamic_workflow` call's tasks (`{"tasks": [...]}` or a bare array).
+fn workflow_task_agents(args: &serde_json::Value) -> Vec<String> {
+    args.get("tasks")
+        .unwrap_or(args)
+        .as_array()
+        .map(|tasks| {
+            tasks
+                .iter()
+                .filter_map(|t| t.get("agent").and_then(|a| a.as_str()))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// `run_dynamic_workflow` reports its failures as `Ok` text (so the planner can read them);
+/// these prefixes mark such a result as a failed call.
+fn workflow_failed(tool_name: &str, output: &str) -> bool {
+    tool_name == DYNAMIC_WORKFLOW_TOOL
+        && [
+            "run_dynamic_workflow failed",
+            "run_dynamic_workflow rejected",
+            "invalid run_dynamic_workflow args",
+        ]
+        .iter()
+        .any(|p| output.starts_with(p))
+}
+
+/// Does this tool make agent calls (and so face policy, flow budget and retry limits)?
+fn is_delegating_tool(name: &str) -> bool {
+    is_agent_tool(name) || name == DYNAMIC_WORKFLOW_TOOL
+}
+
+/// The flow-guard admission of one tool call: one handle per admitted agent call.
+#[derive(Default)]
+struct GuardedCall {
+    handles: Vec<Box<dyn AgentCallHandle>>,
+    agents: Vec<String>,
+    /// Index of the handle that routes the call (`call_agent_*` only); a workflow's
+    /// per-task handles only count budget.
+    primary: Option<usize>,
+}
+
+impl GuardedCall {
+    fn primary(&self) -> Option<&dyn AgentCallHandle> {
+        self.primary
+            .and_then(|i| self.handles.get(i))
+            .map(|h| h.as_ref())
+    }
+}
+
+/// Admits one tool call against the flow guard: the agent of a `call_agent_*` call, every task
+/// of a `run_dynamic_workflow` call (N tasks = N toward fan-out), nothing for other local tools.
+/// On a rejection, the calls already admitted are released again.
+async fn acquire_guard(
+    guard: Option<&dyn CallGuard>,
+    tc: &ToolCall,
+    agent_display: &str,
+) -> Result<GuardedCall, String> {
+    let name = tc.function.name.as_str();
+    let mut call = GuardedCall::default();
+    let Some(g) = guard else {
+        return Ok(call);
+    };
+    let targets = if is_agent_tool(name) {
+        call.primary = Some(0);
+        vec![agent_display.to_string()]
+    } else if name == DYNAMIC_WORKFLOW_TOOL {
+        workflow_task_agents(&tc.function.arguments)
+    } else {
+        Vec::new()
+    };
+    for agent in targets {
+        match g.before_call(&agent).await {
+            Ok(handle) => {
+                call.handles.push(handle);
+                call.agents.push(agent);
+            }
+            Err(reason) => {
+                release_guard(Some(g), &call.agents, 0).await;
+                return Err(reason);
+            }
+        }
+    }
+    Ok(call)
+}
+
+/// Balances `acquire_guard`'s `before_call`s, splitting the completion's tokens across them.
+async fn release_guard(guard: Option<&dyn CallGuard>, agents: &[String], tokens: u64) {
+    let Some(g) = guard else {
+        return;
+    };
+    let each = tokens / agents.len().max(1) as u64;
+    for agent in agents {
+        g.after_call(agent, each).await;
+    }
 }
 
 /// What the policy + call-guard gate decided for one tool call.
 enum CallAdmission {
     /// Already reported on `tx` and pushed onto `results_for_context`; skip the call.
     Blocked,
-    /// Cleared every gate. Carries the guard's in-flight handle (`None` without a guard),
+    /// Cleared every gate. Carries the guard's in-flight handles (none without a guard),
     /// held across the call and passed to `finish_agent_call` once it returns.
-    Admitted(Option<Box<dyn AgentCallHandle>>),
+    Admitted(GuardedCall),
 }
 
 /// Attribute one completion's total token cost evenly across the tool calls
@@ -106,10 +211,102 @@ fn tokens_per_tool_call(completion_tokens: Option<u64>, num_tool_calls: usize) -
 /// different shapes (`run_stream_inner` sends an event, `run` records a trace)
 /// and only the *decision* has to stay identical between them.
 fn policy_refusal(config: &OrchestratorConfig, tc: &ToolCall) -> Option<String> {
+    // Only A2A agent tools carry the `confidence` argument the policy scores;
+    // local extra tools (control-plane `cp_*`, `run_dynamic_workflow`) are not
+    // delegation decisions and must not be rejected for lacking it.
+    if !is_delegating_tool(&tc.function.name) {
+        return None;
+    }
     config
         .policy
         .as_ref()
         .and_then(|p| p.check_tool_call(&tc.function.arguments).err())
+}
+
+/// Is this an A2A agent tool (`call_agent_*`) rather than a local extra tool?
+fn is_agent_tool(name: &str) -> bool {
+    name.starts_with("call_agent_")
+}
+
+#[cfg(test)]
+mod agent_tool_gate_tests {
+    use super::is_agent_tool;
+
+    #[test]
+    fn cp_call_tool_shows_the_inner_tool_name() {
+        let args = serde_json::json!({"name": "cp_deploy_agent", "arguments": {}});
+        assert_eq!(
+            super::call_display_name("cp_call_tool", &args),
+            "cp_deploy_agent"
+        );
+        let none = serde_json::json!({});
+        assert_eq!(
+            super::call_display_name("cp_call_tool", &none),
+            "cp_call_tool"
+        );
+        assert_eq!(super::call_display_name("call_agent_paper", &none), "paper");
+    }
+
+    #[test]
+    fn display_name_folds_agents_but_keeps_tool_names() {
+        assert_eq!(
+            super::display_name("call_agent_meeting_notes"),
+            "meeting-notes"
+        );
+        assert_eq!(
+            super::display_name("run_dynamic_workflow"),
+            "run_dynamic_workflow"
+        );
+        assert_eq!(super::display_name("cp_deploy_agent"), "cp_deploy_agent");
+    }
+
+    #[test]
+    fn only_call_agent_tools_are_gated() {
+        assert!(is_agent_tool("call_agent_weave"));
+        assert!(!is_agent_tool("cp_deploy_agent"));
+        assert!(!is_agent_tool("run_dynamic_workflow"));
+        assert!(!is_agent_tool("read_file"));
+    }
+}
+
+/// The `execute_tool` span for one executed tool (OTel GenAI semconv). The collector turns these
+/// spans into `tool_calls` rows, so worker-local tools (`bash`, `edit`, ...) become visible.
+fn tool_span(name: &str, call_id: &str, args_len: usize) -> tracing::Span {
+    tracing::info_span!(
+        "execute_tool",
+        otel.name = %format!("execute_tool {name}"),
+        gen_ai.operation.name = "execute_tool",
+        gen_ai.tool.name = %name,
+        tool.name = %name,
+        gen_ai.tool.call.id = %call_id,
+        gen_ai.tool.call.arguments.size = args_len as u64,
+        gen_ai.tool.call.result.size = tracing::field::Empty,
+        error.type = tracing::field::Empty,
+    )
+}
+
+/// Runs one tool call inside its `execute_tool` span, marking `error.type` on failure.
+async fn traced_tool_call<T, E, F>(
+    name: &str,
+    call_id: &str,
+    args_len: usize,
+    fut: F,
+) -> Result<T, E>
+where
+    T: AsRef<str>,
+    F: std::future::Future<Output = Result<T, E>>,
+{
+    let span = tool_span(name, call_id, args_len);
+    let result = fut.instrument(span.clone()).await;
+    match &result {
+        Ok(out) => {
+            span.record("gen_ai.tool.call.result.size", out.as_ref().len() as u64);
+        }
+        Err(_) => {
+            span.record("error.type", "tool_error");
+        }
+    }
+    result
 }
 
 /// What the model is told when a call is blocked, in the tool-result context.
@@ -156,6 +353,15 @@ fn record_refusal(failures: &mut HashMap<String, usize>, tool_name: &str) -> usi
 /// of turns, and every retry is another paid completion.
 const MAX_AGENT_FAILURES: usize = 2;
 
+/// Counts a failed call toward the retry limit. Only agent calls count: a local tool
+/// (`write_file`, `bash`, ...) failing on bad arguments is a fixable model error, and
+/// blocking it strands the run (e.g. no way left to create files or run tests).
+fn record_failure(failures: &mut HashMap<String, usize>, tool_name: &str) {
+    if is_delegating_tool(tool_name) {
+        *failures.entry(tool_name.to_string()).or_default() += 1;
+    }
+}
+
 /// Whether `tool_name` has failed often enough in this request to stop calling it.
 fn gave_up_on(failures: &HashMap<String, usize>, tool_name: &str) -> bool {
     failures
@@ -172,6 +378,29 @@ fn retry_limit_reason() -> String {
 /// The retry limit for one tool call, in `call_is_blocked`'s reporting style.
 /// Checked first: a call the loop has given up on spends nothing, flow budget
 /// included.
+/// Event/UI name for a tool call: `call_agent_x_y` → `x-y` (agent display form); any other
+/// tool (`cp_*`, `run_dynamic_workflow`) keeps its exact name so servers can match on it.
+/// Event/UI name for one call: like [`display_name`], but the `cp_call_tool` meta tool shows the
+/// tool it runs (`arguments.name`, e.g. `cp_deploy_agent`) so rows name the real action.
+pub(crate) fn call_display_name(name: &str, args: &serde_json::Value) -> String {
+    if name == "cp_call_tool"
+        && let Some(inner) = args
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    {
+        return inner.to_string();
+    }
+    display_name(name)
+}
+
+pub(crate) fn display_name(name: &str) -> String {
+    match name.strip_prefix("call_agent_") {
+        Some(agent) => agent.replace('_', "-"),
+        None => name.to_string(),
+    }
+}
+
 async fn retry_limit_reached(
     tc: &ToolCall,
     agent_display: &str,
@@ -237,11 +466,9 @@ async fn admit_call(
         return CallAdmission::Blocked;
     }
 
-    let Some(g) = guard else {
-        return CallAdmission::Admitted(None);
-    };
-    match g.before_call(agent_display).await {
-        Ok(handle) => CallAdmission::Admitted(Some(handle)),
+    // Local tools are not agent calls: they must not use fan-out/depth budget.
+    match acquire_guard(guard, tc, agent_display).await {
+        Ok(call) => CallAdmission::Admitted(call),
         Err(reason) => {
             let _ = tx
                 .send(OrchestratorEvent::PolicyRejected {
@@ -396,6 +623,52 @@ pub enum ApiKeySource {
     Server,
 }
 
+/// Splits native history into the request's prompt (last message) and prior chat history.
+/// A non-empty `reminder` (the policy's per-turn restatement) becomes the prompt itself, after
+/// the whole history, so it is the last text the model reads without growing the history.
+fn native_request_messages(history: &[Message], reminder: &str) -> (Message, Vec<Message>) {
+    let reminder = reminder.trim();
+    if !reminder.is_empty() {
+        return (Message::user(reminder), history.to_vec());
+    }
+    let (last, prior) = history
+        .split_last()
+        .expect("native history starts with the user query");
+    (last.clone(), prior.to_vec())
+}
+
+/// One tool turn as native messages: the assistant's text + tool calls, then one user
+/// message carrying each call's result under its call id.
+fn native_turn_messages(text: &str, tool_calls: &[ToolCall], results: &[String]) -> Vec<Message> {
+    use rig::OneOrMany;
+    use rig::completion::message::{Text, ToolResult, ToolResultContent, UserContent};
+    let mut assistant: Vec<AssistantContent> = Vec::new();
+    if !text.trim().is_empty() {
+        assistant.push(AssistantContent::Text(Text {
+            text: text.to_string(),
+        }));
+    }
+    assistant.extend(tool_calls.iter().cloned().map(AssistantContent::ToolCall));
+    let user: Vec<UserContent> = tool_calls
+        .iter()
+        .zip(results)
+        .map(|(tc, r)| {
+            UserContent::ToolResult(ToolResult {
+                id: tc.id.clone(),
+                content: OneOrMany::one(ToolResultContent::Text(Text { text: r.clone() })),
+            })
+        })
+        .collect();
+    let mut out = Vec::new();
+    if let Ok(content) = OneOrMany::many(assistant) {
+        out.push(Message::Assistant { content });
+    }
+    if let Ok(content) = OneOrMany::many(user) {
+        out.push(Message::User { content });
+    }
+    out
+}
+
 /// Configuration for the orchestrator.
 #[derive(Debug, Clone)]
 pub struct OrchestratorConfig {
@@ -434,6 +707,22 @@ pub struct OrchestratorConfig {
     /// Whether each agent call carries the current date and time as its own part, after
     /// `outbound_prefix` (`nasiko_types::agent_clock`). Off by default: the server switches it on.
     pub clock: AgentClock,
+    /// Extra HTTP headers on every model call (e.g. `traceparent`, which the LLM router
+    /// requires on agent calls).
+    pub llm_headers: Vec<(String, String)>,
+    /// The `custom_providers` row backing a non-built-in `DEFAULT_PROVIDER` (e.g.
+    /// `aws-bedrock`), resolved by the caller from the DB. `None` for built-ins.
+    pub custom_provider: Option<nasiko_llm_router::resolver::CustomProvider>,
+    /// Send the run as a growing list of native messages (assistant tool calls, then
+    /// tool results by call id) instead of re-packing a sliding window into one user
+    /// message each turn. Each request then extends the previous one byte for byte,
+    /// so the provider prompt cache reads prior turns instead of re-writing them.
+    /// Streaming loop only. Off by default.
+    pub native_history: bool,
+    /// Recovers an agent's streamed reply cut off mid-task (its pod died) by asking the agent
+    /// for the task, and hands the settled task to the loop as the call's result. `None` reports
+    /// the cut as a failed call, as an unconfigured deployment always has.
+    pub cut_reply_recoverer: Option<Arc<dyn CutReplyRecoverer>>,
 }
 
 impl Default for OrchestratorConfig {
@@ -451,6 +740,10 @@ impl Default for OrchestratorConfig {
             outbound_prefix: None,
             attachment_note: None,
             clock: AgentClock::OFF,
+            llm_headers: Vec::new(),
+            custom_provider: None,
+            native_history: false,
+            cut_reply_recoverer: None,
         }
     }
 }
@@ -567,8 +860,58 @@ pub struct OrchestrationResult {
     pub context_compacted: bool,
 }
 
+/// Adapter letting a shared `Arc<dyn ToolDyn>` be registered in a fresh rig `ToolSet` each run
+/// (rig's `ToolSet` takes owned `impl ToolDyn`, and `Arc<dyn ToolDyn>` isn't one).
+struct SharedTool(Arc<dyn ToolDyn>);
+
+impl ToolDyn for SharedTool {
+    fn name(&self) -> String {
+        self.0.name()
+    }
+
+    fn definition(
+        &self,
+        prompt: String,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDefinition> + Send + Sync + '_>>
+    {
+        self.0.definition(prompt)
+    }
+
+    fn call(
+        &self,
+        args: String,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + Sync + '_>,
+    > {
+        self.0.call(args)
+    }
+}
+
+/// A run needs at least one tool: an A2A agent or a caller-registered extra tool.
+fn ensure_tools_available(agent_count: usize, extra_count: usize) -> Result<(), OrchestratorError> {
+    if agent_count == 0 && extra_count == 0 {
+        Err(OrchestratorError::NoAgents)
+    } else {
+        Ok(())
+    }
+}
+
+/// Registers caller-supplied local tools after the agent tools, appending their definitions.
+async fn add_extra_tools(
+    mut builder: rig::tool::ToolSetBuilder,
+    defs: &mut Vec<ToolDefinition>,
+    extra: &[Arc<dyn ToolDyn>],
+) -> rig::tool::ToolSetBuilder {
+    for tool in extra {
+        defs.push(tool.definition(String::new()).await);
+        builder = builder.static_tool(SharedTool(tool.clone()));
+    }
+    builder
+}
+
 /// The ReAct orchestrator. Holds the registry, context, and LLM config.
 pub struct Orchestrator {
+    extra_tools: Vec<Arc<dyn ToolDyn>>,
     config: OrchestratorConfig,
     registry: AgentRegistry,
     a2a_client: Arc<A2aClient>,
@@ -593,6 +936,7 @@ impl Orchestrator {
             context,
             guard: None,
             prior_turns: Vec::new(),
+            extra_tools: Vec::new(),
         }
     }
 
@@ -604,6 +948,14 @@ impl Orchestrator {
     /// count.
     pub fn with_prior_turns(mut self, turns: Vec<PriorTurn>) -> Self {
         self.prior_turns = alternating(turns);
+        self
+    }
+
+    /// Register local built-in tools (file read/write, ...) offered to the model alongside the
+    /// A2A agent tools in both `run` and `run_stream`. With extra tools present, an empty agent
+    /// registry is no longer an error.
+    pub fn with_extra_tools(mut self, tools: Vec<Arc<dyn ToolDyn>>) -> Self {
+        self.extra_tools.extend(tools);
         self
     }
 
@@ -656,9 +1008,7 @@ impl Orchestrator {
         }
 
         let agents = self.registry.agents().await;
-        if agents.is_empty() {
-            return Err(OrchestratorError::NoAgents);
-        }
+        ensure_tools_available(agents.len(), self.extra_tools.len())?;
 
         let model = self.build_model()?;
         let (toolset, tool_defs) = self.build_tools(&agents).await;
@@ -758,10 +1108,7 @@ impl Orchestrator {
                     let name = &tc.function.name;
                     let args_str = tc.function.arguments.to_string();
 
-                    let agent_display = name
-                        .strip_prefix("call_agent_")
-                        .unwrap_or(name)
-                        .replace('_', "-");
+                    let agent_display = call_display_name(name, &tc.function.arguments);
 
                     if gave_up_on(&failures, name) {
                         let reason = retry_limit_reason();
@@ -796,10 +1143,9 @@ impl Orchestrator {
                     }
 
                     // Enforce call guard
-                    let mut call_handle = None;
-                    if let Some(g) = &self.guard {
-                        match g.before_call(&agent_display).await {
-                            Ok(handle) => call_handle = Some(handle),
+                    let call_handle =
+                        match acquire_guard(self.guard.as_deref(), tc, &agent_display).await {
+                            Ok(call) => call,
                             Err(reason) => {
                                 tracing::warn!(tool = %name, %reason, "call guard blocked");
                                 trace.tool_calls.push(ToolCallTrace {
@@ -810,14 +1156,19 @@ impl Orchestrator {
                                 results_for_context.push(format!("[{}] Blocked: {}", name, reason));
                                 continue;
                             }
-                        }
-                    }
+                        };
 
                     tracing::info!(turn = turn_idx + 1, tool = %name, "executing tool");
 
-                    let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result = with_call_target(target, toolset.call(name, args_str)).await;
-                    finish_agent_call(call_handle, &result);
+                    let target = call_handle.primary().and_then(|h| h.target());
+                    let result = traced_tool_call(
+                        name,
+                        &tc.id,
+                        args_str.len(),
+                        with_call_target(target, toolset.call(name, args_str)),
+                    )
+                    .await;
+                    let guarded_agents = finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to trace or reason over — stop the whole run
                     // immediately, before it's recorded as just another failed/successful call.
@@ -827,8 +1178,8 @@ impl Orchestrator {
                         pause,
                     } = classify_tool_result(&result)
                     {
-                        if let Some(g) = &self.guard {
-                            g.after_call(&agent_display, tokens_per_call).await;
+                        if let Some(g) = self.guard.as_deref() {
+                            release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                         }
                         // Preserve any earlier calls in this same batch that already completed
                         // before this one paused — without this, they're silently discarded here,
@@ -866,22 +1217,25 @@ impl Orchestrator {
 
                     match result {
                         Ok(output) => {
-                            if let Some(g) = &self.guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                            if let Some(g) = self.guard.as_deref() {
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             results_for_context.push(format!("[{}] Result: {}", name, output));
                             delegated = true;
+                            if workflow_failed(name, &output) {
+                                record_failure(&mut failures, name);
+                            }
                         }
                         Err(e) => {
                             // Balance the before_call() depth increment even on
                             // failure — otherwise a failed tool call permanently
                             // leaks flow-depth and later legitimate calls in the
                             // same flow get falsely rejected with MaxDepthExceeded.
-                            if let Some(g) = &self.guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                            if let Some(g) = self.guard.as_deref() {
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             tracing::warn!(tool = %name, error = %e, "tool failed");
-                            *failures.entry(name.clone()).or_default() += 1;
+                            record_failure(&mut failures, name);
                             results_for_context.push(format!("[{}] Error: {}", name, e));
                         }
                     }
@@ -957,6 +1311,19 @@ impl Orchestrator {
         user_query: &str,
         file_parts: Vec<nasiko_types::a2a::Part>,
     ) -> mpsc::Receiver<OrchestratorEvent> {
+        self.run_stream_abortable(user_query, file_parts).0
+    }
+
+    /// Like [`Self::run_stream`], plus the background task's handle: `abort()` drops the loop
+    /// future at its next await (in-flight LLM and tool calls stop), and awaiting it waits for that.
+    pub fn run_stream_abortable(
+        &mut self,
+        user_query: &str,
+        file_parts: Vec<nasiko_types::a2a::Part>,
+    ) -> (
+        mpsc::Receiver<OrchestratorEvent>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let (tx, rx) = mpsc::channel(64);
         let query = query_with_attachment_note(user_query, &file_parts);
 
@@ -978,9 +1345,10 @@ impl Orchestrator {
         let guard = self.guard.clone();
         let prior = prior_messages(&self.prior_turns);
         let prior_chars = prior_chars(&self.prior_turns);
+        let extra_tools = self.extra_tools.clone();
 
         use tracing::Instrument;
-        tokio::spawn(
+        let handle = tokio::spawn(
             async move {
                 let _ = run_stream_inner(
                     &config,
@@ -993,13 +1361,14 @@ impl Orchestrator {
                     &tx,
                     guard.as_deref(),
                     &file_parts_json,
+                    &extra_tools,
                 )
                 .await;
             }
             .in_current_span(),
         );
 
-        rx
+        (rx, handle)
     }
 
     /// Reset the context for a new conversation.
@@ -1021,10 +1390,12 @@ impl Orchestrator {
                 .with_policy(self.config.policy.clone())
                 .with_outbound_prefix(self.config.outbound_prefix.clone())
                 .with_clock(self.config.clock)
-                .with_attachment_note(self.config.attachment_note.clone());
+                .with_attachment_note(self.config.attachment_note.clone())
+                .with_cut_reply_recoverer(self.config.cut_reply_recoverer.clone());
             defs.push(ToolDyn::definition(&tool, String::new()).await);
             builder = builder.static_tool(tool);
         }
+        builder = add_extra_tools(builder, &mut defs, &self.extra_tools).await;
 
         (builder.build(), defs)
     }
@@ -1050,6 +1421,7 @@ async fn run_stream_inner(
     tx: &mpsc::Sender<OrchestratorEvent>,
     guard: Option<&dyn CallGuard>,
     file_parts: &[serde_json::Value],
+    extra_tools: &[Arc<dyn ToolDyn>],
 ) -> Result<(), OrchestratorError> {
     context.push_user(user_query);
 
@@ -1058,13 +1430,13 @@ async fn run_stream_inner(
     }
 
     let agents = registry.agents().await;
-    if agents.is_empty() {
+    if let Err(e) = ensure_tools_available(agents.len(), extra_tools.len()) {
         let _ = tx
             .send(OrchestratorEvent::Error {
                 message: "no agents available".into(),
             })
             .await;
-        return Err(OrchestratorError::NoAgents);
+        return Err(e);
     }
 
     let model = match agents_ctx.model.clone() {
@@ -1091,10 +1463,12 @@ async fn run_stream_inner(
             .with_policy(config.policy.clone())
             .with_outbound_prefix(config.outbound_prefix.clone())
             .with_clock(config.clock)
-            .with_attachment_note(config.attachment_note.clone());
+            .with_attachment_note(config.attachment_note.clone())
+            .with_cut_reply_recoverer(config.cut_reply_recoverer.clone());
         tool_defs.push(ToolDyn::definition(&tool, String::new()).await);
         builder = builder.static_tool(tool);
     }
+    builder = add_extra_tools(builder, &mut tool_defs, extra_tools).await;
     let toolset = builder.build();
 
     let preamble = build_preamble(config, &agents);
@@ -1105,6 +1479,8 @@ async fn run_stream_inner(
     // without a single successful call differently — see [`DelegationPolicy`].
     let mut delegated = false;
     let mut failures: HashMap<String, usize> = HashMap::new();
+    // `native_history`: the whole run as native messages, append-only.
+    let mut history: Vec<Message> = vec![Message::user(user_query)];
 
     for turn_idx in 0..config.max_turns {
         if let Some(g) = guard
@@ -1159,11 +1535,16 @@ async fn run_stream_inner(
                 .is_some_and(|p| p.buffer_every_turn());
 
         if use_non_streaming {
-            let mut req = model
-                .completion_request(Message::user(&user_prompt))
-                .messages(prior.to_vec())
-                .preamble(preamble.clone())
-                .tools(tool_defs.clone());
+            let mut req = (if config.native_history {
+                let (prompt, prior) = native_request_messages(&history, policy_reminder);
+                model.completion_request(prompt).messages(prior)
+            } else {
+                model
+                    .completion_request(Message::user(&user_prompt))
+                    .messages(prior.to_vec())
+            })
+            .preamble(preamble.clone())
+            .tools(tool_defs.clone());
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
@@ -1260,10 +1641,7 @@ async fn run_stream_inner(
                         .unwrap_or("")
                         .to_string();
 
-                    let agent_display = name
-                        .strip_prefix("call_agent_")
-                        .unwrap_or(name)
-                        .replace('_', "-");
+                    let agent_display = call_display_name(name, &tc.function.arguments);
 
                     if retry_limit_reached(
                         tc,
@@ -1315,10 +1693,16 @@ async fn run_stream_inner(
                         .await;
 
                     let started = std::time::Instant::now();
-                    let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result = with_call_target(target, toolset.call(name, args_str)).await;
+                    let target = call_handle.primary().and_then(|h| h.target());
+                    let result = traced_tool_call(
+                        name,
+                        &tc.id,
+                        args_str.len(),
+                        with_call_target(target, toolset.call(name, args_str)),
+                    )
+                    .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    finish_agent_call(call_handle, &result);
+                    let guarded_agents = finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to relay as ToolResult or reason over — stop
                     // this run immediately, before the LLM ever sees it as a completed call.
@@ -1330,7 +1714,7 @@ async fn run_stream_inner(
                     // sending it again here would deliver it twice to a2a_dispatch.rs.
                     if let ToolOutcome::AwaitingHuman { .. } = classify_tool_result(&result) {
                         if let Some(g) = guard {
-                            g.after_call(&agent_display, tokens_per_call).await;
+                            release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                         }
                         // Preserve any earlier calls in this same batch that already completed
                         // before this one paused — without this, they're silently discarded here,
@@ -1355,7 +1739,7 @@ async fn run_stream_inner(
                     match &result {
                         Ok(output) => {
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
@@ -1368,6 +1752,9 @@ async fn run_stream_inner(
                                 .await;
                             results_for_context.push(format!("[{}] Result: {}", name, output));
                             delegated = true;
+                            if workflow_failed(name, output) {
+                                record_failure(&mut failures, name);
+                            }
                         }
                         Err(e) => {
                             // Balance the before_call() depth increment even on
@@ -1375,10 +1762,10 @@ async fn run_stream_inner(
                             // leaks flow-depth and later legitimate calls in the
                             // same flow get falsely rejected with MaxDepthExceeded.
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let err_str = e.to_string();
-                            *failures.entry(name.clone()).or_default() += 1;
+                            record_failure(&mut failures, name);
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
                                     agent: agent_display,
@@ -1394,6 +1781,19 @@ async fn run_stream_inner(
                 }
 
                 let combined = results_for_context.join("\n\n");
+                if config.native_history {
+                    history.extend(native_turn_messages(
+                        &text_parts.join(""),
+                        &tool_calls,
+                        &results_for_context
+                            .iter()
+                            .zip(&tool_calls)
+                            .map(|(r, tc)| {
+                                context.compress_tool_result(&[tc.function.name.as_str()], r)
+                            })
+                            .collect::<Vec<_>>(),
+                    ));
+                }
                 context.push_tool_result(
                     &tool_calls
                         .iter()
@@ -1422,11 +1822,16 @@ async fn run_stream_inner(
             }
         } else {
             // Streaming path (turn 0 or when we want real-time output)
-            let mut req = model
-                .completion_request(Message::user(&user_prompt))
-                .messages(prior.to_vec())
-                .preamble(preamble.clone())
-                .tools(tool_defs.clone());
+            let mut req = (if config.native_history {
+                let (prompt, prior) = native_request_messages(&history, policy_reminder);
+                model.completion_request(prompt).messages(prior)
+            } else {
+                model
+                    .completion_request(Message::user(&user_prompt))
+                    .messages(prior.to_vec())
+            })
+            .preamble(preamble.clone())
+            .tools(tool_defs.clone());
 
             // Nothing the policy will accept from an undelegated turn is long,
             // and anything long is about to be discarded — so stop paying to
@@ -1522,10 +1927,7 @@ async fn run_stream_inner(
                         .unwrap_or("")
                         .to_string();
 
-                    let agent_display = name
-                        .strip_prefix("call_agent_")
-                        .unwrap_or(name)
-                        .replace('_', "-");
+                    let agent_display = call_display_name(name, &tc.function.arguments);
 
                     if retry_limit_reached(
                         tc,
@@ -1576,10 +1978,16 @@ async fn run_stream_inner(
                         .await;
 
                     let started = std::time::Instant::now();
-                    let target = call_handle.as_ref().and_then(|h| h.target());
-                    let result = with_call_target(target, toolset.call(name, args_str)).await;
+                    let target = call_handle.primary().and_then(|h| h.target());
+                    let result = traced_tool_call(
+                        name,
+                        &tc.id,
+                        args_str.len(),
+                        with_call_target(target, toolset.call(name, args_str)),
+                    )
+                    .await;
                     let duration_ms = started.elapsed().as_millis() as u64;
-                    finish_agent_call(call_handle, &result);
+                    let guarded_agents = finish_agent_call(call_handle, &result);
 
                     // A pause is not a tool outcome to relay as ToolResult or reason over — stop
                     // this run immediately, before the LLM ever sees it as a completed call.
@@ -1591,7 +1999,7 @@ async fn run_stream_inner(
                     // sending it again here would deliver it twice to a2a_dispatch.rs.
                     if let ToolOutcome::AwaitingHuman { .. } = classify_tool_result(&result) {
                         if let Some(g) = guard {
-                            g.after_call(&agent_display, tokens_per_call).await;
+                            release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                         }
                         // Preserve any earlier calls in this same batch that already completed
                         // before this one paused — without this, they're silently discarded here,
@@ -1616,7 +2024,7 @@ async fn run_stream_inner(
                     match &result {
                         Ok(output) => {
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
@@ -1629,6 +2037,9 @@ async fn run_stream_inner(
                                 .await;
                             results_for_context.push(format!("[{}] Result: {}", name, output));
                             delegated = true;
+                            if workflow_failed(name, output) {
+                                record_failure(&mut failures, name);
+                            }
                         }
                         Err(e) => {
                             // Balance the before_call() depth increment even on
@@ -1636,10 +2047,10 @@ async fn run_stream_inner(
                             // leaks flow-depth and later legitimate calls in the
                             // same flow get falsely rejected with MaxDepthExceeded.
                             if let Some(g) = guard {
-                                g.after_call(&agent_display, tokens_per_call).await;
+                                release_guard(Some(g), &guarded_agents, tokens_per_call).await;
                             }
                             let err_str = e.to_string();
-                            *failures.entry(name.clone()).or_default() += 1;
+                            record_failure(&mut failures, name);
                             let _ = tx
                                 .send(OrchestratorEvent::ToolResult {
                                     agent: agent_display,
@@ -1655,6 +2066,19 @@ async fn run_stream_inner(
                 }
 
                 let combined = results_for_context.join("\n\n");
+                if config.native_history {
+                    history.extend(native_turn_messages(
+                        &text_parts.join(""),
+                        &tool_calls,
+                        &results_for_context
+                            .iter()
+                            .zip(&tool_calls)
+                            .map(|(r, tc)| {
+                                context.compress_tool_result(&[tc.function.name.as_str()], r)
+                            })
+                            .collect::<Vec<_>>(),
+                    ));
+                }
                 context.push_tool_result(
                     &tool_calls
                         .iter()
@@ -2072,7 +2496,14 @@ mod awaiting_human_tests {
 
     fn finished_with(result: Result<String, ToolSetError>) -> (Option<bool>, bool) {
         let seen = std::sync::Arc::new(std::sync::Mutex::new((None, false)));
-        finish_agent_call(Some(Box::new(RecordingHandle(seen.clone()))), &result);
+        finish_agent_call(
+            GuardedCall {
+                handles: vec![Box::new(RecordingHandle(seen.clone()))],
+                agents: vec!["a".into()],
+                primary: Some(0),
+            },
+            &result,
+        );
         *seen.lock().unwrap()
     }
 
@@ -2423,6 +2854,17 @@ mod policy_seam_tests {
     }
 
     #[test]
+    fn local_tool_failures_never_hit_the_retry_limit() {
+        let mut failures = HashMap::new();
+        for _ in 0..5 {
+            record_failure(&mut failures, "write_file");
+            record_failure(&mut failures, "call_agent_x");
+        }
+        assert!(!gave_up_on(&failures, "write_file"));
+        assert!(gave_up_on(&failures, "call_agent_x"));
+    }
+
+    #[test]
     fn a_policys_guidance_replaces_the_no_retry_note_on_the_first_refusal() {
         let note = policy_blocked_note(&with_guiding_policy(), "call_agent_x", "too low", 0);
         assert_eq!(
@@ -2570,5 +3012,200 @@ mod alternating_tests {
             shaped(&[u("q1"), a(" \n"), u("q2"), a("a2"), u("")]),
             [u("q1"), a(NO_REPLY_PLACEHOLDER), u("q2"), a("a2")]
         );
+    }
+}
+
+#[cfg(test)]
+mod extra_tools_tests {
+    use super::*;
+
+    struct EchoTool;
+
+    impl ToolDyn for EchoTool {
+        fn name(&self) -> String {
+            "read_file".into()
+        }
+
+        fn definition(
+            &self,
+            _prompt: String,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolDefinition> + Send + Sync + '_>>
+        {
+            Box::pin(async {
+                ToolDefinition {
+                    name: "read_file".into(),
+                    description: "read a local file".into(),
+                    parameters: serde_json::json!({"type": "object"}),
+                }
+            })
+        }
+
+        fn call(
+            &self,
+            args: String,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<String, ToolError>> + Send + Sync + '_>,
+        > {
+            Box::pin(async move { Ok(args) })
+        }
+    }
+
+    fn orchestrator(extra: Vec<Arc<dyn ToolDyn>>) -> Orchestrator {
+        Orchestrator::new(
+            OrchestratorConfig::default(),
+            RegistrySource::Static(vec![]),
+        )
+        .with_extra_tools(extra)
+    }
+
+    #[test]
+    fn ensure_tools_available_logic() {
+        assert!(matches!(
+            ensure_tools_available(0, 0),
+            Err(OrchestratorError::NoAgents)
+        ));
+        assert!(ensure_tools_available(0, 1).is_ok());
+        assert!(ensure_tools_available(2, 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn extra_tools_appear_in_tool_defs_and_toolset() {
+        let orch = orchestrator(vec![Arc::new(EchoTool)]);
+        let (toolset, defs) = orch.build_tools(&[]).await;
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name, "read_file");
+        assert!(toolset.contains("read_file"));
+        let out = toolset.call("read_file", "{\"p\":1}".into()).await.unwrap();
+        assert_eq!(out, "{\"p\":1}");
+    }
+
+    #[tokio::test]
+    async fn zero_agents_with_extra_tools_does_not_error_no_agents() {
+        let mut orch = orchestrator(vec![Arc::new(EchoTool)]);
+        orch.init().await.unwrap();
+        let res = orch.run("hi").await;
+        assert!(
+            !matches!(res, Err(OrchestratorError::NoAgents)),
+            "got {res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn zero_agents_and_zero_extra_tools_still_errors() {
+        let mut orch = orchestrator(vec![]);
+        orch.init().await.unwrap();
+        assert!(matches!(
+            orch.run("hi").await,
+            Err(OrchestratorError::NoAgents)
+        ));
+        let mut rx = orch.run_stream("hi", vec![]);
+        assert!(matches!(
+            rx.recv().await,
+            Some(OrchestratorEvent::Error { .. })
+        ));
+    }
+}
+
+#[cfg(test)]
+mod dynamic_workflow_gate_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct NoopHandle;
+    impl AgentCallHandle for NoopHandle {
+        fn set_succeeded(&mut self, _: bool) {}
+    }
+
+    /// Admits up to `max` calls, recording each admitted and released agent.
+    struct FanOut {
+        max: usize,
+        admitted: Mutex<Vec<String>>,
+        released: Mutex<Vec<String>>,
+    }
+
+    impl CallGuard for FanOut {
+        fn before_call(&self, target: &str) -> crate::guard::BeforeCallFuture<'_> {
+            let mut a = self.admitted.lock().unwrap();
+            let r: Result<Box<dyn AgentCallHandle>, String> = if a.len() >= self.max {
+                Err("fan-out exceeded".into())
+            } else {
+                a.push(target.to_string());
+                Ok(Box::new(NoopHandle))
+            };
+            Box::pin(async move { r })
+        }
+        fn after_call(
+            &self,
+            target: &str,
+            _: u64,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+            self.released.lock().unwrap().push(target.to_string());
+            Box::pin(async {})
+        }
+    }
+
+    fn fan_out(max: usize) -> FanOut {
+        FanOut {
+            max,
+            admitted: Mutex::default(),
+            released: Mutex::default(),
+        }
+    }
+
+    fn workflow_call(n: usize) -> ToolCall {
+        let tasks: Vec<_> = (0..n)
+            .map(|i| serde_json::json!({"agent": format!("a{i}"), "task": "t"}))
+            .collect();
+        let mut tc: ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "c1",
+            "function": {"name": DYNAMIC_WORKFLOW_TOOL, "arguments": {}}
+        }))
+        .unwrap();
+        tc.function.arguments = serde_json::json!({ "tasks": tasks });
+        tc
+    }
+
+    #[tokio::test]
+    async fn each_workflow_task_counts_toward_fan_out() {
+        let g = fan_out(3);
+        let call = acquire_guard(Some(&g), &workflow_call(3), DYNAMIC_WORKFLOW_TOOL)
+            .await
+            .unwrap();
+        assert_eq!(call.agents, vec!["a0", "a1", "a2"]);
+        assert!(call.primary().is_none());
+
+        let g = fan_out(2);
+        assert!(
+            acquire_guard(Some(&g), &workflow_call(3), DYNAMIC_WORKFLOW_TOOL)
+                .await
+                .is_err()
+        );
+        // The two admitted before the rejection are released again.
+        assert_eq!(*g.released.lock().unwrap(), vec!["a0", "a1"]);
+    }
+
+    #[test]
+    fn workflow_failures_count_toward_the_retry_limit() {
+        assert!(is_delegating_tool(DYNAMIC_WORKFLOW_TOOL));
+        assert!(workflow_failed(
+            DYNAMIC_WORKFLOW_TOOL,
+            "run_dynamic_workflow rejected: x"
+        ));
+        assert!(!workflow_failed(DYNAMIC_WORKFLOW_TOOL, "all good"));
+        let mut failures = HashMap::new();
+        record_failure(&mut failures, DYNAMIC_WORKFLOW_TOOL);
+        record_failure(&mut failures, DYNAMIC_WORKFLOW_TOOL);
+        assert!(gave_up_on(&failures, DYNAMIC_WORKFLOW_TOOL));
+    }
+
+    #[test]
+    fn native_history_ends_with_the_policy_reminder() {
+        let history = vec![Message::user("q")];
+        let (prompt, prior) = native_request_messages(&history, "\n\nRULES: cite agents");
+        assert_eq!(prompt, Message::user("RULES: cite agents"));
+        assert_eq!(prior, history);
+        let (prompt, prior) = native_request_messages(&history, "");
+        assert_eq!(prompt, Message::user("q"));
+        assert!(prior.is_empty());
     }
 }

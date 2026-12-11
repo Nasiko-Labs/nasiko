@@ -213,6 +213,104 @@ pub async fn resolve_loaded(
     resolve(state, row, caller).await
 }
 
+/// How often [`resolve_through_restart`] looks again while a durable agent's workload comes back.
+const RESTART_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// [`resolve_loaded`] that waits out a durable agent's restart. Such an agent keeps its tasks in
+/// the platform's task store and finishes them on its replacement pod, so a message sent while
+/// that pod starts (about 17 s on Kubernetes) is held until the agent is back, up to the wake
+/// budget ([`nasiko_config::Config::agent_wake_budget_secs`]), rather than refused at once. Any
+/// other agent, and any refusal a restart does not clear ([`restart_may_clear`]), is answered as
+/// [`resolve_loaded`] answers it.
+pub async fn resolve_through_restart(
+    state: &AppState,
+    row: &AgentRow,
+    caller: &Caller,
+) -> Result<ResolvedTarget, ResolveError> {
+    let first = resolve_loaded(state, row, caller).await;
+    let Err(error) = &first else {
+        return first;
+    };
+    if !restart_may_clear(error) || !keeps_tasks_durably(state, row.id).await {
+        return first;
+    }
+    let budget = std::time::Duration::from_secs(state.config.agent_wake_budget_secs());
+    let deadline = tokio::time::Instant::now() + budget;
+    tracing::info!(
+        agent_id = %row.id, %error, budget_secs = budget.as_secs(),
+        "agent resolver: a durable agent's workload is not up; waiting for it to restart"
+    );
+    loop {
+        tokio::time::sleep(RESTART_POLL).await;
+        let current = load_agent(state, row.id).await?;
+        match resolve_loaded(state, &current, caller).await {
+            Err(error) if restart_may_clear(&error) && tokio::time::Instant::now() < deadline => {}
+            Err(error) => {
+                tracing::warn!(agent_id = %row.id, %error, "agent resolver: the durable agent did not come back in time");
+                return Err(error);
+            }
+            resolved => {
+                let answering = wait_answering(state, row.id, deadline).await;
+                tracing::info!(agent_id = %row.id, answering, "agent resolver: the durable agent is back");
+                return resolved;
+            }
+        }
+    }
+}
+
+/// Waits, until `deadline`, for a workload that has an address again to answer at it: the runtime
+/// can report an address before the agent listens (Docker maps the port when the container starts;
+/// a Python agent then spends seconds importing). Probes the runtime's own `endpoint()`, never the
+/// forwarding address, which can be a proxy that answers whether or not the agent is up.
+async fn wait_answering(state: &AppState, agent_id: Uuid, deadline: tokio::time::Instant) -> bool {
+    let container_id = ContainerId::from_uuid(agent_id);
+    loop {
+        if let Ok(address) = state.runtime.endpoint(&container_id).await
+            && crate::agents::utils::answers_http(&state.agent_client, &address).await
+        {
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(ANSWER_POLL).await;
+    }
+}
+
+/// Waits, up to the wake budget, for the agent to answer at its own address: after a send to a
+/// durable agent could not connect, the runtime can still hold the killed pod's address for a
+/// moment, so resolving again at once would find it again.
+pub async fn wait_until_answering(state: &AppState, agent_id: Uuid) -> bool {
+    let budget = std::time::Duration::from_secs(state.config.agent_wake_budget_secs());
+    wait_answering(state, agent_id, tokio::time::Instant::now() + budget).await
+}
+
+/// How often [`wait_answering`] probes a restarted agent.
+const ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Whether a refusal can clear on its own while an agent's workload restarts: the workload is not
+/// up yet (any state but a failed image or configuration, which a restart does not fix), or the
+/// runtime has no address for it yet.
+fn restart_may_clear(error: &ResolveError) -> bool {
+    match error {
+        ResolveError::WorkloadDown(state) => state != &format!("{:?}", RuntimeState::Failed),
+        ResolveError::NoEndpoint(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether the agent keeps its tasks in the platform's task store (`state_mode = 'durable'`), so
+/// a replacement workload carries on where the last one stopped. Any error counts as no.
+pub async fn keeps_tasks_durably(state: &AppState, agent_id: Uuid) -> bool {
+    sqlx::query_scalar::<_, bool>("SELECT state_mode = 'durable' FROM agents WHERE id = $1")
+        .bind(agent_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false)
+}
+
 /// The path appended to an agent's base address: its card's `transport_path`, with a root mount
 /// as the empty string (a bare `/` would break the EE injection proxy's routes).
 pub fn mount_path(transport_path: Option<&str>) -> &str {
@@ -230,7 +328,9 @@ async fn resolve(
     if let Some(early) = route_without_endpoint(row)? {
         return Ok(early);
     }
-    let endpoint = if row.workload_kind == EXTERNAL_KIND {
+    // A URL-only registration (no image) has no workload either: route it like an external agent,
+    // so the runtime's forwarding decorator (the EE injection proxy) still sees the forward.
+    let endpoint = if row.workload_kind == EXTERNAL_KIND || external_url(row).is_some() {
         external_target(state, row).await?
     } else if row.status == "parked" {
         // The wake this request asked for first did not leave the agent running.
@@ -296,8 +396,23 @@ async fn resolve_after_park(
     workload_endpoint(state, &current).await
 }
 
+/// An external A2A agent: registered by URL with no image, so the runtime has no workload for it
+/// and the stored URL is the only address. Pure, so the rule is unit-tested.
+fn external_url(row: &AgentRow) -> Option<&str> {
+    let no_image = row.image.as_deref().is_none_or(|i| i.trim().is_empty());
+    row.url
+        .as_deref()
+        .filter(|url| no_image && !url.trim().is_empty())
+}
+
 async fn workload_endpoint(state: &AppState, row: &AgentRow) -> Result<Endpoint, ResolveError> {
     let mount = mount_path(row.transport_path.as_deref()).to_owned();
+    if let Some(url) = external_url(row) {
+        return Ok(Endpoint {
+            base: ForwardTarget::from(url.trim_end_matches('/').to_owned()),
+            mount,
+        });
+    }
     // Prefer the live runtime endpoint (Docker port mapping can change on restart).
     // `forwarding_endpoint()`, not `endpoint()`: this resolves the address an actual outbound
     // A2A call goes to (a no-op alias for `endpoint()` on OSS/no-memory EE; the EE injection
@@ -377,7 +492,9 @@ pub async fn external_base(
 ) -> Result<Option<ForwardTarget>, ResolveError> {
     let url: Option<Option<String>> = sqlx::query_scalar(
         "SELECT url FROM agents \
-         WHERE id = $1 AND workload_kind = $2 AND deleted_at IS NULL",
+         WHERE id = $1 AND deleted_at IS NULL \
+           AND (workload_kind = $2 \
+                OR (COALESCE(btrim(image), '') = '' AND COALESCE(btrim(url), '') <> ''))",
     )
     .bind(agent_id)
     .bind(EXTERNAL_KIND)
@@ -524,7 +641,11 @@ impl nasiko_hitl::AgentTargetResolver for ServerTargetResolver {
         let caller = Caller {
             flow_id: caller.flow_id.clone(),
         };
-        match resolve_target(&self.state, agent_id, &caller).await {
+        let resolved = match load_agent(&self.state, agent_id).await {
+            Ok(row) => resolve_through_restart(&self.state, &row, &caller).await,
+            Err(e) => Err(e),
+        };
+        match resolved {
             Ok(resolved) => resolved.into_forward_target().ok_or_else(|| {
                 nasiko_hitl::ResolveFailure::new(
                     nasiko_hitl::ResolveFailure::HARNESS,
@@ -593,6 +714,43 @@ mod tests {
                 other => panic!("{status}: {other:?}"),
             }
         }
+    }
+
+    #[test]
+    fn only_a_workload_coming_back_is_waited_for() {
+        for state in [
+            RuntimeState::Pending,
+            RuntimeState::Crashed,
+            RuntimeState::Stopped,
+            RuntimeState::Unknown,
+        ] {
+            assert!(
+                restart_may_clear(&ResolveError::WorkloadDown(format!("{state:?}"))),
+                "{state:?}"
+            );
+        }
+        assert!(restart_may_clear(&ResolveError::NoEndpoint("a".into())));
+        // A failed image or configuration does not fix itself, and a refused status is not a
+        // restart.
+        assert!(!restart_may_clear(&ResolveError::WorkloadDown(format!(
+            "{:?}",
+            RuntimeState::Failed
+        ))));
+        assert!(!restart_may_clear(&ResolveError::NotFound));
+        assert!(!restart_may_clear(&ResolveError::NotRunning(
+            "stopped".into()
+        )));
+    }
+
+    #[test]
+    fn only_url_without_image_is_external() {
+        let mut r = row("running", "container");
+        r.url = Some("http://127.0.0.1:9101".into());
+        assert_eq!(external_url(&r), None, "image wins");
+        r.image = None;
+        assert_eq!(external_url(&r), Some("http://127.0.0.1:9101"));
+        r.url = Some(" ".into());
+        assert_eq!(external_url(&r), None);
     }
 
     #[test]
