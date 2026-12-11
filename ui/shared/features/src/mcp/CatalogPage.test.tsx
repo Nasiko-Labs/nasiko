@@ -91,6 +91,49 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     expect(screen.queryByText('Gmail')).toBeNull()
   })
 
+  it('tags a server on the private network, and only that one', async () => {
+    const row = (over: Record<string, unknown>) => ({
+      is_active: true,
+      is_owner: true,
+      tool_count: 1,
+      is_connected: false,
+      auth_type: 'none',
+      source_kind: 'external_url',
+      build_status: null,
+      ...over,
+    })
+    server.use(
+      http.get('/api/mcp/connectors', () =>
+        HttpResponse.json({
+          data: {
+            created_by_you: [
+              row({
+                connector_id: '5eed000e-0000-4000-8000-0000000000c1',
+                name: 'billing',
+                display_name: 'Internal billing',
+                private_network: true,
+              }),
+              row({
+                connector_id: '5eed000e-0000-4000-8000-0000000000c2',
+                name: 'weather',
+                display_name: 'Public weather',
+                private_network: false,
+              }),
+            ],
+            shared_with_you: [],
+            total: 2,
+          },
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/mcp')
+    const billing = within(await card('Internal billing')).getByText(copy.privateNetwork)
+    expect(billing).toHaveAttribute('title', copy.privateNetworkHint)
+    expect(within(await card('Public weather')).queryByText(copy.privateNetwork)).toBeNull()
+  })
+
   it('shows build states on upload cards, with no Connect control', async () => {
     renderApp('/mcp')
     const building = await card('CRM sync')
@@ -222,6 +265,33 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
       auth_type: 'bearer',
     })
     bodies.stop()
+  })
+
+  it('says when a probed URL is on the private network', async () => {
+    server.use(
+      http.post('/api/mcp/connectors/probe', () =>
+        HttpResponse.json({
+          data: {
+            url: 'http://10.20.0.5:8080/mcp',
+            auth_type: 'none',
+            requires: 'nothing',
+            hint: 'This server requires no authentication.',
+            private_network: true,
+          },
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/mcp')
+    await userEvent.click(await screen.findByRole('button', { name: copy.register }, T))
+    const dialog = await screen.findByRole('dialog')
+    await userEvent.type(
+      within(dialog).getByLabelText(copy.fields.url.label),
+      'http://10.20.0.5:8080/mcp',
+    )
+    await userEvent.click(within(dialog).getByRole('button', { name: copy.probe }))
+    expect(await within(dialog).findByText(copy.probePrivateNetwork)).toBeInTheDocument()
   })
 
   it('shows a name clash from the server on the register form', async () => {
