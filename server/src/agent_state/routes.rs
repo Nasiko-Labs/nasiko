@@ -83,6 +83,15 @@ async fn register(
     if request.stores_tasks() && repo::mark_durable(&state.db, agent_id).await? {
         state.agent_scaling.agent_became_durable(agent_id);
     }
+    // The agent's new process registers its task store as it starts, so the card it serves now is
+    // current: store it, since durable recovery decides from the stored card and a deploy-time
+    // fetch can have missed it. In the background, so registration never waits on it.
+    if request.stores_tasks() {
+        tokio::spawn(crate::agents::utils::refresh_agent_card(
+            state.clone(),
+            agent_id,
+        ));
+    }
     tracing::info!(
         %agent_id,
         client = ?request.client,
