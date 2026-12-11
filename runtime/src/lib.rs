@@ -39,9 +39,9 @@ pub use stats::{
 pub use stdio::{SessionAttach, StdioHandle};
 pub use types::validate_build_inputs;
 pub use types::{
-    BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, RegistryAuth,
-    ResourceLimits, RuntimeState, Shutdown, WorkloadKind, WorkloadOverrides, WorkspaceEntry,
-    WorkspaceFile, WorkspaceRef,
+    BuildReport, ContainerId, DeploymentSpec, DeploymentStatus, InstanceInfo, ResourceLimits,
+    RuntimeState, Shutdown, WorkloadKind, WorkloadOverrides, WorkspaceEntry, WorkspaceFile,
+    WorkspaceRef,
 };
 pub use types::{
     WORKSPACE_CAT_SCRIPT, WORKSPACE_LIST_SCRIPT, WORKSPACE_SETUP_SCRIPT, WORKSPACE_STAT_SCRIPT,
@@ -311,30 +311,6 @@ pub trait ContainerRuntime: Send + Sync {
     ///   `logs`. Timeout is `KubeRuntimeConfig::build_timeout` (default 30 min).
     async fn build(&self, tar_context: &[u8], image_tag: &str) -> Result<BuildReport>;
 
-    /// [`build`](ContainerRuntime::build), with registry logins for pulling the
-    /// context's base images — a `FROM` naming a private image.
-    ///
-    /// The logins serve this one build and are never stored. With none it is
-    /// exactly `build()`. A backend that cannot hand logins to its builder
-    /// refuses rather than building without them: a silently dropped login
-    /// surfaces much later as an unexplained "access denied".
-    ///
-    /// Default: `build()` when `pull_auth` is empty, otherwise refused.
-    /// Decorators MUST forward it explicitly (RUN-1).
-    async fn build_with_pull_auth(
-        &self,
-        tar_context: &[u8],
-        image_tag: &str,
-        pull_auth: &[RegistryAuth],
-    ) -> Result<BuildReport> {
-        if pull_auth.is_empty() {
-            return self.build(tar_context, image_tag).await;
-        }
-        Err(RuntimeError::Internal(
-            "this runtime cannot use registry logins for a build".to_owned(),
-        ))
-    }
-
     /// Whether this runtime can scale an agent between replica bounds on its own.
     ///
     /// Async because a backend may have to ask its control plane whether the
@@ -502,63 +478,6 @@ pub trait ContainerRuntime: Send + Sync {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Implements only what the trait requires, so every provided method is
-    /// its default.
-    struct Bare;
-
-    #[async_trait]
-    impl ContainerRuntime for Bare {
-        async fn deploy(&self, _s: &DeploymentSpec) -> Result<DeploymentStatus> {
-            unimplemented!()
-        }
-        async fn destroy(&self, _id: &ContainerId) -> Result<()> {
-            unimplemented!()
-        }
-        async fn scale(&self, _id: &ContainerId, _r: u32) -> Result<()> {
-            unimplemented!()
-        }
-        async fn restart(&self, _id: &ContainerId) -> Result<()> {
-            unimplemented!()
-        }
-        async fn status(&self, _id: &ContainerId) -> Result<DeploymentStatus> {
-            unimplemented!()
-        }
-        async fn list(&self) -> Result<Vec<DeploymentStatus>> {
-            unimplemented!()
-        }
-        async fn endpoint(&self, _id: &ContainerId) -> Result<String> {
-            unimplemented!()
-        }
-        async fn logs(&self, _id: &ContainerId, _t: u32) -> Result<Vec<String>> {
-            unimplemented!()
-        }
-        async fn build(&self, _c: &[u8], tag: &str) -> Result<BuildReport> {
-            Ok(BuildReport::image_only(tag))
-        }
-    }
-
-    #[tokio::test]
-    async fn a_build_without_logins_is_a_plain_build() {
-        let built = Bare.build_with_pull_auth(b"ctx", "r/a:1", &[]).await;
-        assert_eq!(built.unwrap().image_tag, "r/a:1");
-    }
-
-    #[tokio::test]
-    async fn a_backend_that_cannot_use_logins_refuses_them() {
-        let auth = RegistryAuth {
-            host: "registry.example.com".to_owned(),
-            username: "maya".to_owned(),
-            password: "token".to_owned(),
-        };
-        let built = Bare.build_with_pull_auth(b"ctx", "r/a:1", &[auth]).await;
-        assert!(built.is_err(), "must not build without the login");
-    }
-}
-
 /// A [`BlobStore`] operation failure.
 ///
 /// Deliberately two-variant: callers only ever branch on "the object isn't
@@ -578,6 +497,12 @@ pub enum BlobStoreError {
     Backend(String),
 }
 
+/// Keys of objects the platform keeps for itself in the blob store (`private:<what>:<id>`), such
+/// as an upload's source kept until its owner decides what to do with it. They share the store's
+/// key space with registry blobs but are never blobs: the registry refuses to claim, mount or
+/// serve one, so no manifest can name it.
+pub const PRIVATE_KEY_PREFIX: &str = "private:";
+
 /// Content-addressed object storage for the platform's artifacts: OCI image
 /// blobs, uploaded source archives, chat file attachments.
 ///
@@ -585,10 +510,10 @@ pub enum BlobStoreError {
 /// root and handed to `AppState` — exactly as [`ContainerRuntime`] is. This
 /// crate and `nasiko-oci` provide the S3-compatible one (RustFS/MinIO/AWS/any
 /// S3 API); an edition that offers more wires its own. Keys are digests, plus
-/// the OCI registry's staged upload chunks (`uploads:<upload>:<part>`); the
-/// store never interprets them beyond a shared prefix, so the same bucket
-/// layout is readable by either backend and a migration is a plain object
-/// copy.
+/// the OCI registry's staged upload chunks (`uploads:<upload>:<part>`) and the
+/// platform's own objects ([`PRIVATE_KEY_PREFIX`]); the store never interprets
+/// them beyond a shared prefix, so the same bucket layout is readable by either
+/// backend and a migration is a plain object copy.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Stores `data` under `digest`, returning the stored size in bytes.

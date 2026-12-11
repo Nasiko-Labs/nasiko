@@ -321,6 +321,56 @@ async fn a_manifest_cannot_claim_a_staged_chunk() {
     server.cleanup().await;
 }
 
+/// The platform keeps its own objects in the same bucket (an upload's source
+/// kept for Doctor): a manifest naming one as a layer must not claim it, or a
+/// pull would serve it.
+#[tokio::test]
+#[serial_test::serial]
+async fn a_manifest_cannot_claim_a_private_object() {
+    let server = common::TestServer::start().await;
+    let a = replica(&server).await;
+    let repo = repository();
+
+    let key = format!(
+        "{}test:{}",
+        nasiko_runtime::PRIVATE_KEY_PREFIX,
+        Uuid::new_v4()
+    );
+    a.storage
+        .put_blob(&key, Bytes::from_static(b"kept source"))
+        .await
+        .unwrap();
+    let config = Bytes::from_static(b"{}");
+    let config_digest = ops::sha256_of(&config);
+    ops::upload_blob_monolithic(&a, &repo, config, &config_digest)
+        .await
+        .unwrap();
+    let manifest = serde_json::json!({
+        "schemaVersion": 2,
+        "mediaType": "application/vnd.oci.image.manifest.v1+json",
+        "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": config_digest, "size": 2},
+        "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar", "digest": key, "size": 11}],
+    });
+    let refused = ops::put_manifest(
+        &a,
+        &repo,
+        "latest",
+        "application/vnd.oci.image.manifest.v1+json",
+        manifest.to_string().as_bytes(),
+    )
+    .await
+    .err()
+    .expect("a manifest naming a private object is refused");
+    assert!(
+        matches!(refused, OciError::Oci(OciCode::ManifestBlobUnknown, _)),
+        "got {refused:?}"
+    );
+    assert!(ops::get_blob_bytes(&a, &repo, &key).await.is_err());
+
+    a.storage.delete_blob(&key).await.unwrap();
+    server.cleanup().await;
+}
+
 /// A blob larger than one multipart part is written in parts, from chunks two
 /// replicas staged, and reads back whole.
 #[tokio::test]
