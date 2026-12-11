@@ -340,6 +340,7 @@ mod tests {
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
+            content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
     }
 

@@ -22,6 +22,9 @@ nasiko-savings.workspace = true
 nasiko-compress.workspace = true
 # Internal — opt-in compact tool schemas at the egress seam (src/compact_tools.rs)
 nasiko-tool-compact.workspace = true
+# Internal — the content-guardrail trait + built-in PII/secret patterns (src/guardrail.rs adapts
+# it to the chat IR; the crate itself knows nothing about this router)
+nasiko-content-guardrail.workspace = true
 
 # Web / async
 axum = { workspace = true }

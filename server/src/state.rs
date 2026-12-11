@@ -22,6 +22,9 @@ use nasiko_leader::LockKey;
 
 /// Boot seeding (`SEED_AGENTS`, workflows, harness agents, toolkits), one replica at a time.
 const BOOT_SEED_LOCK: LockKey = LockKey::named("server.boot_seed");
+/// Registering the built-in MCP servers (`builtin_mcp::seed_builtin_connectors`), one replica at a time:
+/// two replicas would each register every server with its vendor and keep only one client.
+const BUILTIN_MCP_SEED_LOCK: LockKey = LockKey::named("server.builtin_mcp_seed");
 /// The startup agent reconcile, one replica at a time.
 const STARTUP_RECONCILE_LOCK: LockKey = LockKey::named("server.startup_reconcile");
 /// The hourly materialized-view refresh, on one replica per period.
@@ -74,12 +77,23 @@ pub struct AppState {
     /// `NoSpendGate`, which never refuses; the EE composition root replaces it
     /// with its budget check.
     pub spend_gate: Arc<dyn crate::spend_gate::SpendGate>,
+    /// Asked before each model call a workflow makes on the platform's key. OSS wires
+    /// `NoWorkflowCallGate`, which never refuses; a distribution with limits replaces it before
+    /// the app is built, which is when the MAF worker takes it.
+    pub workflow_call_gate: Arc<dyn crate::workflow_call_gate::WorkflowCallGate>,
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
+    /// Inspects and redacts/rejects LLM-gateway request/response content for PII and secrets.
+    /// The trait lives in the standalone `nasiko-content-guardrail` crate, reusable beyond the
+    /// LLM gateway; `nasiko_llm_router::guardrail` is just the adapter that walks the chat IR.
+    /// OSS wires `NoGuardrail`, which never acts; the EE composition root may replace it, the
+    /// same way it replaces `shared_call_payer` — both must be set before the app build, which
+    /// copies them into the router's context.
+    pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
     /// Asked before a harness session is opened and before each of its turns starts. OSS wires
     /// `AdmitEverySession`; an edition whose sessions can add an agent installs its limit check
     /// through this cell (`SwappableSessionAdmission::install`), once it has what that needs.
@@ -139,6 +153,10 @@ pub struct AppState {
     /// `chat::turn_artifacts` module docs.
     pub turn_artifacts: Arc<SwappableTurnArtifactSource>,
     pub attachment_store: Arc<SwappableAttachmentStore>,
+    /// Edition-installed control-plane tools (EE: user workspace). OSS: none.
+    pub cp_extra_tools: Arc<crate::cp_mcp::extra::SwappableCpExtraTools>,
+    /// Edition feature admission for the workflow-writing cp tools (EE: plan locks).
+    pub cp_tool_admission: Arc<crate::cp_mcp::extra::SwappableCpToolAdmission>,
     pub marker_signer: Option<Arc<nasiko_llm_router::attachments::MarkerSigner>>,
     pub llm_config_cache: Arc<nasiko_llm_router::ConfigCache>,
     /// PACMS candidate/query embedding cache for the history enrichment done
@@ -440,6 +458,8 @@ impl AppState {
             Arc::new(crate::orchestrator_policy::NoOrchestratorPolicy);
         let spend_gate: Arc<dyn crate::spend_gate::SpendGate> =
             Arc::new(crate::spend_gate::NoSpendGate);
+        let content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail> =
+            Arc::new(nasiko_content_guardrail::NoGuardrail);
         let session_admission =
             Arc::new(crate::sessions::admission::SwappableSessionAdmission::new(
                 Arc::new(crate::sessions::admission::AdmitEverySession),
@@ -612,8 +632,10 @@ impl AppState {
             llm_backend: routing_backend,
             orchestrator_policy,
             spend_gate,
+            workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+            content_guardrail,
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
             tiering_hold,
@@ -626,6 +648,12 @@ impl AppState {
             agent_scaling,
             turn_artifacts,
             attachment_store,
+            cp_extra_tools: Arc::new(crate::cp_mcp::extra::SwappableCpExtraTools::new(Arc::new(
+                crate::cp_mcp::extra::NoExtraCpTools,
+            ))),
+            cp_tool_admission: Arc::new(crate::cp_mcp::extra::SwappableCpToolAdmission::new(
+                Arc::new(crate::cp_mcp::extra::AdmitAllCpTools),
+            )),
             marker_signer,
             llm_config_cache: Arc::new(nasiko_llm_router::ConfigCache::new(
                 std::time::Duration::from_secs(
@@ -885,6 +913,10 @@ impl AppState {
         tokio::spawn(async move {
             crate::seed::refresh_toolkit_logos(&state.db).await;
             crate::seed_connectors::seed_connectors_if_configured(&state).await;
+            nasiko_leader::single_flight(&state.db.clone(), BUILTIN_MCP_SEED_LOCK, || async {
+                crate::builtin_mcp::seed_builtin_connectors(&state).await;
+            })
+            .await;
         });
 
         // Covers e.g. a tenant cluster restore, which recreates the database

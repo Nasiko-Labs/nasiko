@@ -1,0 +1,11 @@
+[package]
+name = "nasiko-content-guardrail"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+async-trait = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

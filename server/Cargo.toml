@@ -51,6 +51,9 @@ percent-encoding = { workspace = true }
 nasiko-config.workspace = true
 nasiko-observability.workspace = true
 nasiko-llm-router.workspace = true
+# Directly: `AppState.content_guardrail` names this crate's trait, not the llm-router
+# re-export, so the field's type is decoupled from the router's own guardrail adapter.
+nasiko-content-guardrail.workspace = true
 # Coding-agent (ACP) turn execution: the ACP client speaks JSON-RPC to the
 # agent, `agent-client-protocol` supplies the `ByteStreams` transport + schema
 # types, and `tokio-util`'s compat shim bridges the runtime's tokio stdio halves
@@ -133,6 +136,8 @@ nasiko-bench-support = { workspace = true }
 nasiko-harness-shim = { workspace = true }
 # A phone's signing key, for the device pairing / signed-resolve tests.
 p256 = { workspace = true }
+# mcp_private_networks runs its "private" MCP servers on loopback.
+nasiko-mcp-gateway = { workspace = true, features = ["test-support"] }
 
 [[bench]]
 name = "control_plane"
