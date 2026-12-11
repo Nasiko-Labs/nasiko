@@ -152,28 +152,7 @@ function Secrets({ id }: { id: string }) {
   const m = useSecretMutations(id)
   const [setError, setSetError] = useState<Error | null>(null)
   const [saved, flash] = useSavedNote()
-  const form = useForm({
-    resolver: zodResolver(secretSchema),
-    mode: 'onChange',
-    defaultValues: { name: '', value: '' },
-  })
-  const { isDirty, isValid, isSubmitting } = form.formState
-  const nameId = useId()
-  const valueId = useId()
-  const onSubmit = form.handleSubmit((v) => {
-    // Clear the value on submit either way: it must not linger in the DOM or the form state.
-    form.setValue('value', '', { shouldDirty: true, shouldValidate: true })
-    setSetError(null)
-    // Always reset(): it drops the value from the mutation's cached variables; the error is kept locally.
-    m.set.mutate(v, {
-      onSuccess: () => {
-        form.reset()
-        flash()
-      },
-      onError: setSetError,
-      onSettled: () => m.set.reset(),
-    })
-  })
+  const [round, setRound] = useState(0)
   return (
     <Section title={copy.secrets} action={<LearnMore href="secrets" />}>
       <p className="text-xs text-muted-foreground">{copy.secretsHowItWorks}</p>
@@ -207,44 +186,88 @@ function Secrets({ id }: { id: string }) {
       ) : (
         <p className="text-sm text-muted-foreground">{copy.noSecrets}</p>
       )}
-      <form className="flex flex-wrap items-end gap-2" onSubmit={onSubmit}>
-        <Field className="w-48 gap-1">
-          <FieldLabel htmlFor={nameId}>{copy.secretName}</FieldLabel>
-          <Input
-            id={nameId}
-            placeholder={copy.secretNamePlaceholder}
-            className="font-mono"
-            autoComplete="off"
-            spellCheck={false}
-            required
-            {...form.register('name')}
-          />
-        </Field>
-        <Field className="w-56 gap-1">
-          <FieldLabel htmlFor={valueId}>{copy.secretValue}</FieldLabel>
-          <Input
-            id={valueId}
-            type="password"
-            placeholder={copy.secretValuePlaceholder}
-            autoComplete="new-password"
-            required
-            {...form.register('value')}
-          />
-        </Field>
-        <Button type="submit" size="sm" disabled={!isValid || m.set.isPending}>
-          {copy.addSecret}
-        </Button>
-        {saved ? (
-          <span role="status" className="text-xs text-success">
-            {copy.saved}
-          </span>
-        ) : null}
-      </form>
+      <AddSecretForm
+        key={round}
+        set={m.set}
+        saved={saved}
+        onSaved={() => {
+          setRound((r) => r + 1)
+          flash()
+        }}
+        onError={setSetError}
+      />
       {setError ? <ErrorNote error={setError} context="secret" /> : null}
       {m.remove.isError ? <ErrorNote error={m.remove.error} context="secret" /> : null}
       <InheritedSecrets query={inherited} />
-      <LeaveGuard when={isDirty && !isSubmitting} />
     </Section>
+  )
+}
+
+/**
+ * The add row. Remounted after each save, never reset(): under the React Compiler a reset() form stops reaching its
+ * fields, so a second secret could not be added (as SecretsPage's AddSecret).
+ */
+function AddSecretForm({
+  set,
+  saved,
+  onSaved,
+  onError,
+}: {
+  set: ReturnType<typeof useSecretMutations>['set']
+  saved: boolean
+  onSaved: () => void
+  onError: (e: Error | null) => void
+}) {
+  const form = useForm({
+    resolver: zodResolver(secretSchema),
+    mode: 'onChange',
+    defaultValues: { name: '', value: '' },
+  })
+  const { isDirty, isValid, isSubmitting } = form.formState
+  const nameId = useId()
+  const valueId = useId()
+  const onSubmit = form.handleSubmit((v) => {
+    // Clear the value on submit either way: it must not linger in the DOM or the form state.
+    form.setValue('value', '', { shouldDirty: true, shouldValidate: true })
+    onError(null)
+    // Always reset the mutation: it drops the value from its cached variables; the error is kept by the caller.
+    set.mutate(v, { onSuccess: onSaved, onError, onSettled: () => set.reset() })
+  })
+  return (
+    <form className="flex flex-wrap items-end gap-2" onSubmit={onSubmit}>
+      <Field className="w-48 gap-1">
+        <FieldLabel htmlFor={nameId}>{copy.secretName}</FieldLabel>
+        <Input
+          id={nameId}
+          placeholder={copy.secretNamePlaceholder}
+          className="font-mono"
+          autoComplete="off"
+          spellCheck={false}
+          required
+          {...form.register('name')}
+        />
+      </Field>
+      <Field className="w-56 gap-1">
+        <FieldLabel htmlFor={valueId}>{copy.secretValue}</FieldLabel>
+        <Input
+          id={valueId}
+          type="password"
+          placeholder={copy.secretValuePlaceholder}
+          autoComplete="new-password"
+          required
+          {...form.register('value')}
+        />
+      </Field>
+      <Button type="submit" size="sm" disabled={!isValid || set.isPending}>
+        {copy.addSecret}
+      </Button>
+      {saved ? (
+        <span role="status" className="text-xs text-success">
+          {copy.saved}
+        </span>
+      ) : null}
+      <LeaveGuard when={isDirty && !isSubmitting} />
+    </form>
   )
 }
 
