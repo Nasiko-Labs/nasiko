@@ -14,8 +14,6 @@ members = [
     "react-agent",
     "acp-client",
     "harness-shim",
-    "harness-tools",
-    "harness-rs",
     "session-token",
     "orchestrator",
     "types",
@@ -25,7 +23,6 @@ members = [
     "coding-policy",
     "oci",
     "flow",
-    "step-dag",
     "redis",
     "leader",
     "hitl",
@@ -38,6 +35,7 @@ members = [
     "github",
     "bench",
     "bench-support",
+    "xray",
 ]
 
 [workspace.package]
@@ -53,7 +51,6 @@ nasiko-pricing = { path = "pricing" }
 nasiko-event-store = { path = "event-store" }
 nasiko-savings = { path = "savings" }
 nasiko-flow = { path = "flow" }
-nasiko-step-dag = { path = "step-dag" }
 nasiko-redis = { path = "redis" }
 nasiko-leader = { path = "leader" }
 nasiko-hitl = { path = "hitl" }
@@ -66,7 +63,6 @@ nasiko-runtime = { path = "runtime", default-features = false }
 nasiko-react-agent = { path = "react-agent" }
 nasiko-acp-client = { path = "acp-client" }
 nasiko-harness-shim = { path = "harness-shim" }
-nasiko-harness-tools = { path = "harness-tools" }
 nasiko-session-token = { path = "session-token" }
 nasiko-orchestrator = { path = "orchestrator" }
 nasiko-types = { path = "types" }
@@ -79,6 +75,19 @@ nasiko-llm-router = { path = "llm-router" }
 nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }
+nasiko-xray = { path = "xray" }
+
+# ─── Static analysis (Agent X-ray) ──────────────────────────────────────────
+# tree-sitter returns a tree for files with syntax errors instead of failing,
+# so X-ray can still read uploaded source that does not fully parse.
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
+# One reader for JavaScript and TypeScript, one each for Go and Rust. Every grammar is on
+# tree-sitter-language 0.1, so all of them load in the 0.25 runtime.
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-rust = "0.24"
 
 # ─── Testing ────────────────────────────────────────────────────────────────
 serial_test = "3"

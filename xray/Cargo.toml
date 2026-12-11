@@ -1,0 +1,22 @@
+[package]
+name = "nasiko-xray"
+edition.workspace = true
+version.workspace = true
+
+[lib]
+name = "nasiko_xray"
+path = "src/lib.rs"
+
+[dependencies]
+diffy.workspace = true
+flate2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tar.workspace = true
+tempfile.workspace = true
+tree-sitter.workspace = true
+tree-sitter-python.workspace = true
+tree-sitter-javascript.workspace = true
+tree-sitter-typescript.workspace = true
+tree-sitter-go.workspace = true
+tree-sitter-rust.workspace = true
