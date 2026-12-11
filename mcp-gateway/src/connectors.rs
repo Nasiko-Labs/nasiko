@@ -300,10 +300,9 @@ pub enum PrivateNetworkAccess {
     Denied,
 }
 
-const PRIVATE_NETWORK_ADMIN_ONLY: &str = "this URL is on a private network: only an admin can add or change a private network \
-     connector";
-
-/// Where `url` is, refusing a private one to a caller without [`PrivateNetworkAccess`].
+/// Where `url` is, refusing a private one to a caller without [`PrivateNetworkAccess`]. The
+/// refusal is the one an address outside every opened range gets, so a caller who may not add a
+/// private connector can't use the probe to learn which internal hosts and ports are opened.
 async fn connector_url_network(
     state: &McpState,
     url: &str,
@@ -311,7 +310,9 @@ async fn connector_url_network(
 ) -> Result<UrlNetwork> {
     let network = crate::net::classify_connector_url(&state.egress, url).await?;
     if network == UrlNetwork::Private && access == PrivateNetworkAccess::Denied {
-        return Err(McpError::Forbidden(PRIVATE_NETWORK_ADMIN_ONLY.into()));
+        return Err(McpError::BadRequest(
+            "url resolves to a disallowed (private/internal) address".into(),
+        ));
     }
     Ok(network)
 }

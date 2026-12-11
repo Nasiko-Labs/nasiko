@@ -129,12 +129,15 @@ impl Resolve for PolicyResolver {
 /// resolver accepts public addresses and `policy`'s opened ranges; a redirect is followed only
 /// within the same origin, so it can't carry a request to another host or port; no connection is
 /// reused (see [`guarded_http_client_no_reuse`]); `extra_roots` (`MCP_EXTRA_CA_BUNDLE`) are
-/// trusted alongside the public roots, for internal servers with a corporate CA.
+/// trusted alongside the public roots, for internal servers with a corporate CA. `HTTP(S)_PROXY`
+/// is ignored: through a proxy the resolver would only ever see the proxy's address, and the
+/// proxy would reach whatever the URL names.
 pub fn private_http_client(
     policy: Arc<EgressPolicy>,
     extra_roots: &[reqwest::Certificate],
 ) -> reqwest::Client {
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .dns_resolver(Arc::new(PolicyResolver { policy }))
         .redirect(same_origin_redirect_policy())
         .pool_max_idle_per_host(0);

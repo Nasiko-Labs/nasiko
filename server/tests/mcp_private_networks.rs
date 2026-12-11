@@ -379,10 +379,10 @@ async fn a_member_may_not_add_probe_or_point_a_connector_at_a_private_server() {
     let private_url = format!("http://127.0.0.1:{port}");
 
     let res = register(&server, &member, false, "corp-records", &private_url).await;
-    assert_eq!(res.status(), 403, "{}", res.text().await.unwrap());
+    assert_eq!(res.status(), 400, "{}", res.text().await.unwrap());
 
     let res = probe(&server, &member, &private_url).await;
-    assert_eq!(res.status(), 403, "{}", res.text().await.unwrap());
+    assert_eq!(res.status(), 400, "{}", res.text().await.unwrap());
 
     // The member's own public connector cannot be moved onto the private network either.
     let own = seed_connector(
@@ -394,7 +394,7 @@ async fn a_member_may_not_add_probe_or_point_a_connector_at_a_private_server() {
     )
     .await;
     let res = change_url(&server, &member, &own.to_string(), &private_url).await;
-    assert_eq!(res.status(), 403, "{}", res.text().await.unwrap());
+    assert_eq!(res.status(), 400, "{}", res.text().await.unwrap());
 
     assert!(
         calls.lock().unwrap().is_empty(),
@@ -434,7 +434,7 @@ async fn an_admin_who_is_demoted_may_no_longer_change_where_it_points() {
         &format!("http://127.0.0.1:{second}"),
     )
     .await;
-    assert_eq!(res.status(), 403, "{}", res.text().await.unwrap());
+    assert_eq!(res.status(), 400, "{}", res.text().await.unwrap());
 
     server.cleanup().await;
 }
