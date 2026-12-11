@@ -424,3 +424,90 @@ async fn the_step_after_an_agent_call_sends_it_alternating_too() {
     assert_alternating_history(&seen[0]);
     assert_alternating_history(&seen[1]);
 }
+
+/// `(role, text)` for the first `n` messages after the system prompt, which may be followed by
+/// tool calls and results.
+fn leading(body: &Value, n: usize) -> Vec<(String, String)> {
+    let messages = body["messages"].as_array().expect("a chat request");
+    assert_eq!(messages[0]["role"], "system", "{body}");
+    let mut only = body.clone();
+    only["messages"] = Value::Array(messages[..=n].to_vec());
+    conversation(&only)
+}
+
+/// With `native_history` (what the server runs), the earlier turns start the native history: the
+/// first call and the step after an agent call both send them, alternating, ahead of the request.
+#[tokio::test]
+async fn native_history_starts_with_the_prior_turns() {
+    let mut llm = mockito::Server::new_async().await;
+    let tool_call = json!({
+        "id": "c", "model": "model-test",
+        "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {
+            "role": "assistant",
+            "tool_calls": [{"id": "call_1", "type": "function", "function": {
+                "name": "call_agent_helper",
+                "arguments": "{\"message\":\"What's the weather in Berlin?\"}"
+            }}]
+        }}]
+    })
+    .to_string();
+    let (seen, respond) = recording(vec![tool_call, answer()]);
+    let llm_mock = llm
+        .mock("POST", "/chat/completions")
+        .with_header("content-type", "application/json")
+        .with_body_from_request(respond)
+        .expect(2)
+        .create_async()
+        .await;
+    let mut agent = mockito::Server::new_async().await;
+    let agent_mock = agent
+        .mock("POST", "/")
+        .with_body(
+            json!({"jsonrpc": "2.0", "id": "1",
+                "result": {"kind": "message", "parts": [{"kind": "text", "text": "Cloudy."}]}})
+            .to_string(),
+        )
+        .expect(1)
+        .create_async()
+        .await;
+
+    let mut orchestrator = Orchestrator::new(
+        OrchestratorConfig {
+            api_key: Some("test-only".into()),
+            base_url: Some(llm.url()),
+            model: "model-test".into(),
+            policy: Some(Arc::new(Buffered)),
+            native_history: true,
+            ..Default::default()
+        },
+        RegistrySource::Static(vec![AgentInfo {
+            id: "agent".into(),
+            name: "helper".into(),
+            description: "test".into(),
+            endpoint: agent.url(),
+            auth_header: None,
+            skills: vec![],
+        }]),
+    )
+    .with_a2a_client(A2aClient::new())
+    .with_prior_turns(ragged());
+    orchestrator.init().await.unwrap();
+    let mut events = orchestrator.run_stream("And in Berlin?", vec![]);
+    while let Some(event) = events.recv().await {
+        if let OrchestratorEvent::Error { message } = event {
+            panic!("{message}");
+        }
+    }
+    llm_mock.assert_async().await;
+    agent_mock.assert_async().await;
+
+    let mut expected = ragged_sent();
+    expected.push(("user".into(), "And in Berlin?".into()));
+    let seen = seen.lock().unwrap();
+    assert_eq!(conversation(&seen[0]), expected);
+    assert_eq!(leading(&seen[1], expected.len()), expected);
+    let step = seen[1]["messages"].as_array().unwrap();
+    assert_eq!(step.len(), 1 + expected.len() + 2, "{:?}", seen[1]);
+    assert_eq!(step[expected.len() + 1]["role"], "assistant");
+    assert_eq!(step[expected.len() + 2]["role"], "tool");
+}

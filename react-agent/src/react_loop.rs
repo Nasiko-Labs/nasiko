@@ -1479,8 +1479,13 @@ async fn run_stream_inner(
     // without a single successful call differently — see [`DelegationPolicy`].
     let mut delegated = false;
     let mut failures: HashMap<String, usize> = HashMap::new();
-    // `native_history`: the whole run as native messages, append-only.
-    let mut history: Vec<Message> = vec![Message::user(user_query)];
+    // `native_history`: the whole run as native messages, append-only. It starts with the chat's
+    // earlier turns, so they sit ahead of the current request as they do without it.
+    let mut history: Vec<Message> = prior
+        .iter()
+        .cloned()
+        .chain(std::iter::once(Message::user(user_query)))
+        .collect();
 
     for turn_idx in 0..config.max_turns {
         if let Some(g) = guard
