@@ -4,6 +4,7 @@ pub mod build_worker;
 pub mod catalog_deploy;
 pub mod deploy_env;
 pub mod deployments;
+pub mod doctor;
 pub mod grants;
 pub mod hours_meter;
 pub mod llm_config;
@@ -17,6 +18,9 @@ pub mod update;
 pub mod upload;
 pub(crate) mod utils;
 pub mod versions;
+pub mod xray;
+pub mod xray_image;
+pub mod xray_metrics;
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -514,7 +518,9 @@ pub fn router() -> Router<AppState> {
 /// `can_deploy` itself. See `upload::degradable_router`/
 /// `deployments::degradable_router`.
 pub fn degradable_router() -> Router<AppState> {
-    upload::degradable_router().merge(deployments::degradable_router())
+    upload::degradable_router()
+        .merge(deployments::degradable_router())
+        .merge(xray::router())
 }
 
 pub fn user_routes() -> Router<AppState> {

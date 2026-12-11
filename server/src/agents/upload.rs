@@ -253,6 +253,9 @@ pub enum BuildJobPayload {
         github_url: Option<String>,
         source_key: Option<String>,
         version_tag: String,
+        /// Who asked for the build. Absent on jobs queued before it was recorded.
+        #[serde(default)]
+        requested_by: Option<Uuid>,
     },
     /// GitHub clone-and-deploy (POST /api/github/clone).
     Clone {
@@ -1090,7 +1093,7 @@ async fn record_uploaded_version(
 
 /// Bumps `base`'s patch number until it finds a version not already used —
 /// server-side mirror of the CLI's `suggest_unused_version`.
-async fn suggest_next_version(db: &sqlx::PgPool, agent_id: Uuid, base: &str) -> String {
+pub(crate) async fn suggest_next_version(db: &sqlx::PgPool, agent_id: Uuid, base: &str) -> String {
     let used: Vec<String> =
         sqlx::query_scalar("SELECT version FROM agent_versions WHERE agent_id = $1")
             .bind(agent_id)
@@ -1159,6 +1162,21 @@ pub async fn execute_upload_and_deploy(
             .map_err(|e| format!("spawn_blocking extract: {e}"))??;
 
         set_upload_status(db, &upload_id, &name, owner_id, "processing", None, None).await;
+
+        // Before the Dockerfile check below, so a source that fails it still gets a report.
+        super::xray::check_source(
+            state,
+            super::xray::SourceCheck {
+                agent_id,
+                build_id,
+                actor_id: Some(owner_id),
+                way_in: super::xray::WayIn::Upload,
+                source_dir: &tmp_dir,
+                caller_env_names: job_env.keys().cloned().collect(),
+                ports: ports.clone(),
+            },
+        )
+        .await;
 
         let dockerfile_path = tmp_dir.join("Dockerfile");
         if !dockerfile_path.exists() {
@@ -1311,6 +1329,7 @@ pub async fn execute_upload_and_deploy(
                 agent_id,
                 agent_url.clone(),
             ));
+            super::xray::spawn_live_check(state, agent_id, build_id, agent_url.clone());
             // Record the deployment. k8s_deployment_name stores the ContainerId value
             // (agent UUID string) so that restart and crash guardian can reconstruct
             // the same ContainerId. The runtime derives the actual K8s/Docker name via
@@ -1565,6 +1584,21 @@ pub async fn execute_clone_and_deploy(
             new_tag
         };
 
+        // Before the Dockerfile check below, so a source that fails it still gets a report.
+        super::xray::check_source(
+            state,
+            super::xray::SourceCheck {
+                agent_id,
+                build_id,
+                actor_id: Some(owner_id),
+                way_in: super::xray::WayIn::Clone,
+                source_dir: &tmp_dir,
+                caller_env_names: job_env.keys().cloned().collect(),
+                ports: ports.clone(),
+            },
+        )
+        .await;
+
         let dockerfile_path = tmp_dir.join("Dockerfile");
         if !dockerfile_path.exists() {
             return Err("no Dockerfile found in cloned repository".into());
@@ -1710,6 +1744,7 @@ pub async fn execute_clone_and_deploy(
                 agent_id,
                 agent_url.clone(),
             ));
+            super::xray::spawn_live_check(state, agent_id, build_id, agent_url.clone());
             let _ = sqlx::query(
                 "INSERT INTO agent_deployments (agent_id, build_id, owner_id, status, k8s_deployment_name) \
                  VALUES ($1, $2, $3, 'running', $4)",
@@ -1868,25 +1903,7 @@ pub async fn execute_github_clone_and_deploy(
     };
 
     // Load the owner's GitHub access token from the DB.
-    let token: Option<String> = {
-        use nasiko_secrets::SecretsCrypto;
-        let row: Option<(serde_json::Value,)> = sqlx::query_as(
-            "SELECT provider_metadata FROM user_identities \
-             WHERE user_id = $1 AND provider = 'github'",
-        )
-        .bind(owner_id)
-        .fetch_optional(&state.db)
-        .await
-        .ok()
-        .flatten();
-
-        row.and_then(|(meta,)| {
-            meta.get("access_token")
-                .and_then(|t| t.as_str())
-                .map(|s| s.to_string())
-        })
-        .and_then(|encrypted| SecretsCrypto::for_user(owner_id).decrypt(&encrypted).ok())
-    };
+    let token = github_token_of(&state.db, owner_id).await;
 
     let token = match token {
         Some(t) => t,
@@ -1936,6 +1953,23 @@ pub async fn execute_github_clone_and_deploy(
         }
     };
 
+    // Where the files came from, before the check below runs: Doctor keeps a GitHub import's files
+    // for a choice, and its pull request starts at this commit.
+    if let Err(e) = sqlx::query(
+        "INSERT INTO agent_doctor_github_sources (build_id, repo, branch, base_sha) \
+         VALUES ($1, $2, $3, $4) ON CONFLICT (build_id) DO UPDATE \
+         SET repo = EXCLUDED.repo, branch = EXCLUDED.branch, base_sha = EXCLUDED.base_sha",
+    )
+    .bind(build_id)
+    .bind(&repo_full_name)
+    .bind(&branch)
+    .bind(&archive.commit_sha)
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(%build_id, %e, "github_clone_and_deploy: could not record the cloned commit");
+    }
+
     // Persist the archive to disk so execute_clone_and_deploy can read it.
     let tar_dir = std::env::temp_dir().join(format!("nasiko-ghclone-src-{build_id}"));
     let tar_gz_path = tar_dir.join("source.tar.gz");
@@ -1984,6 +2018,27 @@ pub async fn execute_github_clone_and_deploy(
         prior_status,
     )
     .await;
+}
+
+/// The user's GitHub access token, decrypted; `None` when they have not connected GitHub (or it
+/// cannot be read).
+pub(crate) async fn github_token_of(db: &sqlx::PgPool, user_id: Uuid) -> Option<String> {
+    use nasiko_secrets::SecretsCrypto;
+    let row: Option<(serde_json::Value,)> = sqlx::query_as(
+        "SELECT provider_metadata FROM user_identities \
+         WHERE user_id = $1 AND provider = 'github'",
+    )
+    .bind(user_id)
+    .fetch_optional(db)
+    .await
+    .ok()
+    .flatten();
+    row.and_then(|(meta,)| {
+        meta.get("access_token")
+            .and_then(|t| t.as_str())
+            .map(|s| s.to_string())
+    })
+    .and_then(|encrypted| SecretsCrypto::for_user(user_id).decrypt(&encrypted).ok())
 }
 
 /// Drive the agent and build to a terminal failed state when the clone step

@@ -11,6 +11,22 @@ use std::collections::HashMap;
 
 use uuid::Uuid;
 
+/// The names `inject_agent_llm_env` sets, found by running the router's injection on an empty
+/// map for a nil agent: the same code decides, so the names cannot drift from a real deploy.
+/// Empty when the router is not configured. Mints a short-lived token for no one; writes nothing.
+pub fn llm_env_names() -> Vec<String> {
+    let mut scratch = HashMap::new();
+    let ctx = nasiko_llm_router::LlmInjectCtx {
+        agent_id: Uuid::nil().to_string(),
+        owner_id: String::new(),
+    };
+    let cfg = nasiko_llm_router::GatewayConfig::from_env();
+    match nasiko_llm_router::inject_llm_env(&mut scratch, &ctx, &cfg) {
+        Ok(()) => scratch.into_keys().collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Inject LLM gateway wiring into `env_vars` for `agent_id`: the base URL and key of every
 /// SDK the router serves (OpenAI, Anthropic, Gemini). `owner_id` becomes the JWT `owner_id`
 /// claim for per-user secret resolution (`None`/nil ⇒ platform-key path).

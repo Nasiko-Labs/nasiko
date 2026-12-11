@@ -115,12 +115,39 @@ pub struct FakeRuntime {
     refreshed: std::sync::Mutex<Vec<(ContainerId, std::collections::HashMap<String, String>)>>,
     /// When set, the next `destroy` waits this long first, once.
     destroy_delay: std::sync::Mutex<Option<std::time::Duration>>,
+    /// The address every container answers at, when not the default `http://localhost:8000`.
+    endpoint: std::sync::Mutex<Option<String>>,
 }
 
 /// One `apply_replica_bounds` call: (container, min, max, target).
 pub type AppliedBounds = (ContainerId, u32, u32, Option<u32>);
 
 impl FakeRuntime {
+    /// Make every container answer at `url`: a test that serves a stand-in agent points here.
+    #[allow(dead_code)]
+    pub fn set_endpoint(&self, url: &str) {
+        *self.endpoint.lock().unwrap() = Some(url.to_string());
+    }
+
+    fn endpoint_url(&self) -> String {
+        self.endpoint
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "http://localhost:8000".into())
+    }
+
+    fn fake_status(&self, container_id: &ContainerId) -> DeploymentStatus {
+        DeploymentStatus {
+            container_id: container_id.clone(),
+            state: RuntimeState::Running,
+            replicas_live: 1,
+            endpoint: Some(self.endpoint_url()),
+            message: None,
+            restart_count: 0,
+        }
+    }
+
     /// Replace the instance set the next `list_instances` call reports.
     #[allow(dead_code)]
     pub fn set_instances(&self, instances: Vec<InstanceInfo>) {
@@ -268,17 +295,6 @@ impl FakeRuntime {
     }
 }
 
-fn fake_status(container_id: &ContainerId) -> DeploymentStatus {
-    DeploymentStatus {
-        container_id: container_id.clone(),
-        state: RuntimeState::Running,
-        replicas_live: 1,
-        endpoint: Some("http://localhost:8000".into()),
-        message: None,
-        restart_count: 0,
-    }
-}
-
 #[async_trait]
 impl ContainerRuntime for FakeRuntime {
     async fn deploy(&self, spec: &DeploymentSpec) -> RuntimeResult<DeploymentStatus> {
@@ -290,7 +306,7 @@ impl ContainerRuntime for FakeRuntime {
         if let Some((code, message)) = self.decline_deploy.lock().unwrap().clone() {
             return Err(nasiko_runtime::RuntimeError::Declined { code, message });
         }
-        let status = fake_status(&spec.container_id);
+        let status = self.fake_status(&spec.container_id);
         self.deployed.lock().unwrap().push(spec.clone());
         self.deployed_bounds.lock().unwrap().push((
             spec.container_id.clone(),
@@ -335,7 +351,7 @@ impl ContainerRuntime for FakeRuntime {
                 container_id.clone(),
             ));
         }
-        let mut status = fake_status(container_id);
+        let mut status = self.fake_status(container_id);
         if let Some(state) = *self.reported_state.lock().unwrap() {
             status.state = state;
         }
@@ -352,7 +368,7 @@ impl ContainerRuntime for FakeRuntime {
         // back to the stored `agents.url` when it errors, so tests that seed
         // `agents.url` directly (no runtime deploy) rely on this failing.
         if self.containers.lock().unwrap().contains_key(container_id) {
-            Ok("http://localhost:8000".into())
+            Ok(self.endpoint_url())
         } else {
             Err(nasiko_runtime::RuntimeError::ContainerNotFound(
                 container_id.clone(),
@@ -549,8 +565,22 @@ impl nasiko_server::agent_wake::AgentWake for RowWake {
 /// A running test server bound to a random port, backed by an isolated DB.
 /// Call `cleanup().await` at the end of each test to drop the test database.
 #[allow(dead_code)]
+/// What a test may put in place of the server's own parts; `None` keeps the server's.
+#[derive(Default)]
+struct Overrides {
+    oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
+    agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
+    spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
+    entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
+    /// A GitHub service only the request handlers use (the build worker's state was taken at
+    /// construction).
+    github: Option<Arc<nasiko_github::GitHubService>>,
+}
+
 pub struct TestServer {
     pub base_url: String,
+    /// Not every test file sends requests through it (some drive the state directly).
+    #[allow(dead_code)]
     pub client: reqwest::Client,
     /// Direct pool access for tests that need to seed or verify DB state.
     #[allow(dead_code)]
@@ -594,16 +624,6 @@ fn minimal_pool_opts() -> PgPoolOptions {
         .acquire_timeout(std::time::Duration::from_secs(30))
 }
 
-/// What a test may put in place of the app's defaults; `None` keeps the default.
-#[derive(Default)]
-struct Overrides {
-    oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
-    agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
-    spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
-    entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
-    egress: Option<nasiko_mcp_gateway::egress::EgressPolicy>,
-}
-
 impl TestServer {
     #[allow(dead_code)]
     pub async fn start() -> Self {
@@ -636,6 +656,37 @@ impl TestServer {
             fake_runtime.clone(),
             fake_runtime,
             Overrides::default(),
+        )
+        .await
+    }
+
+    /// The server with a GitHub service that calls `api_url` instead of api.github.com, for a
+    /// test that serves a fake GitHub API. Only the request handlers use it.
+    #[allow(dead_code)]
+    pub async fn start_with_github(api_url: &str) -> Self {
+        let github = nasiko_github::GitHubService::with_base_urls(
+            nasiko_github::GitHubConfig {
+                client_id: "test-client".into(),
+                client_secret: "test-secret".into(),
+                callback_url: "http://localhost/api/github/callback".into(),
+                oauth_state_secret: "test-oauth-state-secret-32-bytes!".into(),
+                central_callback_url: None,
+                clone_timeout_secs: 30,
+                clone_max_size_bytes: 10 * 1024 * 1024,
+            },
+            "https://github.com",
+            api_url,
+        )
+        .expect("a GitHub service for the fake API");
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |_, _| {},
+            fake_runtime.clone(),
+            fake_runtime,
+            Overrides {
+                github: Some(Arc::new(github)),
+                ..Overrides::default()
+            },
         )
         .await
     }
@@ -705,27 +756,6 @@ impl TestServer {
             fake_runtime,
             Overrides {
                 entitlements: Some(entitlements),
-                ..Overrides::default()
-            },
-        )
-        .await
-    }
-
-    /// Same as [`start_with`](Self::start_with), with the MCP gateway's egress policy replaced:
-    /// for `tests/mcp_private_networks.rs`, whose "private network" MCP servers run on loopback
-    /// (`EgressPolicy::opening_loopback_for_tests`).
-    #[allow(dead_code)]
-    pub async fn start_with_egress(
-        policy: nasiko_mcp_gateway::egress::EgressPolicy,
-        configure: impl FnOnce(&mut Config),
-    ) -> Self {
-        let fake_runtime = Arc::new(FakeRuntime::default());
-        Self::start_with_runtime_and_handle(
-            |config, _| configure(config),
-            fake_runtime.clone(),
-            fake_runtime,
-            Overrides {
-                egress: Some(policy),
                 ..Overrides::default()
             },
         )
@@ -867,7 +897,7 @@ impl TestServer {
             agent_wake,
             spend_gate,
             entitlements,
-            egress,
+            github,
         } = overrides;
         let pg_admin = pg_admin_url();
         let db_name = format!("nasiko_test_{}", Uuid::new_v4().simple());
@@ -948,8 +978,9 @@ impl TestServer {
         if let Some(entitlements) = entitlements {
             state.mcp.entitlements = entitlements;
         }
-        if let Some(policy) = egress {
-            state.mcp = state.mcp.clone().with_egress(policy);
+        // Only the request handlers see it: the build worker's state was taken at construction.
+        if let Some(github) = github {
+            state.github_svc = Some(github);
         }
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
@@ -1021,7 +1052,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
 
     Config {
         bind: "127.0.0.1:0".into(),
-        bootstrap_token: None,
         shutdown_drain_delay_secs: 0,
         shutdown_grace_secs: 0,
         domain: None,
@@ -1167,9 +1197,8 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,
-        mcp_private_networks: Vec::new(),
-        mcp_extra_ca_bundle: None,
         agent_current_time: true,
+        xray_enabled: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
         oidc_client_secret: None,
@@ -1230,7 +1259,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
-        builtin_mcp_catalog: false,
         mcp_tool_search_mode: "".to_string(),
         mcp_tool_search_tool_limit: 0,
         app_base_url: "".to_string(),

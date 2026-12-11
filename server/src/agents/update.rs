@@ -578,6 +578,22 @@ pub async fn execute_agent_update(
 
         set_upload_status(db, &upload_id, &name, owner_id, "processing", None, None).await;
 
+        // Before the Dockerfile check below, so a source that fails it still gets a report. An
+        // update carries no env or ports of its own: the agent keeps its stored ones.
+        super::xray::check_source(
+            &state,
+            super::xray::SourceCheck {
+                agent_id,
+                build_id,
+                actor_id: Some(owner_id),
+                way_in: super::xray::WayIn::Update,
+                source_dir: &agent_source_dir,
+                caller_env_names: Vec::new(),
+                ports: super::xray::deployed_ports(db, agent_id).await,
+            },
+        )
+        .await;
+
         let dockerfile_path = agent_source_dir.join("Dockerfile");
         if !dockerfile_path.exists() {
             return Err("no Dockerfile found in source".into());
@@ -709,6 +725,7 @@ pub async fn execute_agent_update(
                 agent_id,
                 agent_url.clone(),
             ));
+            super::xray::spawn_live_check(&state, agent_id, build_id, agent_url.clone());
 
             // Persist k8s_deployment_name (= agent UUID string) + spec_image + spec_ports
             // so the crash guardian and restart can find/rebuild this workload after an

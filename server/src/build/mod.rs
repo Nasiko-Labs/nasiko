@@ -58,6 +58,45 @@ pub fn tar_directory(dir: &std::path::Path) -> Result<Vec<u8>, String> {
         .map_err(|e| format!("tar finalize: {e}"))
 }
 
+/// Zip a directory's regular files, with paths relative to `dir`, as an upload
+/// would carry them. Links are left out, for the reason `tar_directory` keeps
+/// them unfollowed: a link to a server file must never become content.
+pub fn zip_directory(dir: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Write;
+
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut pending = vec![std::path::PathBuf::new()];
+    while let Some(relative) = pending.pop() {
+        let mut entries: Vec<_> = std::fs::read_dir(dir.join(&relative))
+            .map_err(|e| format!("read {}: {e}", relative.display()))?
+            .flatten()
+            .collect();
+        entries.sort_by_key(|entry| entry.file_name());
+        for entry in entries {
+            let kind = entry.file_type().map_err(|e| e.to_string())?;
+            let path = relative.join(entry.file_name());
+            if kind.is_dir() {
+                pending.push(path);
+            } else if kind.is_file() {
+                let name = path
+                    .to_str()
+                    .ok_or_else(|| format!("{} is not UTF-8", path.display()))?
+                    .replace('\\', "/");
+                let bytes = std::fs::read(entry.path()).map_err(|e| format!("read {name}: {e}"))?;
+                zip.start_file(name.as_str(), options)
+                    .map_err(|e| format!("zip {name}: {e}"))?;
+                zip.write_all(&bytes)
+                    .map_err(|e| format!("zip {name}: {e}"))?;
+            }
+        }
+    }
+    zip.finish()
+        .map(std::io::Cursor::into_inner)
+        .map_err(|e| format!("zip finalize: {e}"))
+}
+
 /// Decompress and unpack a gzipped tar archive into `dest`.
 ///
 /// Hardened like the zip path (`routes::extract_zip_reader`): link entries
@@ -336,5 +375,37 @@ mod tests {
         assert!(!is_valid_repo_name("/repo"));
         assert!(!is_valid_repo_name("owner/repo;rm -rf /"));
         assert!(!is_valid_repo_name(&format!("a/{}", "x".repeat(101))));
+    }
+
+    /// A zipped folder unpacks, through the upload's own guarded extractor, to
+    /// the same files; a link is left out.
+    #[test]
+    fn a_zipped_folder_unpacks_to_the_same_files() {
+        let dir = std::env::temp_dir().join(format!("zip-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("Dockerfile"), "FROM x\n").unwrap();
+        std::fs::write(dir.join("src/main.py"), "print(1)\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/etc/hosts", dir.join("leak")).unwrap();
+
+        let zip = super::zip_directory(&dir).unwrap();
+        let zip_path = dir.with_extension("zip");
+        std::fs::write(&zip_path, zip).unwrap();
+        let out = dir.with_extension("out");
+        super::routes::extract_zip_from_file(&zip_path, &out).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(out.join("Dockerfile")).unwrap(),
+            "FROM x\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(out.join("src/main.py")).unwrap(),
+            "print(1)\n"
+        );
+        assert!(!out.join("leak").exists());
+        for path in [&dir, &out] {
+            let _ = std::fs::remove_dir_all(path);
+        }
+        let _ = std::fs::remove_file(zip_path);
     }
 }

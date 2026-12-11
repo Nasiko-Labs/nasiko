@@ -163,6 +163,8 @@ async fn sync(
     store_transport_path(&state.db, agent.id, &read.endpoint)
         .await
         .map_err(db_error)?;
+    let actor_id = claims.user_uuid().unwrap_or(agent.owner_id);
+    super::external::record_xray(state, agent.id, actor_id, &read, reachable).await;
     Ok(read.response(
         Some((agent.id, agent.name)),
         false,

@@ -316,6 +316,7 @@ async fn register(
     store_transport_path(&state.db, saved.id, &read.endpoint)
         .await
         .map_err(db_error)?;
+    record_xray(state, saved.id, owner_id, &read, reachable).await;
 
     let http_status = if saved.created {
         StatusCode::CREATED
@@ -332,6 +333,23 @@ async fn register(
             saved.credential_set,
         ),
     ))
+}
+
+/// Agent X-ray's report of an external agent: the card just read, and whether its endpoint
+/// answered. Nothing is asked of the agent again.
+pub(super) async fn record_xray(
+    state: &AppState,
+    agent_id: Uuid,
+    actor_id: Uuid,
+    read: &ReadCard,
+    reachable: bool,
+) {
+    let seen = crate::agents::xray::Seen {
+        reachable,
+        endpoint: canonical(&read.endpoint),
+        card: &read.card,
+    };
+    crate::agents::xray::record_external(state, agent_id, actor_id, seen).await;
 }
 
 /// Whether the agent's endpoint answers at all. Any HTTP response counts (an A2A endpoint may

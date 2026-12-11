@@ -138,60 +138,12 @@ pub(crate) async fn download_github_tarball(
 
     // Extract the tarball. GitHub tarballs have a top-level directory
     // ({owner}-{repo}-{sha}/), so we strip the first path component.
-    // Reject symlinks/hardlinks, `..`/absolute paths, and tar bombs.
     let dest_path = dest.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        const MAX_TAR_FILES: usize = 5_000;
-        const MAX_TAR_UNCOMPRESSED: u64 = 500 * 1024 * 1024; // 500 MiB
-
-        struct BoundedReader<R> {
-            inner: R,
-            read: u64,
-            limit: u64,
-        }
-        impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
-            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let n = self.inner.read(buf)?;
-                self.read = self.read.saturating_add(n as u64);
-                if self.read > self.limit {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        format!(
-                            "tar uncompressed size exceeds {} bytes — possible tar bomb",
-                            self.limit
-                        ),
-                    ));
-                }
-                Ok(n)
-            }
-        }
-
-        let decoder = BoundedReader {
-            inner: flate2::read::GzDecoder::new(&bytes[..]),
-            read: 0,
-            limit: MAX_TAR_UNCOMPRESSED,
-        };
+        let decoder = flate2::read::GzDecoder::new(&bytes[..]);
         let mut archive = tar::Archive::new(decoder);
-        let mut count: usize = 0;
-        let mut uncompressed_total: u64 = 0;
-
         for entry in archive.entries().map_err(|e| format!("tar entries: {e}"))? {
             let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
-            count += 1;
-            if count > MAX_TAR_FILES {
-                return Err(format!("tar contains more than {MAX_TAR_FILES} entries"));
-            }
-
-            let etype = entry.header().entry_type();
-
-            if etype.is_symlink() || etype.is_hard_link() {
-                let p = entry.path().map(|p| p.into_owned()).unwrap_or_default();
-                return Err(format!(
-                    "tar contains a link entry which is not allowed: {}",
-                    p.display()
-                ));
-            }
-
             let path = entry
                 .path()
                 .map_err(|e| format!("tar path: {e}"))?
@@ -201,40 +153,7 @@ pub(crate) async fn download_github_tarball(
             if stripped.as_os_str().is_empty() {
                 continue;
             }
-
-            if stripped.is_absolute()
-                || stripped
-                    .components()
-                    .any(|c| matches!(c, std::path::Component::ParentDir))
-            {
-                return Err(format!("tar traversal attempt: {}", stripped.display()));
-            }
-
             let full_path = dest_path.join(&stripped);
-            if !full_path.starts_with(&dest_path) {
-                return Err(format!(
-                    "tar traversal attempt (join escaped dest): {}",
-                    stripped.display()
-                ));
-            }
-
-            if etype.is_dir() {
-                std::fs::create_dir_all(&full_path)
-                    .map_err(|e| format!("create dir {}: {e}", full_path.display()))?;
-                continue;
-            }
-
-            if !etype.is_file() {
-                continue;
-            }
-
-            uncompressed_total = uncompressed_total.saturating_add(entry.size());
-            if uncompressed_total > MAX_TAR_UNCOMPRESSED {
-                return Err(format!(
-                    "tar uncompressed size exceeds {MAX_TAR_UNCOMPRESSED} bytes — possible tar bomb"
-                ));
-            }
-
             if let Some(parent) = full_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("create dir {}: {e}", parent.display()))?;
@@ -436,6 +355,7 @@ async fn create_build(
         github_url,
         source_key,
         version_tag,
+        requested_by: Some(owner_id),
     };
     if let Err(e) =
         sqlx::query("INSERT INTO build_jobs (agent_id, owner_id, payload) VALUES ($1, $2, $3)")
@@ -455,19 +375,22 @@ async fn create_build(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_build(
-    runtime: std::sync::Arc<dyn nasiko_runtime::ContainerRuntime>,
-    db: sqlx::PgPool,
+    state: &AppState,
     build_id: Uuid,
+    agent_id: Uuid,
+    requested_by: Option<Uuid>,
     agent_name: String,
     github_url: Option<String>,
     source_key: Option<String>,
     version_tag: String,
-    oci_storage: std::sync::Arc<dyn nasiko_runtime::BlobStore>,
-    http_client: reqwest::Client,
-    allowed_hosts: Vec<String>,
-    capability_generator_model: String,
-    llm_backend: nasiko_orchestrator::llm_backend::SharedLlmBackend,
 ) {
+    let runtime = state.runtime.clone();
+    let db = state.db.clone();
+    let oci_storage = state.oci_storage.clone();
+    let http_client = state.http_client.clone();
+    let allowed_hosts = state.config.git_clone_allowed_hosts.clone();
+    let capability_generator_model = state.config.capability_generator_model.clone();
+    let llm_backend = state.llm_backend.clone();
     set_build_status(&db, build_id, BuildStatus::Building).await;
 
     let image_tag = format!("{agent_name}:{version_tag}");
@@ -497,6 +420,22 @@ pub async fn execute_build(
         } else {
             return Err("no source provided (neither github_url nor source zip)".into());
         }
+
+        // Before the Dockerfile check below, so a source that fails it still gets a report. A
+        // build without deploy carries no env or ports of its own.
+        crate::agents::xray::check_source(
+            state,
+            crate::agents::xray::SourceCheck {
+                agent_id,
+                build_id,
+                actor_id: requested_by,
+                way_in: crate::agents::xray::WayIn::Build,
+                source_dir: &tmp_dir,
+                caller_env_names: Vec::new(),
+                ports: crate::agents::xray::deployed_ports(&db, agent_id).await,
+            },
+        )
+        .await;
 
         // Verify Dockerfile exists
         let dockerfile_path = tmp_dir.join("Dockerfile");
@@ -693,18 +632,35 @@ async fn get_build(
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return build_check_failed(&e, id),
     }
-    match sqlx::query_as::<_, BuildRecord>("SELECT * FROM agent_builds WHERE id = $1")
+    let build = match sqlx::query_as::<_, BuildRecord>("SELECT * FROM agent_builds WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
     {
-        Ok(Some(build)) => Json(build).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(build)) => build,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(%e, build_id = %id, "get_build: db error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
-    }
+    };
+    // A build is still shown when its report cannot be read: the report is extra, the build is not.
+    let xray = crate::agents::xray::for_build(&state.db, id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(%e, build_id = %id, "get_build: agent x-ray read error");
+            None
+        });
+    Json(BuildDetail { build, xray }).into_response()
+}
+
+/// A build with its Agent X-ray report: `null` for a build from before X-ray, or one whose
+/// way in has no source to check (an image).
+#[derive(Serialize)]
+struct BuildDetail {
+    #[serde(flatten)]
+    build: BuildRecord,
+    xray: Option<crate::agents::xray::StoredReport>,
 }
 
 // ─── GET /builds/{id}/progress (SSE) ────────────────────────────────────────

@@ -1,7 +1,35 @@
 use nasiko_config::Config;
 use nasiko_mcp_gateway::McpInjector;
-use nasiko_observability::{InstrumentedRuntime, OtelInjector};
+use nasiko_observability::{
+    AgentContext, InstrumentationInjector, InstrumentedRuntime, OtelInjector,
+};
 use nasiko_runtime::{ContainerRuntime, DockerRuntime, DockerRuntimeConfig, Result};
+
+/// The names of the variables [`instrument`]'s injectors set on every deploy, found by running
+/// the same injectors on an empty map: they only fill a map, so this has no effect anywhere.
+/// `MCP_GATEWAY_CONNECT_URL` needs the gateway token, which `deploy_env` mints before the
+/// injectors run, so a placeholder stands in for it here and is not returned.
+pub fn injected_env_names(config: &Config) -> Vec<String> {
+    const MINTED_BEFORE_INJECTION: &str = "MCP_GATEWAY_TOKEN";
+    let mut scratch =
+        std::collections::HashMap::from([(MINTED_BEFORE_INJECTION.to_string(), String::new())]);
+    let ctx = AgentContext {
+        agent_id: String::new(),
+        agent_uuid: None,
+        tenant_id: config.tenant_id.clone(),
+        version: None,
+        capture_content: config.otel_capture_content,
+        otel_collector_endpoint: config.otel_collector_endpoint.clone(),
+        otel_protocol: config.otel_protocol.clone(),
+    };
+    OtelInjector.inject(&mut scratch, &ctx);
+    McpInjector {
+        gateway_public_url: config.mcp_gateway_public_url.clone(),
+    }
+    .inject(&mut scratch, &ctx);
+    scratch.remove(MINTED_BEFORE_INJECTION);
+    scratch.into_keys().collect()
+}
 
 /// Wrap any base `ContainerRuntime` in the platform's standard deploy-time
 /// instrumentation stack: two nested `InstrumentedRuntime` layers so every

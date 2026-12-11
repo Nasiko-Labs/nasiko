@@ -74,6 +74,25 @@ pub async fn build(
     env
 }
 
+/// The names of the keys `apply_platform_env` sets, without setting them: no credential is
+/// minted or rotated, no state mode reset. For a check that only needs to know which variables
+/// a deploy will provide (Agent X-ray, `agents::xray`). A key whose setting is not configured
+/// (no state API address, no LLM router) is left out, as a deploy would leave it unset.
+pub fn platform_env_names(state: &AppState) -> Vec<String> {
+    let mut names = vec![GATEWAY_TOKEN_VAR.to_string()];
+    let state_api = state
+        .config
+        .mcp_gateway_public_url
+        .as_deref()
+        .and_then(agent_state_url)
+        .is_some();
+    if state_api {
+        names.extend([STATE_URL_VAR.to_string(), STATE_TOKEN_VAR.to_string()]);
+    }
+    names.extend(crate::llm_router::wiring::llm_env_names());
+    names
+}
+
 /// Removes every key only the platform may set, so a value the caller put under one of those
 /// names never reaches the agent.
 fn strip_reserved_keys(env: &mut HashMap<String, String>) {

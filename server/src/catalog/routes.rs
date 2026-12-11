@@ -513,8 +513,8 @@ pub(crate) async fn create(
 
     let result = sqlx
         ::query_as::<_, Agent>(
-            r#"INSERT INTO agents (name, display_name, description, owner_id, url, icon_url, version, documentation_url, capabilities, skills, tags, metadata, image, minimal_code_enabled, workload_kind, hitl_enabled, status)
-           VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '1.0.0'), $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false), CASE WHEN COALESCE($5, '') <> '' AND COALESCE($13, '') = '' THEN 'running' ELSE 'registered' END)
+            r#"INSERT INTO agents (name, display_name, description, owner_id, url, icon_url, version, documentation_url, capabilities, skills, tags, metadata, image, minimal_code_enabled, workload_kind, hitl_enabled)
+           VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, '1.0.0'), $8, $9, $10, $11, $12, $13, $14, $15, COALESCE($16, false))
            RETURNING *"#
         )
         .bind(&body.name)
@@ -590,6 +590,21 @@ pub(crate) async fn create(
     if let Err(e) = tx.commit().await {
         tracing::error!(%e, "create agent: commit failed");
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
+    }
+
+    // `nasiko push` registers its image here, already in the platform's registry. The check runs
+    // in the background; an image on another host gets no report. The deploy is a later request.
+    if let Some(image) = agent.image.as_deref().filter(|image| !image.is_empty()) {
+        use crate::agents::xray_image::{ImageAt, ImageCheck, spawn_image_check};
+        let check = ImageCheck {
+            agent_id: agent.id,
+            actor_id: Some(owner_id),
+            way_in: crate::agents::xray::WayIn::Push,
+            image: ImageAt::Platform(image.to_string()),
+            caller_env_names: Vec::new(),
+            ports: Vec::new(),
+        };
+        spawn_image_check(&state, check, None);
     }
 
     (StatusCode::CREATED, Json(agent)).into_response()
@@ -854,10 +869,9 @@ pub(crate) struct AgentDetailResponse {
     /// `auto_edit` or `auto`); `null` is no cap.
     #[serde(rename = "max_session_mode")]
     max_session_mode: Option<String>,
-    /// Whether this agent's owner may choose `resident` and have it kept always on
-    /// (`AgentScaling::offers_resident_to`). `false` where their framework agents are parked when
-    /// idle whatever they chose, so the UI shows the choice unavailable instead of offering one
-    /// that has no effect.
+    /// Whether this server keeps a `resident` agent always on. `false` where every framework
+    /// agent is parked when idle whatever its owner chose (`AgentScaling::honours_resident_policy`),
+    /// so the UI shows the choice unavailable instead of offering one that has no effect.
     #[serde(rename = "resident_available")]
     resident_available: bool,
     /// What runs the agent: `agent`, `mcp_connector`, `acp_coding_agent` or `harness` (a user's own
@@ -1014,7 +1028,7 @@ pub(crate) async fn get_one(
         hitl_enabled: agent.hitl_enabled,
         parking_policy,
         max_session_mode,
-        resident_available: state.agent_scaling.offers_resident_to(agent.owner_id).await,
+        resident_available: state.agent_scaling.honours_resident_policy(),
         workload_kind: agent.workload_kind.clone(),
         harness_id: agent.harness_id.clone(),
         has_coding_skills: super::models::has_coding_skills(&agent.skills),
