@@ -50,10 +50,7 @@ static BUILTIN_RULES: LazyLock<Vec<BuiltinRule>> = LazyLock::new(|| {
         ),
         // Indian mobile numbers: 10 digits starting 6-9, optional +91/91 country code and an
         // optional separator between the code and the number.
-        rule(
-            "pii_phone_number_in",
-            r"\b(?:\+?91[-.\s]?)?[6-9]\d{9}\b",
-        ),
+        rule("pii_phone_number_in", r"\b(?:\+?91[-.\s]?)?[6-9]\d{9}\b"),
         // Aadhaar — India's 12-digit national ID, conventionally printed in groups of 4.
         rule("pii_aadhaar", r"\b\d{4}[-\s]?\d{4}[-\s]?\d{4}\b"),
         // PAN — India's 10-character tax ID: 5 letters, 4 digits, 1 letter, fixed positions.
@@ -122,7 +119,10 @@ pub fn scan_and_apply(
         match action {
             RuleAction::Reject => {
                 rejected.get_or_insert_with(|| {
-                    format!("content guardrail rule '{}' refused this request", rule.name)
+                    format!(
+                        "content guardrail rule '{}' refused this request",
+                        rule.name
+                    )
                 });
             }
             RuleAction::Redact => {
@@ -171,14 +171,22 @@ mod tests {
     fn a_us_phone_number_is_detected() {
         let mut text = "call me at (415) 555-0132".to_string();
         let findings = scan_and_redact(&mut text);
-        assert!(findings.iter().any(|f| f.rule_name == "pii_phone_number_us"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_name == "pii_phone_number_us")
+        );
     }
 
     #[test]
     fn an_indian_phone_number_is_detected() {
         let mut text = "call me at +91 9876543210".to_string();
         let findings = scan_and_redact(&mut text);
-        assert!(findings.iter().any(|f| f.rule_name == "pii_phone_number_in"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_name == "pii_phone_number_in")
+        );
         assert!(!text.contains("9876543210"));
     }
 
@@ -210,14 +218,22 @@ mod tests {
     fn an_openai_shaped_key_is_detected() {
         let mut text = format!("key: sk-{}", "a".repeat(20));
         let findings = scan_and_redact(&mut text);
-        assert!(findings.iter().any(|f| f.rule_name == "secret_openai_api_key"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_name == "secret_openai_api_key")
+        );
     }
 
     #[test]
     fn a_github_token_is_detected() {
         let mut text = format!("token ghp_{}", "a".repeat(36));
         let findings = scan_and_redact(&mut text);
-        assert!(findings.iter().any(|f| f.rule_name == "secret_github_token"));
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.rule_name == "secret_github_token")
+        );
     }
 
     #[test]

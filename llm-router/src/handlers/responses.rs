@@ -457,13 +457,11 @@ async fn translated_attempt(
                         cached_tokens: None,
                         reasoning_tokens: None,
                     });
-                    let mut value =
-                        render_response(chat, &attempt.model, &parsed.tool_kinds).map_err(
-                            |error| {
-                                guard.fail("render", Some(CallFailure::new("parse", None)), &error);
-                                classify_translated_error(ProviderError::Parse(error.to_string()))
-                            },
-                        )?;
+                    let mut value = render_response(chat, &attempt.model, &parsed.tool_kinds)
+                        .map_err(|error| {
+                            guard.fail("render", Some(CallFailure::new("parse", None)), &error);
+                            classify_translated_error(ProviderError::Parse(error.to_string()))
+                        })?;
 
                     // ── content guardrail seam (response, translated path) ───────────────────
                     // Same scan as the native passthrough's `nonstream_response`, over the
@@ -485,7 +483,11 @@ async fn translated_attempt(
                                 %reason,
                                 "content guardrail: response rejected"
                             );
-                            guard.fail("guardrail", Some(CallFailure::new("policy", None)), &reason);
+                            guard.fail(
+                                "guardrail",
+                                Some(CallFailure::new("policy", None)),
+                                &reason,
+                            );
                             return Err(TranslatedAttemptError::Configuration(
                                 GatewayError::BadRequest(reason),
                             ));
@@ -2381,10 +2383,8 @@ mod tests {
     #[tokio::test]
     async fn oversized_sse_event_is_skipped_and_later_completion_is_inspected() {
         let state = Arc::new(Mutex::new(ResponseStreamState::default()));
-        let mut inspector = SseInspector::new(
-            Arc::clone(&state),
-            Arc::new(crate::guardrail::NoGuardrail),
-        );
+        let mut inspector =
+            SseInspector::new(Arc::clone(&state), Arc::new(crate::guardrail::NoGuardrail));
         let oversized = format!("data: {}", "x".repeat(MAX_INSPECTION_BYTES + 1));
         for chunk in oversized.as_bytes().chunks(8191) {
             inspector.push(chunk).await;

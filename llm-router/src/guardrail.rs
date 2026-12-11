@@ -177,7 +177,12 @@ mod tests {
             extra: Default::default(),
         };
         scan_chat_request(&Upper, &mut req).await;
-        let parts = req.messages[0].content.as_ref().unwrap().as_array().unwrap();
+        let parts = req.messages[0]
+            .content
+            .as_ref()
+            .unwrap()
+            .as_array()
+            .unwrap();
         assert_eq!(parts[0]["text"], json!("HELLO"));
         assert_eq!(parts[1]["type"], json!("image_url"));
         assert_eq!(parts[2]["text"], json!("WORLD"));
