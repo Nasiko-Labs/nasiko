@@ -963,7 +963,7 @@ const longCommands = [
   'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --check . --plugin prettier-plugin-tailwindcss',
   'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --check "shared/**/*.{ts,tsx,css,md}"',
   'cd /workspace/nasiko-cloud-rs/ui && git status --short',
-  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "ee/**/*.{ts,tsx}"',
+  'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "apps/**/*.{ts,tsx}"',
   'cd /workspace/nasiko-cloud-rs/ui && /tmp/prettier-check/node_modules/.bin/prettier --list-different "oss/**/*.{ts,tsx}"',
   'cd /workspace/nasiko-cloud-rs/ui && cat .nvmrc',
   'rm -rf /tmp/prettier-check',
