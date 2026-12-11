@@ -26,7 +26,7 @@ struct BuiltinRule {
 /// match costs a placeholder in the text; missing a real one costs a leak. A stricter check can
 /// replace an entry here without touching [`scan_and_redact`].
 ///
-/// Known v1 gap: the credit-card pattern matches only unbroken digit runs (a card number written
+/// Known v1 gap: the payment-card pattern matches only unbroken digit runs (a card number written
 /// with spaces or dashes is not caught). Phone numbers and national ID numbers are covered per
 /// country rather than generically — each is its own rule, named with the country it matches, so
 /// adding another country is one more entry rather than a change to an existing one.
