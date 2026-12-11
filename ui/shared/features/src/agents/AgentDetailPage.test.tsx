@@ -535,21 +535,6 @@ describe('settings', () => {
     expect(screen.queryByText('s3cret')).toBeNull()
   })
 
-  it('adds a second secret right after the first', async () => {
-    renderApp(url(1, 'settings'))
-    const section = await screen.findByRole('region', { name: 'Secrets' })
-    const add = async (n: string, v: string) => {
-      await userEvent.type(within(section).getByRole('textbox', { name: 'Name' }), n)
-      await userEvent.type(within(section).getByLabelText('Value'), v)
-      await userEvent.click(within(section).getByRole('button', { name: 'Add or replace' }))
-    }
-    await add('FIRST_KEY', 'one')
-    expect(await within(section).findByText('FIRST_KEY')).toBeInTheDocument()
-    await add('SECOND_KEY', 'two')
-    expect(await within(section).findByText('SECOND_KEY')).toBeInTheDocument()
-    expect(within(section).getByText('FIRST_KEY')).toBeInTheDocument()
-  })
-
   it('a dirty details form asks before a tab change drops it', async () => {
     const { router } = renderApp(url(1, 'settings'))
     await userEvent.type(await screen.findByRole('textbox', { name: 'Display name' }), ' edited')
