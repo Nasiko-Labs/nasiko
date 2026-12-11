@@ -563,6 +563,24 @@ impl LlmBackend for FallbackBackend {
         }
     }
 
+    async fn embed_with_local_model(
+        &self,
+        identity: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        match self.slot.current() {
+            Some(fallback) if fallback.space(identity).is_some() => {
+                fallback.local_vectors(texts, role).await
+            }
+            _ => {
+                self.inner
+                    .embed_with_local_model(identity, texts, role)
+                    .await
+            }
+        }
+    }
+
     async fn transcribe(
         &self,
         call: &LlmCallContext,
@@ -979,6 +997,36 @@ mod tests {
         assert_eq!(result, Err("provider is down".to_owned()));
         assert_eq!(s.backend.search_identity("m"), "vertex/text-embedding-005");
         assert!(s.local.roles.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_local_model_embeds_for_a_covered_identity_with_the_provider_up() {
+        let s = setup(TINY_SOURCE_IDENTITY, true);
+        let assets = space();
+        let tiny = assets.space_storing(TINY_SOURCE_IDENTITY).unwrap();
+        for identity in [TINY_SOURCE_IDENTITY, tiny.lifted_identity()] {
+            let vectors = s
+                .backend
+                .embed_with_local_model(identity, &texts(), EmbedRole::Item)
+                .await
+                .unwrap();
+            assert_eq!(vectors, vec![local_vector(); 2], "{identity}");
+        }
+        assert_eq!(s.provider.calls.load(Ordering::SeqCst), 0);
+        assert!(
+            s.backend
+                .embed_with_local_model("vertex/text-embedding-005", &texts(), EmbedRole::Item)
+                .await
+                .is_err()
+        );
+        let uninstalled = setup(TINY_SOURCE_IDENTITY, false);
+        assert!(
+            uninstalled
+                .backend
+                .embed_with_local_model(TINY_SOURCE_IDENTITY, &texts(), EmbedRole::Item)
+                .await
+                .is_err()
+        );
     }
 
     async fn two_step(backend: &dyn LlmBackend) -> Result<TwoStepSearchEmbeddings, String> {

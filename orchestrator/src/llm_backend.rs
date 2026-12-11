@@ -226,6 +226,23 @@ pub trait LlmBackend: Send + Sync {
         })
     }
 
+    /// `texts` as vectors for a search in two steps, from one embedding call: a first pass that
+    /// compares them with stored vectors as stored, then a re-rank of its results in the search
+    /// space. Default: the provider's vectors for the first pass, and no re-rank.
+    async fn embed_for_two_step_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<TwoStepSearchEmbeddings, String> {
+        Ok(TwoStepSearchEmbeddings {
+            stored: self.embed(call, model, texts).await?,
+            search: None,
+            local: false,
+        })
+    }
+
     /// `texts` as vectors to store, with the identity to store them under. Default: the
     /// provider's vectors under [`LlmBackend::embedding_identity`].
     async fn embed_for_storage(
@@ -256,6 +273,19 @@ pub trait LlmBackend: Send + Sync {
     /// space of [`Self::search_identity`]. `None` if it can't be used. Default: unchanged.
     fn to_search_space(&self, _identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
         Some(stored)
+    }
+
+    /// `texts` embedded by the local model behind the search space of `identity` (the space
+    /// [`Self::to_search_space`] uses), whether the provider is up or not: as the model makes them,
+    /// in no space. For comparing texts saved by different models. Default: an error, there is no
+    /// local model.
+    async fn embed_with_local_model(
+        &self,
+        _identity: &str,
+        _texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        Err("no local embedding model".into())
     }
 
     /// The lowest best score at which a search for `model` still counts as a match, for a
@@ -348,6 +378,19 @@ pub struct SearchEmbeddings {
     pub vectors: Vec<Vec<f32>>,
     /// The provider was down and a local model made them. They are as comparable as the
     /// provider's, but a little less accurate, so callers don't cache them.
+    pub local: bool,
+}
+
+/// Vectors for a search in two steps, from [`LlmBackend::embed_for_two_step_search`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TwoStepSearchEmbeddings {
+    /// At the stored width, to compare with stored vectors as they are: the first pass.
+    pub stored: Vec<Vec<f32>>,
+    /// In the space of [`LlmBackend::search_identity`], to re-rank the first pass's results once
+    /// [`LlmBackend::to_search_space`] has turned them into it. `None` when there is no separate
+    /// search space: the first pass is the whole search.
+    pub search: Option<Vec<Vec<f32>>>,
+    /// As [`SearchEmbeddings::local`].
     pub local: bool,
 }
 
