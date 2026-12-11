@@ -269,7 +269,7 @@ export function buildLedger(
   }
 }
 
-export { budgetLines, runningShare, tightest, type BudgetLine } from './budgetLines'
+export { budgetLines, runningShare, tightest } from './budgetLines'
 
 /** The CSV's words (from `copy.ledger.csv`, so the export reads like the page). */
 export interface CsvLabels {
