@@ -53,6 +53,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
 
     Config {
         bind: "127.0.0.1:0".into(),
+        bootstrap_token: None,
         shutdown_drain_delay_secs: 0,
         shutdown_grace_secs: 0,
         domain: None,
@@ -235,8 +236,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         cors_allowed_origins: vec![],
         // Bench agents are loopback mock servers.
         agent_allow_private_urls: true,
-        mcp_private_networks: Vec::new(),
-        mcp_extra_ca_bundle: None,
         agent_current_time: true,
         oidc_issuer_url: None,
         oidc_client_id: None,

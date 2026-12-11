@@ -521,11 +521,47 @@ struct InitAdminRequest {
     email: String,
 }
 
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn verify_bootstrap_token(headers: &axum::http::HeaderMap, expected: &str) -> bool {
+    let provided = headers
+        .get("x-bootstrap-token")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+        });
+    match provided {
+        Some(token) => constant_time_eq(token.as_bytes(), expected.as_bytes()),
+        None => false,
+    }
+}
+
 async fn initialize_admin(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
     Json(req): Json<InitAdminRequest>,
 ) -> impl IntoResponse {
+    if let Some(ref expected) = state.config.bootstrap_token
+        && !verify_bootstrap_token(&headers, expected)
+    {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(serde_json::json!({"error": "invalid or missing bootstrap token"})),
+        )
+            .into_response();
+    }
     // Creates the admin user + credentials and returns them (with a recorded token).
     match initialize_admin_inner(
         &state,
@@ -917,7 +953,7 @@ async fn get_user_profile(
 
 #[cfg(test)]
 mod tests {
-    use super::same_origin_handoff_html;
+    use super::{same_origin_handoff_html, verify_bootstrap_token};
 
     /// A `redirect_to` crafted to close the `<script>` element early must not
     /// succeed: the HTML parser runs before the JS one, so HTML-escaping `<`
@@ -942,5 +978,30 @@ mod tests {
         assert!(html.contains("location.replace('/budgets')"));
         assert!(html.contains("content=\"0;url=/budgets\""));
         assert!(html.contains("href=\"/budgets\""));
+    }
+
+    #[test]
+    fn verify_bootstrap_token_accepts_x_bootstrap_token_header() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-bootstrap-token", "secret-123".parse().unwrap());
+        assert!(verify_bootstrap_token(&headers, "secret-123"));
+        assert!(!verify_bootstrap_token(&headers, "wrong"));
+    }
+
+    #[test]
+    fn verify_bootstrap_token_accepts_bearer_header() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer secret-123".parse().unwrap(),
+        );
+        assert!(verify_bootstrap_token(&headers, "secret-123"));
+        assert!(!verify_bootstrap_token(&headers, "wrong"));
+    }
+
+    #[test]
+    fn verify_bootstrap_token_rejects_missing_header() {
+        let headers = axum::http::HeaderMap::new();
+        assert!(!verify_bootstrap_token(&headers, "secret-123"));
     }
 }
