@@ -22,6 +22,15 @@ function run(bin: string, args: string[], env: NodeJS.ProcessEnv = process.env) 
   if (r.error) console.error(`${bin} ${args.join(' ')}: ${r.error.message}`)
   if (r.status !== 0) process.exit(r.status ?? 1)
 }
+// Vite by its own JS entry, run by this Node: no `npx`, no `.cmd` shim in between. On Windows a shim found through
+// PATH can take the working directory for its own folder; the 0.22.2 release's Windows build then looked for
+// ui/../vite/bin/vite.js and stopped. The workspace installs flat (pnpm-workspace.yaml), so the path is fixed.
+const VITE = join(ROOT, 'node_modules', 'vite', 'bin', 'vite.js')
+function vite(args: string[]) {
+  const r = spawnSync(process.execPath, [VITE, ...args], { cwd: ROOT, stdio: 'inherit' })
+  if (r.error) console.error(`vite ${args.join(' ')}: ${r.error.message}`)
+  if (r.status !== 0) process.exit(r.status ?? 1)
+}
 function hasPnpm() {
   return spawnSync('pnpm', ['--version'], { stdio: 'ignore', shell: SHELL }).status === 0
 }
@@ -44,8 +53,7 @@ switch (cmd) {
   case 'dev':
   case 'preview': {
     const [e] = pick('oss')
-    run('npx', [
-      'vite',
+    vite([
       ...(cmd === 'preview' ? ['preview'] : []),
       '--config',
       `${e!.dir}/vite.config.ts`,
@@ -64,8 +72,7 @@ switch (cmd) {
       })
       break
     }
-    for (const e of pick('all'))
-      run('npx', ['vite', 'build', '--config', `${e.dir}/vite.config.ts`, ...extra])
+    for (const e of pick('all')) vite(['build', '--config', `${e.dir}/vite.config.ts`, ...extra])
     break
   case 'typecheck':
     run('npx', [
