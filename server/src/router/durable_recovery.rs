@@ -87,6 +87,9 @@ pub(crate) struct CutReplyRecovery {
     traceparent: String,
     deadline: Instant,
     attempted: bool,
+    /// The conversation and when this relay's request was sent, to find the agent's task in the
+    /// platform's task store when the reply was cut before it named one ([`Self::with_context`]).
+    context: Option<(String, chrono::DateTime<chrono::Utc>)>,
 }
 
 impl CutReplyRecovery {
@@ -104,7 +107,21 @@ impl CutReplyRecovery {
             traceparent,
             deadline,
             attempted: false,
+            context: None,
         }
+    }
+
+    /// Lets a reply cut before it named its task still be recovered: the agent's open task on
+    /// `context_id`, written to the platform's task store since `sent_at`, is taken as the task.
+    /// A pod killed in the first moments of a turn can die before its first event reaches us,
+    /// though it saved the task on receipt.
+    pub(crate) fn with_context(
+        mut self,
+        context_id: &str,
+        sent_at: chrono::DateTime<chrono::Utc>,
+    ) -> Self {
+        self.context = Some((context_id.to_owned(), sent_at));
+        self
     }
 
     /// Whether a recovery was started for this relay.
@@ -133,6 +150,7 @@ impl CutReplyRecovery {
         let candidate = match recoverable_task(self.attempted, self.budget_spent(), last_task) {
             Ok(id) if can_resume(&self.state.db, self.agent_id).await => Ok(id),
             Ok(_) => Err(RecoverySkip::NotResumable),
+            Err(RecoverySkip::NoTask) if cut.is_some() => self.stored_open_task().await,
             Err(skip) => Err(skip),
         };
         let open_task_id = match candidate {
@@ -163,6 +181,29 @@ impl CutReplyRecovery {
         Some(open_task_id)
     }
 
+    /// The task a reply broken before it named one was about ([`Self::with_context`]): the
+    /// agent's newest unfinished task on this conversation in the platform's task store, written
+    /// since the request was sent, for an agent that can resume.
+    async fn stored_open_task(&self) -> Result<String, RecoverySkip> {
+        let Some((context_id, sent_at)) = &self.context else {
+            return Err(RecoverySkip::NoTask);
+        };
+        if !can_resume(&self.state.db, self.agent_id).await {
+            return Err(RecoverySkip::NotResumable);
+        }
+        match stored_open_task(&self.state.db, self.agent_id, context_id, Some(*sent_at)).await {
+            Ok(Some(task_id)) => {
+                tracing::info!(agent_id = %self.agent_id, agent_task_id = %task_id, "the cut reply named no task; recovering the agent's stored open task on this conversation");
+                Ok(task_id)
+            }
+            Ok(None) => Err(RecoverySkip::NoTask),
+            Err(error) => {
+                tracing::warn!(agent_id = %self.agent_id, %error, "could not look up the agent's stored open task");
+                Err(RecoverySkip::NoTask)
+            }
+        }
+    }
+
     /// Waits for the task to settle ([`await_task`]) and returns the frames that replay it, or
     /// `None` when it could not be recovered.
     pub(crate) async fn settled_frames(&self, agent_task_id: &str) -> Option<Vec<Bytes>> {
@@ -182,6 +223,30 @@ impl CutReplyRecovery {
         )
         .await
     }
+}
+
+/// The agent's newest unfinished task on `context_id` in the platform's task store, written since
+/// `since` when given. Stored states are the agent's own spelling: A2A 0.3 (`working`) or 1.0 enum
+/// names. Five seconds before `since` still count, for clock skew between the server and the
+/// database.
+pub(crate) async fn stored_open_task(
+    db: &sqlx::PgPool,
+    agent_id: Uuid,
+    context_id: &str,
+    since: Option<chrono::DateTime<chrono::Utc>>,
+) -> sqlx::Result<Option<String>> {
+    sqlx::query_scalar::<_, String>(
+        "SELECT task_id FROM agent_tasks \
+         WHERE agent_id = $1 AND context_id = $2 AND deleted_at IS NULL \
+           AND ($3::timestamptz IS NULL OR updated_at >= $3 - interval '5 seconds') \
+           AND state IN ('submitted', 'working', 'TASK_STATE_SUBMITTED', 'TASK_STATE_WORKING') \
+         ORDER BY updated_at DESC LIMIT 1",
+    )
+    .bind(agent_id)
+    .bind(context_id)
+    .bind(since)
+    .fetch_optional(db)
+    .await
 }
 
 /// The `agents.status` values that clear on their own, so a poll that meets one keeps waiting: an

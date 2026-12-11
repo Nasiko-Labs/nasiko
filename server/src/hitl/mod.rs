@@ -571,7 +571,8 @@ async fn deliver(state: AppState, row: HitlRequest) {
             crate::telemetry::traceparent_for(&flow_ctx),
             tokio::time::Instant::now()
                 + Duration::from_secs(AGENT_RESUME_REQUEST_TIMEOUT_SECS as u64),
-        );
+        )
+        .with_context(&context_id, chrono::Utc::now());
         let attempt = post_resume(
             &build_req,
             &req_body,

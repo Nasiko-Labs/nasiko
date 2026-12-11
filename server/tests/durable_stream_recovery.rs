@@ -46,6 +46,8 @@ struct StubAgent {
     /// The reply opens with the 1.0 `result.task` frame a2a-sdk sends first, as agents in
     /// production do, before the working status update.
     task_frame_first: Arc<Mutex<bool>>,
+    /// The reply breaks before its first frame, as a pod killed the moment it took the message.
+    no_frames: Arc<Mutex<bool>>,
 }
 
 fn working_frame() -> String {
@@ -103,7 +105,8 @@ async fn answer(
             (!clean_close).then(|| Err(std::io::Error::other("pod died")))
         })
         .filter_map(std::future::ready);
-        let frames = futures::stream::once(async { Ok(bytes::Bytes::from(first)) }).chain(ended);
+        let first = (!*agent.no_frames.lock().unwrap()).then_some(first);
+        let frames = futures::stream::iter(first.map(|f| Ok(bytes::Bytes::from(f)))).chain(ended);
         return axum::response::Response::builder()
             .status(200)
             .header("content-type", "text/event-stream")
@@ -669,5 +672,210 @@ async fn a_reply_that_outlasts_the_turns_time_limit_is_not_recovered() {
     assert!(!body.contains(RECOVERY_NOTICE), "{body}");
     assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
     assert_eq!(flow_status(&server, agent_id).await, "failed");
+    server.cleanup().await;
+}
+
+/// Stores a task of the agent on `context_id` in the platform's task store, as a durable agent
+/// does the moment it takes a message.
+async fn store_task(server: &common::TestServer, agent_id: Uuid, context_id: &str, state: &str) {
+    sqlx::query(
+        "INSERT INTO agent_tasks (agent_id, task_id, context_id, state, body, version, expires_at) \
+         VALUES ($1, $2, $3, $4, '{}', 1, now() + interval '1 day')",
+    )
+    .bind(agent_id)
+    .bind(AGENT_TASK_ID)
+    .bind(context_id)
+    .bind(state)
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+/// A pod killed the moment it took the message breaks its reply before naming the task; the task
+/// it stored on the conversation is recovered instead.
+#[tokio::test]
+#[serial]
+async fn a_reply_cut_before_it_named_a_task_recovers_the_stored_one() {
+    let (server, user, agent_id, stub) = setup(
+        "recover-stored",
+        "durable",
+        vec![Answer::Rpc(completed("the brief"))],
+    )
+    .await;
+    *stub.no_frames.lock().unwrap() = true;
+    let context_id = Uuid::new_v4().to_string();
+    store_task(&server, agent_id, &context_id, "working").await;
+
+    let body = send(&server, &user, "recover-stored", &context_id, agent_id).await;
+
+    assert!(body.contains(RECOVERY_NOTICE), "{body}");
+    assert!(body.contains("the brief"), "{body}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 1);
+    assert_eq!(flow_status(&server, agent_id).await, "completed");
+    server.cleanup().await;
+}
+
+/// With no task named and none stored on the conversation (another conversation's does not
+/// count), there is nothing to recover.
+#[tokio::test]
+#[serial]
+async fn a_reply_cut_before_it_named_a_task_with_none_stored_fails() {
+    let (server, user, agent_id, stub) = setup(
+        "recover-unstored",
+        "durable",
+        vec![Answer::Rpc(completed("not this one"))],
+    )
+    .await;
+    *stub.no_frames.lock().unwrap() = true;
+    store_task(&server, agent_id, "another-conversation", "working").await;
+
+    let body = send(
+        &server,
+        &user,
+        "recover-unstored",
+        &Uuid::new_v4().to_string(),
+        agent_id,
+    )
+    .await;
+
+    assert!(body.contains(CUT_ERROR), "{body}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
+    server.cleanup().await;
+}
+
+/// Seeds a direct chat whose last turn failed: the user's message, then the failed-turn row.
+async fn seed_failed_chat(server: &common::TestServer, user: &str, agent_id: Uuid) -> String {
+    let session_id = Uuid::new_v4().to_string();
+    sqlx::query(
+        "INSERT INTO chat_sessions (session_id, user_id, agent_id, title, session_type) \
+         VALUES ($1, $2::uuid, $3, 'brief', 'direct_chat')",
+    )
+    .bind(&session_id)
+    .bind(user)
+    .bind(agent_id)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_messages (session_id, role, content, timestamp) \
+         VALUES ($1, 'user', 'write the brief', now() - interval '1 minute')",
+    )
+    .bind(&session_id)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_messages (session_id, role, content, metadata) \
+         VALUES ($1, 'assistant', '', $2)",
+    )
+    .bind(&session_id)
+    .bind(json!({"turn_error": {"message": "The connection to the agent was lost.", "source": "agent"}}))
+    .execute(&server.db)
+    .await
+    .unwrap();
+    session_id
+}
+
+fn collect(
+    server: &common::TestServer,
+    user: &str,
+    name: &str,
+    session_id: &str,
+) -> impl std::future::Future<Output = Value> + use<> {
+    let request = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/chat/sessions/{session_id}/collect"))),
+        user,
+        name,
+    );
+    async move {
+        let res = request.send().await.unwrap();
+        assert_eq!(res.status(), 200);
+        res.json().await.unwrap()
+    }
+}
+
+async fn last_reply(server: &common::TestServer, session_id: &str) -> (String, Option<Value>) {
+    sqlx::query_as::<_, (String, Option<sqlx::types::Json<Value>>)>(
+        "SELECT content, metadata FROM chat_messages \
+         WHERE session_id = $1 AND role = 'assistant' ORDER BY timestamp DESC LIMIT 1",
+    )
+    .bind(session_id)
+    .fetch_one(&server.db)
+    .await
+    .map(|(content, metadata)| (content, metadata.map(|m| m.0)))
+    .unwrap()
+}
+
+/// Refresh status on a failed direct-chat turn: the durable agent finished the task after its
+/// restart, and its reply replaces the failure.
+#[tokio::test]
+#[serial]
+async fn collect_writes_a_finished_tasks_reply_over_the_failed_turn() {
+    let (server, user, agent_id, stub) = setup(
+        "collect-ok",
+        "durable",
+        vec![Answer::Rpc(completed("the brief"))],
+    )
+    .await;
+    let session_id = seed_failed_chat(&server, &user, agent_id).await;
+    store_task(&server, agent_id, &session_id, "working").await;
+
+    let answer = collect(&server, &user, "collect-ok", &session_id).await;
+
+    assert_eq!(answer["collected"], true, "{answer}");
+    let (content, metadata) = last_reply(&server, &session_id).await;
+    assert_eq!(content, "the brief");
+    assert!(metadata.is_none_or(|m| m.get("turn_error").is_none()));
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 1);
+    // A second refresh finds no failed turn and asks the agent nothing.
+    let again = collect(&server, &user, "collect-ok", &session_id).await;
+    assert_eq!(again["reason"], "no_failed_turn", "{again}");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 1);
+    server.cleanup().await;
+}
+
+/// An agent that cannot resume is not asked, and the failure stays.
+#[tokio::test]
+#[serial]
+async fn collect_leaves_a_memory_agents_failed_turn_alone() {
+    let (server, user, agent_id, stub) = setup(
+        "collect-memory",
+        "memory",
+        vec![Answer::Rpc(completed("the brief"))],
+    )
+    .await;
+    let session_id = seed_failed_chat(&server, &user, agent_id).await;
+    store_task(&server, agent_id, &session_id, "working").await;
+
+    let answer = collect(&server, &user, "collect-memory", &session_id).await;
+
+    assert_eq!(answer["reason"], "not_resumable", "{answer}");
+    assert_eq!(last_reply(&server, &session_id).await.0, "");
+    assert_eq!(*stub.get_tasks.lock().unwrap(), 0);
+    server.cleanup().await;
+}
+
+/// Someone else's chat is not found.
+#[tokio::test]
+#[serial]
+async fn collect_on_someone_elses_chat_is_not_found() {
+    let (server, user, agent_id, _stub) = setup("collect-owner", "durable", vec![]).await;
+    let session_id = seed_failed_chat(&server, &user, agent_id).await;
+    let other = seed_user(&server, "collect-other").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/chat/sessions/{session_id}/collect"))),
+        &other,
+        "collect-other",
+    )
+    .send()
+    .await
+    .unwrap();
+
+    assert_eq!(res.status(), 404);
     server.cleanup().await;
 }

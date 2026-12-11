@@ -152,7 +152,31 @@ server of its own, so the platform answers `tasks/get`, `tasks/cancel` and `task
 it from the session row (`server/src/sessions/tasks.rs`). A task is a turn; only the live turn and
 the session's most recent finished turn are known, and any other id is `TaskNotFound` (`-32001`).
 
-`GetTask`, `ListTasks`, `CancelTask` are supported by the `a2a-server` framework (via `InMemoryTaskStore`) but not actively called by the orchestrator — it always streams.
+`ListTasks` and `CancelTask` are supported by the `a2a-server` framework (via `InMemoryTaskStore`) but not called by the platform — it always streams. `GetTask` is called only to recover a durable agent's reply, below.
+
+**Recovering a reply cut by a restart.** An agent that keeps its tasks in the platform's task store
+(`state_mode = 'durable'`, set when it registers a task store) and declares the extension
+`urn:nasiko:a2a:resumable-tasks:v1` on its card promises that a replacement process finishes a task
+the previous one was answering, and answers `GetTask` with it. For such an agent the platform:
+
+- **recovers a cut reply.** When the streamed reply ends while its task is still open, by a broken
+  connection or a clean close, the relay polls `GetTask` for that task, re-resolving the agent's
+  address before every poll, and relays the settled task as the turn's reply. A timeout counts as a
+  lost connection unless the turn's own deadline has passed, since a pod that is killed outright is
+  noticed through unanswered TCP keepalives long before then. If the reply was cut before it named
+  a task, the agent's newest unfinished task on the conversation, stored since the request was sent,
+  is used. The flow stays `running` while the relay waits, so the resumed agent's model and MCP
+  calls are accepted. Recovery waits at most 3 minutes, never past the turn's own deadline. It
+  applies to direct chat (`server/src/router/durable_recovery.rs`), the answer to a question
+  (`server/src/hitl/mod.rs`), routed turns (`server/src/router/routed_recovery.rs`) and MAF steps
+  (`hitl/src/task_recovery.rs`).
+- **waits out a restart** (being durable is enough for this one). A message for the agent while its workload is coming back (not running
+  yet, or no address) is held until it is back, for up to `AGENT_STARTUP_BUDGET_SECS`, rather than
+  refused with `503`. A message whose connection could not be opened, to the address of a pod that
+  was just killed, is sent again once the agent is back (`server/src/agent_resolver.rs`, `resolve_through_restart`).
+- **collects a reply after the turn failed.** `POST /api/chat/sessions/{id}/collect`, which the
+  chat's "Refresh status" calls, asks the agent for its open task on the conversation and writes the
+  settled reply over the direct chat's failed turn (`server/src/chat/collect.rs`).
 
 ---
 

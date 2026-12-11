@@ -144,6 +144,40 @@ describe('turn outcomes', () => {
     )
   })
 
+  it('Refresh status on a failed turn asks the agent; once the reply is collected, a new message needs no warning', async () => {
+    let collects = 0
+    server.use(
+      http.post('/api/chat/sessions/:id/collect', () => {
+        collects++
+        return HttpResponse.json({ collected: true, state: 'completed' })
+      }),
+    )
+    configureChatMock({ scenario: 'failed' })
+    const saved = failureSaved()
+    await sendInDone('do it')
+    await saved
+    // Re-query inside waitFor: the turn remounts when history refetches, replacing the node.
+    await waitFor(() => {
+      fireEvent.click(
+        within(screen.getByTestId('error-notice')).getByRole('button', { name: 'Refresh status' }),
+      )
+      expect(collects).toBeGreaterThan(0)
+    })
+    let dispatched = 0
+    server.events.on('request:start', ({ request }) => {
+      if (request.url.endsWith('/api/orchestrator/a2a')) dispatched++
+    })
+    try {
+      await userEvent.type(screen.getByLabelText(/^Message /), 'next{Enter}')
+      await waitFor(() => expect(dispatched).toBe(1))
+      expect(
+        screen.queryByRole('alertdialog', { name: 'Your last message may still be running.' }),
+      ).toBeNull()
+    } finally {
+      server.events.removeAllListeners()
+    }
+  })
+
   /** Resolves once the failed turn's own save (the one carrying `error`) reaches the server. */
   function failureSaved(): Promise<void> {
     return new Promise((resolve) => {

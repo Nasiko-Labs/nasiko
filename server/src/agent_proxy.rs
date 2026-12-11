@@ -10,7 +10,9 @@ use nasiko_flow::{FlowContext, TRACEPARENT_HEADER};
 use nasiko_orchestrator::{ContextTiers, context_selection};
 use uuid::Uuid;
 
-use crate::agent_resolver::{Caller, ResolvedTarget, ensure_routable, load_agent, resolve_loaded};
+use crate::agent_resolver::{
+    Caller, ResolvedTarget, ensure_routable, load_agent, resolve_through_restart,
+};
 use crate::agent_wake::AgentWake;
 use crate::auth::Claims;
 use crate::sessions::admission::refuse_turn;
@@ -269,7 +271,7 @@ pub async fn agent_proxy(
         let caller = Caller {
             flow_id: Some(flow_ctx.flow_id.clone()),
         };
-        let resolved = match resolve_loaded(&state, &agent, &caller).await {
+        let resolved = match resolve_through_restart(&state, &agent, &caller).await {
             Ok(resolved) => resolved,
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "agent proxy: target resolution failed");

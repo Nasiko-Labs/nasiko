@@ -30,7 +30,7 @@ use nasiko_llm_router::attachments::{
 };
 
 use crate::acl::CpCallGuard;
-use crate::agent_resolver::{Caller, resolve_loaded};
+use crate::agent_resolver::{Caller, resolve_through_restart};
 use crate::agent_wake::AgentWake;
 use crate::auth::Claims;
 use crate::chat::turn_artifacts::Attachable;
@@ -1885,15 +1885,7 @@ async fn agent_stream(
     let caller = Caller {
         flow_id: Some(flow_id.clone()),
     };
-    let target = match resolve_loaded(state, &agent.route, &caller).await {
-        Ok(resolved) => resolved.into_forward_target().ok_or_else(|| {
-            A2aDispatchError::Internal(format!(
-                "agent '{}' is a harness agent and has no endpoint to forward to",
-                agent.name
-            ))
-        })?,
-        Err(e) => return Err(A2aDispatchError::Resolve(e)),
-    };
+    let mut target = dispatch_target(state, &agent.route, &caller).await?;
 
     if let Some(report) = &context_report {
         crate::telemetry::record_context_report(
@@ -2025,7 +2017,7 @@ async fn agent_stream(
     // No per-request MCP credential: the agent authenticates to /api/mcp with
     // its own deploy-time MCP_GATEWAY_TOKEN; the forwarded traceparent + the
     // flow_participants record written above carry the user binding.
-    let build_agent_req = || {
+    let build_agent_req = |target: &nasiko_runtime::ForwardTarget| {
         let mut req = state
             .agent_client
             .post(&target.url)
@@ -2053,11 +2045,35 @@ async fn agent_stream(
         .genai_metrics
         .begin_agent_request(&agent.id.to_string());
 
-    let response = build_agent_req()
-        .json(&req_body)
-        .send()
-        .await
-        .map_err(|e| A2aDispatchError::Internal(format!("agent request failed: {e}")))?;
+    // What a cut reply's recovery looks for in the task store when the reply named no task.
+    let sent_at = chrono::Utc::now();
+    let response = match build_agent_req(&target).json(&req_body).send().await {
+        Ok(response) => response,
+        // A connection that never opened delivered nothing, so sending again is safe. A durable
+        // agent's pod killed a moment ago can still be the address resolved above: wait for its
+        // replacement and send there, once.
+        Err(e)
+            if e.is_connect()
+                && crate::agent_resolver::keeps_tasks_durably(state, agent.id).await =>
+        {
+            tracing::info!(agent_id = %agent.id, error = %e, "a2a dispatch: could not connect to a durable agent; resending once it is back");
+            crate::agent_resolver::wait_until_answering(state, agent.id).await;
+            let current = crate::agent_resolver::load_agent(state, agent.id)
+                .await
+                .map_err(A2aDispatchError::Resolve)?;
+            target = dispatch_target(state, &current, &caller).await?;
+            build_agent_req(&target)
+                .json(&req_body)
+                .send()
+                .await
+                .map_err(|e| A2aDispatchError::Internal(format!("agent request failed: {e}")))?
+        }
+        Err(e) => {
+            return Err(A2aDispatchError::Internal(format!(
+                "agent request failed: {e}"
+            )));
+        }
+    };
 
     if !response.status().is_success() {
         let status = response.status();
@@ -2118,7 +2134,8 @@ async fn agent_stream(
             tokio::time::Instant::from_std(
                 agent_start + std::time::Duration::from_secs(call_timeout_secs),
             ),
-        );
+        )
+        .with_context(&context_id, sent_at);
         let spend_gate = state.spend_gate.clone();
         let flow_id_cleanup = flow_id;
         // Dropping the generator (client disconnect) skips the code after the relay loop, which
@@ -2412,7 +2429,7 @@ async fn agent_stream(
             append_attachment_note(&mut retry_body, attachment_note.as_deref());
             append_org_policy_part(&mut retry_body, org_context);
             append_current_time_part(&mut retry_body, state.agent_clock());
-            let retry = build_agent_req()
+            let retry = build_agent_req(&target)
                 .json(&retry_body)
                 .send()
                 .await
@@ -3643,6 +3660,25 @@ async fn ensure_coding_chat_session(
 /// Not a real address: the prefix of the endpoint a routed turn's candidate carries until its leg is
 /// resolved by id in `CpCallGuard::before_call`.
 const LEG_RESOLVED_ENDPOINT_PREFIX: &str = "nasiko-leg://";
+
+/// Where a direct dispatch to `agent` is sent, waiting out a durable agent's restart
+/// ([`resolve_through_restart`]).
+async fn dispatch_target(
+    state: &AppState,
+    agent: &crate::agent_resolver::AgentRow,
+    caller: &Caller,
+) -> Result<nasiko_runtime::ForwardTarget, A2aDispatchError> {
+    resolve_through_restart(state, agent, caller)
+        .await
+        .map_err(A2aDispatchError::Resolve)?
+        .into_forward_target()
+        .ok_or_else(|| {
+            A2aDispatchError::Internal(format!(
+                "agent '{}' is a harness agent and has no endpoint to forward to",
+                agent.name
+            ))
+        })
+}
 
 /// Why a turn failed when a resumable agent closed its reply mid-task and the task could not be
 /// recovered.
