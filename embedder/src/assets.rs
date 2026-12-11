@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::local::LocalModelSettings;
 use crate::manifest::{
-    Manifest, ManifestEntry, POOLING_CLS, Quantization, ROLE_LOCAL_MODEL, ROLE_LOCAL_TOKENIZER,
-    ROLE_ROTATION_PREFIX, ROLE_SHRINK_PREFIX,
+    LOCAL_IDENTITY_PREFIX, Manifest, ManifestEntry, POOLING_CLS, Quantization, ROLE_LOCAL_MODEL,
+    ROLE_LOCAL_TOKENIZER, ROLE_ROTATION_PREFIX, ROLE_SHRINK_PREFIX,
 };
 use crate::matrix::{INT4_GROUP, Matrix, decode_f32, decode_int4};
 use crate::space::{ProviderSpace, SpaceError, SpaceParts};
@@ -72,12 +72,13 @@ impl EmbeddingAssets {
         let local_model = single_role(&manifest, ROLE_LOCAL_MODEL)?;
         let local_tokenizer = single_role(&manifest, ROLE_LOCAL_TOKENIZER)?;
         let local_model_settings = local_model_settings(local_model)?;
+        let local_identity = local_identity(local_model)?;
         check_rotations_have_a_shrink(&manifest)?;
         let spaces = manifest
             .files
             .iter()
             .filter(|entry| entry.role.starts_with(ROLE_SHRINK_PREFIX))
-            .map(|shrink| build_space(&manifest, &files, shrink, &local_model.sha256))
+            .map(|shrink| build_space(&manifest, &files, shrink, local_model, local_identity))
             .collect::<Result<Vec<_>, _>>()?;
         check_unique_sources(&spaces)?;
         if let Some(space) = spaces
@@ -146,6 +147,17 @@ fn local_model_settings(entry: &ManifestEntry) -> Result<LocalModelSettings, Ass
             .filter(|dim| *dim > 0)
             .ok_or_else(|| format_error(entry, "has no dim"))?,
     })
+}
+
+/// The local model's `local/<name>` identity. The prefix keeps a lifted row's name apart from
+/// every provider's.
+fn local_identity(entry: &ManifestEntry) -> Result<&str, AssetError> {
+    entry
+        .identity
+        .as_deref()
+        .filter(|identity| identity.len() > LOCAL_IDENTITY_PREFIX.len())
+        .filter(|identity| identity.starts_with(LOCAL_IDENTITY_PREFIX))
+        .ok_or_else(|| format_error(entry, "has no identity of the form local/<name>"))
 }
 
 fn verified_files<'a>(
@@ -223,17 +235,19 @@ fn build_space(
     manifest: &Manifest,
     files: &HashMap<String, &'static [u8]>,
     shrink_entry: &ManifestEntry,
-    local_model_sha256: &str,
+    local_model: &ManifestEntry,
+    local_identity: &str,
 ) -> Result<ProviderSpace, AssetError> {
     let source_identity = shrink_entry
         .source_identity
         .clone()
         .ok_or_else(|| format_error(shrink_entry, "has no source_identity"))?;
     let shrink = decode_shrink(shrink_entry, files[&shrink_entry.name])?;
-    let rotation_entry = rotation_fitted_on(manifest, shrink_entry, local_model_sha256)?;
+    let rotation_entry = rotation_fitted_on(manifest, shrink_entry, &local_model.sha256)?;
     let rotation = decode_rotation(rotation_entry, files[&rotation_entry.name], shrink.rows)?;
     let parts = SpaceParts {
         source_identity,
+        local_identity: local_identity.to_owned(),
         shrink,
         shrink_sha256: shrink_entry.sha256.clone(),
         rotation,
@@ -394,6 +408,11 @@ mod tests {
         );
         assert!(assets.space_storing(space.lifted_identity()).is_some());
         assert!(
+            space
+                .lifted_identity()
+                .starts_with("local/tiny+lift-into:openai/text-embedding-3-small:")
+        );
+        assert!(
             assets
                 .space_storing("gemini/gemini-embedding-001")
                 .is_none()
@@ -425,6 +444,22 @@ mod tests {
         let mut no_prefix = Sample::new();
         no_prefix.entry("model.onnx")["query_prefix"] = Value::Null;
         assert!(matches!(no_prefix.load(), Err(AssetError::Format { .. })));
+    }
+
+    #[test]
+    fn a_local_model_without_a_local_identity_is_refused() {
+        for identity in [
+            Value::Null,
+            json!("local/"),
+            json!("openai/text-embedding-3-small"),
+        ] {
+            let mut sample = Sample::new();
+            sample.entry("model.onnx")["identity"] = identity.clone();
+            assert!(
+                matches!(sample.load(), Err(AssetError::Format { name, .. }) if name == "model.onnx"),
+                "{identity}"
+            );
+        }
     }
 
     #[test]

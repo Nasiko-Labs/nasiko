@@ -328,7 +328,7 @@ async fn an_item_saved_during_an_outage_is_stored_under_the_lifted_identity() {
     let world = world(OPENAI);
     world.set_down(true);
     let lifted = world.routed.backend.stored_identities(MODEL)[1].clone();
-    assert!(lifted.starts_with("openai/text-embedding-3-small+lift:"));
+    assert!(lifted.starts_with("local/tiny+lift-into:openai/text-embedding-3-small:"));
     let stored = world
         .routed
         .backend
