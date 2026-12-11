@@ -565,22 +565,8 @@ impl nasiko_server::agent_wake::AgentWake for RowWake {
 /// A running test server bound to a random port, backed by an isolated DB.
 /// Call `cleanup().await` at the end of each test to drop the test database.
 #[allow(dead_code)]
-/// What a test may put in place of the server's own parts; `None` keeps the server's.
-#[derive(Default)]
-struct Overrides {
-    oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
-    agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
-    spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
-    entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
-    /// A GitHub service only the request handlers use (the build worker's state was taken at
-    /// construction).
-    github: Option<Arc<nasiko_github::GitHubService>>,
-}
-
 pub struct TestServer {
     pub base_url: String,
-    /// Not every test file sends requests through it (some drive the state directly).
-    #[allow(dead_code)]
     pub client: reqwest::Client,
     /// Direct pool access for tests that need to seed or verify DB state.
     #[allow(dead_code)]
@@ -622,6 +608,19 @@ fn minimal_pool_opts() -> PgPoolOptions {
         .min_connections(0)
         .idle_timeout(std::time::Duration::from_secs(1))
         .acquire_timeout(std::time::Duration::from_secs(30))
+}
+
+/// What a test may put in place of the app's defaults; `None` keeps the default.
+#[derive(Default)]
+struct Overrides {
+    oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
+    agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
+    spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
+    entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
+    egress: Option<nasiko_mcp_gateway::egress::EgressPolicy>,
+    /// A GitHub service only the request handlers use (the build worker's state was taken at
+    /// construction).
+    github: Option<Arc<nasiko_github::GitHubService>>,
 }
 
 impl TestServer {
@@ -756,6 +755,27 @@ impl TestServer {
             fake_runtime,
             Overrides {
                 entitlements: Some(entitlements),
+                ..Overrides::default()
+            },
+        )
+        .await
+    }
+
+    /// Same as [`start_with`](Self::start_with), with the MCP gateway's egress policy replaced:
+    /// for `tests/mcp_private_networks.rs`, whose "private network" MCP servers run on loopback
+    /// (`EgressPolicy::opening_loopback_for_tests`).
+    #[allow(dead_code)]
+    pub async fn start_with_egress(
+        policy: nasiko_mcp_gateway::egress::EgressPolicy,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |config, _| configure(config),
+            fake_runtime.clone(),
+            fake_runtime,
+            Overrides {
+                egress: Some(policy),
                 ..Overrides::default()
             },
         )
@@ -897,6 +917,7 @@ impl TestServer {
             agent_wake,
             spend_gate,
             entitlements,
+            egress,
             github,
         } = overrides;
         let pg_admin = pg_admin_url();
@@ -978,6 +999,9 @@ impl TestServer {
         if let Some(entitlements) = entitlements {
             state.mcp.entitlements = entitlements;
         }
+        if let Some(policy) = egress {
+            state.mcp = state.mcp.clone().with_egress(policy);
+        }
         // Only the request handlers see it: the build worker's state was taken at construction.
         if let Some(github) = github {
             state.github_svc = Some(github);
@@ -1052,6 +1076,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
 
     Config {
         bind: "127.0.0.1:0".into(),
+        bootstrap_token: None,
         shutdown_drain_delay_secs: 0,
         shutdown_grace_secs: 0,
         domain: None,
@@ -1197,6 +1222,8 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,
+        mcp_private_networks: Vec::new(),
+        mcp_extra_ca_bundle: None,
         agent_current_time: true,
         xray_enabled: true,
         oidc_issuer_url: None,
@@ -1259,6 +1286,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
+        builtin_mcp_catalog: false,
         mcp_tool_search_mode: "".to_string(),
         mcp_tool_search_tool_limit: 0,
         app_base_url: "".to_string(),

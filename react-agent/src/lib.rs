@@ -22,7 +22,7 @@ pub use guard::{BeforeCallFuture, CallGuard};
 pub use policy::{DelegationPolicy, ToolSchemaExtra};
 pub use prompt::prefixed;
 pub use react_loop::{
-    ApiKeySource, OrchestrationResult, Orchestrator, OrchestratorConfig, PriorTurn, TurnTrace,
+    ApiKeySource, OrchestrationResult, Orchestrator, OrchestratorConfig, TurnTrace,
 };
 pub use recovery::{CutReplyRecoverer, RECOVERY_NOTICE, RecoverableCall, RecoveryFuture};
 pub use registry::{AgentInfo, AgentRegistry, AgentSkill, RegistrySource};

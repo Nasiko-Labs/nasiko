@@ -389,8 +389,6 @@ pub async fn a2a_dispatch_handler(
             &state,
             OrchestratorTurn {
                 query: &query,
-                prior_turns: prior_turns(&history.messages_before(&text)),
-                request: &text,
                 raw_text: &text,
                 task_id: &task_id,
                 context_id: &context_id,
@@ -504,17 +502,8 @@ pub(crate) const INTERNAL_TRANSCRIPT_ROLE: &str = "system";
 /// `pub(crate)` (not module-private): also constructed by `crate::hitl`'s resume dispatcher to
 /// trigger a fresh orchestrator turn after a paused sub-agent call resumes (Step 7).
 pub(crate) struct OrchestratorTurn<'a> {
-    /// History + `raw_text` as one text (`SessionHistory::with_current_query`). Ranks the
-    /// preamble's per-agent and per-user context, titles the flow and is the span's input. The
-    /// orchestrator's model is sent `prior_turns` and `request` instead.
+    /// The prompt actually sent downstream: history + `raw_text`.
     pub(crate) query: &'a str,
-    /// The chat's earlier turns, sent to the orchestrator's model as separate messages ahead of
-    /// `request`. Sending them as `user:`/`assistant:` lines inside one message made many models
-    /// act on the previous, already answered question (NAS-1855).
-    pub(crate) prior_turns: Vec<nasiko_react_agent::PriorTurn>,
-    /// The current request, as the orchestrator's model gets it after `prior_turns`. Equal to
-    /// `query` when `prior_turns` is empty.
-    pub(crate) request: &'a str,
     /// What the caller typed, before history enrichment — this is what gets
     /// persisted, so the next turn doesn't nest an already-glued blob.
     pub(crate) raw_text: &'a str,
@@ -576,8 +565,6 @@ pub(crate) async fn orchestrator_stream(
 ) -> Result<Response, A2aDispatchError> {
     let OrchestratorTurn {
         query,
-        prior_turns,
-        request,
         raw_text,
         task_id,
         context_id,
@@ -932,7 +919,7 @@ pub(crate) async fn orchestrator_stream(
             traceparent.clone(),
         ),
     ));
-    let routed_query = with_attachment_list(request, &file_parts, &attached_files);
+    let routed_query = with_attachment_list(query, &file_parts, &attached_files);
 
     // Flow origin: this flow_id is registered in `flows` and IS the trace id inside the
     // traceparent forwarded downstream. The gateway maps an agent's forwarded trace id
@@ -1040,7 +1027,6 @@ pub(crate) async fn orchestrator_stream(
     let mut orchestrator = Orchestrator::new(config, RegistrySource::Static(agents))
         .with_a2a_client(a2a_client)
         .with_guard(guard)
-        .with_prior_turns(prior_turns)
         .with_extra_tools(extra_tools);
     orchestrator
         .init()
@@ -2779,8 +2765,6 @@ pub async fn a2a_upload_handler(
         &state,
         OrchestratorTurn {
             query: &query,
-            prior_turns: Vec::new(),
-            request: &query,
             raw_text: &query,
             task_id: &task_id,
             context_id: &context_id,
@@ -3212,32 +3196,6 @@ fn attachment_note(
         })
         .collect();
     Some(lines.join("\n"))
-}
-
-/// The chat's earlier messages as the orchestrator's model gets them, one message each.
-///
-/// Only `user` rows go as user messages. Anything else (`assistant`, and the `system` rows a HITL
-/// resume stores for platform-written continuations) goes as an assistant message: it is a record
-/// of work already done, not a request for the model to act on.
-///
-/// Blank rows (a reply that failed before any text, say) are left out. In the one-text form they
-/// were a harmless empty line; as a message of their own, some providers reject the request over
-/// an empty text block.
-///
-/// The roles are passed on as stored, so they may not alternate. `Orchestrator::with_prior_turns`
-/// makes them alternate before any model call.
-fn prior_turns(
-    messages: &[nasiko_orchestrator::session_history::LlmMessage],
-) -> Vec<nasiko_react_agent::PriorTurn> {
-    use nasiko_react_agent::PriorTurn;
-    messages
-        .iter()
-        .filter(|m| !m.content.trim().is_empty())
-        .map(|m| match m.role.as_str() {
-            "user" => PriorTurn::User(m.content.clone()),
-            _ => PriorTurn::Assistant(m.content.clone()),
-        })
-        .collect()
 }
 
 fn with_attachment_list<'q>(
@@ -4570,52 +4528,6 @@ mod org_policy_part_tests {
         assert!(
             !org_text.contains("Current message:"),
             "the appended part must not carry the marker: {org_text:?}"
-        );
-    }
-}
-
-#[cfg(test)]
-mod prior_turns_tests {
-    use super::*;
-    use nasiko_orchestrator::session_history::LlmMessage;
-    use nasiko_react_agent::PriorTurn;
-
-    fn message(role: &str, content: &str) -> LlmMessage {
-        LlmMessage {
-            role: role.into(),
-            content: content.into(),
-        }
-    }
-
-    #[test]
-    fn only_user_rows_become_user_messages() {
-        let turns = prior_turns(&[
-            message("user", "q1"),
-            message("assistant", "a1"),
-            message(INTERNAL_TRANSCRIPT_ROLE, "The archive agent replied: done"),
-        ]);
-        assert_eq!(
-            turns,
-            [
-                PriorTurn::User("q1".into()),
-                PriorTurn::Assistant("a1".into()),
-                PriorTurn::Assistant("The archive agent replied: done".into()),
-            ]
-        );
-    }
-
-    /// The two questions are left in a row here: the orchestrator makes the history alternate
-    /// (`alternating` in `react_loop.rs`).
-    #[test]
-    fn blank_rows_are_left_out() {
-        let turns = prior_turns(&[
-            message("user", "q1"),
-            message("assistant", " \n"),
-            message("user", "q2"),
-        ]);
-        assert_eq!(
-            turns,
-            [PriorTurn::User("q1".into()), PriorTurn::User("q2".into())]
         );
     }
 }
