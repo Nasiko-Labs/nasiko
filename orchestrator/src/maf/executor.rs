@@ -1754,6 +1754,10 @@ async fn finish_step(
     step_results[i].status = "success".to_string();
     step_results[i].prompt = actual_prompt;
     step_results[i].extracted_info = Some(extracted);
+    step_results[i].ext.insert(
+        "raw_response".to_string(),
+        serde_json::Value::String(raw_response.clone()),
+    );
     step_results[i].tokens_used = step_tokens;
     // The agent-usage fields (input/output/cache/model/cost) stay at their
     // zero defaults in the stored row — they are served by the usage API,
@@ -2354,6 +2358,9 @@ async fn generate_step_prompt(
                   actual data from the context.\n\
                   - Ensure the resulting prompt is clear and directly tells the agent what to do, \
                   leveraging the history of the flow.\n\n\
+                  - For sequential transformations, use the latest completed step's raw response \
+                  when the template calls for that step's output. Preserve the source text without \
+                  paraphrasing or regenerating it.\n\n\
                   Output the result in the specified structured format.";
 
     // One-shot uses the verbose context format that build_context produces.
@@ -3202,27 +3209,44 @@ fn extract_text(json: &serde_json::Value) -> String {
 /// Prompt Template: <template>
 /// User Prompt Sent: <actual_prompt>
 /// Goal of Extraction: <to_extract>
+/// Raw Agent Response: <raw_response> (most recent completed step, when available)
 /// Actual Extracted Information: <extracted_info>
 /// ```
 pub fn build_context(step_results: &[StepResult]) -> String {
+    let latest_completed = step_results.iter().rposition(|step| step.status == "success");
     step_results
         .iter()
-        .filter_map(|s| {
-            s.extracted_info.as_deref().map(|info| {
-                format!(
-                    "--- Step {} ({}) ---\n\
-                     Prompt Template: {}\n\
-                     User Prompt Sent: {}\n\
-                     Goal of Extraction: {}\n\
-                     Actual Extracted Information: {}",
-                    s.step_index + 1,
-                    s.agent_name,
-                    s.prompt_template,
-                    s.prompt,
-                    s.to_extract,
-                    info,
-                )
-            })
+        .enumerate()
+        .filter_map(|(index, step)| {
+            let extracted = step.extracted_info.as_deref();
+            let raw = if Some(index) == latest_completed {
+                step.ext
+                    .get("raw_response")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|value| !value.is_empty())
+            } else {
+                None
+            };
+            if extracted.is_none() && raw.is_none() {
+                return None;
+            }
+            let raw_line = raw
+                .map(|value| format!("Raw Agent Response: {value}\n"))
+                .unwrap_or_default();
+            Some(format!(
+                "--- Step {} ({}) ---\n\
+                 Prompt Template: {}\n\
+                 User Prompt Sent: {}\n\
+                 Goal of Extraction: {}\n\
+                 {}Actual Extracted Information: {}",
+                step.step_index + 1,
+                step.agent_name,
+                step.prompt_template,
+                step.prompt,
+                step.to_extract,
+                raw_line,
+                extracted.unwrap_or_default(),
+            ))
         })
         .collect::<Vec<_>>()
         .join("\n\n")
@@ -3355,6 +3379,21 @@ mod resume_tests {
             tokens_used: 100,
             ..pending_result(step)
         }
+    }
+
+    #[test]
+    fn context_preserves_the_latest_raw_output_without_reusing_older_raw_outputs() {
+        let mut first = succeeded(&step(0));
+        first.ext.insert("raw_response".into(), serde_json::json!("old raw"));
+        let mut latest = succeeded(&step(1));
+        latest.ext.insert("raw_response".into(), serde_json::json!("exact latest output"));
+        let pending = pending_result(&step(2));
+
+        let context = build_context(&[first, latest, pending]);
+        assert!(context.contains("Raw Agent Response: exact latest output"));
+        assert!(context.contains("Actual Extracted Information: output 0"));
+        assert!(context.contains("Actual Extracted Information: output 1"));
+        assert!(!context.contains("old raw"));
     }
 
     fn failed(step: &MafStep) -> StepResult {
