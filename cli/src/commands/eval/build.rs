@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::lang::{self, RepoFiles, go, python};
+use nasiko_evals::lang::{self, RepoFiles, go, node, python};
 use nasiko_evals::spec::{
     self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec, Language,
 };
@@ -21,8 +21,9 @@ use super::store::Store;
 /// `nasiko eval spec detect`: proposes and saves the build/test spec of a repo.
 pub fn spec_detect(store: &Store, repo_dir: &Path) -> Result<EnvSpec> {
     let repo = Repo::open(repo_dir)?;
-    let mut spec = detect_spec(&repo)?
-        .context("only Cargo (Rust), Go module, Python and C repositories are supported so far")?;
+    let mut spec = detect_spec(&repo)?.context(
+        "only Cargo (Rust), Go module, Python, C and Node.js repositories are supported so far",
+    )?;
     spec.local_path = Some(repo.root().to_string_lossy().into_owned());
     store.save_spec(&repo.slug(), &spec)?;
     Ok(spec)
@@ -192,6 +193,11 @@ fn test_scope(repo: &Repo, spec: &EnvSpec, task: &TaskInstance) -> Result<Vec<St
         Language::Go => {
             return go::test_scope(&task.patch, &task.test_patch)?
                 .context("no Go package owns the task's files, so it has no tests to run");
+        }
+        Language::Node => {
+            return node::test_scope(spec, &task.test_patch)?.context(
+                "the task's tests change no runnable Node.js test file, so it has none to run",
+            );
         }
         Language::Rust => {}
     }
@@ -457,5 +463,95 @@ mod tests {
     #[test]
     fn names_are_safe_for_docker() {
         assert_eq!(sanitize("repo__a1/b c"), "repo__a1-b-c");
+    }
+
+    #[test]
+    fn gate_reads_node_tap_tasks_and_spec_detect_handles_nvmrc_fallback() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let store = Store::new(EvalLayout::new(dir.path()));
+        let fake = FakeContainers::default();
+        let pass_old = "TAP version 13\nok 1 - old works\n1..1\n";
+        let fail_new = "TAP version 13\nok 1 - old works\nnot ok 2 - new fails\n1..2\n";
+        let pass_all = "TAP version 13\nok 1 - old works\nok 2 - new fails\n1..2\n";
+        *fake.outcomes.lock().expect("lock") = vec![
+            outcome(0, pass_old),
+            outcome(1, fail_new),
+            outcome(0, pass_all),
+        ];
+        let spec = node::propose(
+            "o/node",
+            &["package.json".into(), "tsconfig.json".into()],
+            &node::NodeProjectMetadata {
+                package_json: Some(r#"{"name":"app","scripts":{"test":"node --test"}}"#),
+                tsconfig_json: Some(r#"{"compilerOptions":{"strict":true}}"#),
+                ..Default::default()
+            },
+        )
+        .expect("node ts");
+        let mut task: TaskInstance =
+            serde_json::from_str(include_str!("testdata/task.json")).expect("task");
+        task.eval_script = spec::eval_script(&spec, &["test/app.test.ts".into()]);
+        task.log_parser = spec.log_parser.swebench_name().to_string();
+        let ctx = GateCtx {
+            store: &store,
+            containers: &fake,
+            task: &task,
+            spec: &spec,
+            limits: test_limits(&spec, 2048),
+        };
+        let run = |s, n| ctx.run(s, n).expect("runs");
+        let runs = GateRuns {
+            pristine: run(Setup::Pristine, 1),
+            before: vec![run(Setup::Before, 1)],
+            after: vec![run(Setup::After, 1)],
+        };
+        let GateVerdict::Reproducible(lists) = gate::judge(&runs) else {
+            panic!("reproducible");
+        };
+        assert_eq!(lists.fail_to_pass, vec!["new fails"]);
+        assert_eq!(lists.pass_to_pass, vec!["old works"]);
+
+        // `.node-version` empty/whitespace falls back to `.nvmrc`; non-empty wins.
+        let init_repo = |name: &str, node_ver: Option<&str>, nvmrc: Option<&str>| {
+            let r = dir.path().join(name);
+            fs::create_dir_all(&r).expect("mkdir");
+            fs::write(
+                r.join("package.json"),
+                r#"{"name":"ver-ts","scripts":{"test":"node --test"}}"#,
+            )
+            .expect("pkg");
+            fs::write(
+                r.join("tsconfig.json"),
+                r#"{"compilerOptions":{"strict":true}}"#,
+            )
+            .expect("tsconfig");
+            if let Some(v) = node_ver {
+                fs::write(r.join(".node-version"), v).expect(".node-version");
+            }
+            if let Some(v) = nvmrc {
+                fs::write(r.join(".nvmrc"), v).expect(".nvmrc");
+            }
+            for args in [
+                vec!["init", "-q"],
+                vec!["add", "-A"],
+                vec!["commit", "-qm", "init"],
+            ] {
+                let ok = std::process::Command::new("git")
+                    .current_dir(&r)
+                    .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success();
+                assert!(ok);
+            }
+            r
+        };
+        let blank_falls_back = init_repo("blank-nvmrc", Some("  \n"), Some("v20.11.0\n"));
+        assert!(spec_detect(&store, &blank_falls_back).is_err());
+
+        let non_empty_wins = init_repo("node-version-wins", Some("22\n"), Some("18\n"));
+        let detected = spec_detect(&store, &non_empty_wins).expect("detects");
+        assert_eq!(detected.language, Language::Node);
     }
 }

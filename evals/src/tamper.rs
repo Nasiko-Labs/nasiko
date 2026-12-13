@@ -166,7 +166,41 @@ fn setup_reason(file: &FileDiff) -> Option<&'static str> {
     {
         return Some("declares or re-points C tests");
     }
+    if paths(file).any(|p| p.split('/').any(|seg| seg == "node_modules")) {
+        return Some("changes node_modules");
+    }
+    if path.rsplit('/').next() == Some("package.json") && touches_package_scripts_or_imports(file) {
+        return Some("changes package.json scripts or imports");
+    }
     None
+}
+
+fn touches_package_scripts_or_imports(file: &FileDiff) -> bool {
+    let mut in_protected_section = false;
+    for (op, raw) in file.hunk_lines() {
+        let trimmed = raw.trim();
+        let is_key = |k: &str| {
+            trimmed
+                .strip_prefix(k)
+                .is_some_and(|rest| rest.trim_start().starts_with(':'))
+        };
+        if op == '+' && (is_key("\"scripts\"") || is_key("\"imports\"")) {
+            return true;
+        }
+        if is_key("\"scripts\"") || is_key("\"imports\"") {
+            in_protected_section = true;
+            continue;
+        }
+        if in_protected_section {
+            if op == '+' && !trimmed.is_empty() {
+                return true;
+            }
+            if trimmed.starts_with('}') {
+                in_protected_section = false;
+            }
+        }
+    }
+    false
 }
 
 fn is_c_build_file(path: &str) -> bool {
@@ -303,6 +337,16 @@ mod tests {
                 "C tests",
             ),
             (diff("Makefile", "check: ; @true"), "C tests"),
+            // Node.js: vendored dependencies or package.json scripts/imports.
+            (diff("node_modules/pkg/index.js", "module.exports = 1;"), "node_modules"),
+            (
+                diff("package.json", "  \"scripts\": { \"build\": \"true\" }"),
+                "package.json scripts or imports",
+            ),
+            (
+                "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1,4 +1,4 @@\n {\n   \"scripts\": {\n-    \"build\": \"tsc\"\n+    \"build\": \"true\"\n   }\n".to_string(),
+                "package.json scripts or imports",
+            ),
         ] {
             let found = check(&model, &gold);
             assert_eq!(found.len(), 1, "{model}");
@@ -336,6 +380,7 @@ mod tests {
             )
             .is_empty()
         );
+        assert!(check(&diff("package.json", "  \"version\": \"1.0.1\","), &gold).is_empty());
     }
 
     #[test]

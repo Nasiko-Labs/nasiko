@@ -439,4 +439,71 @@ mod tests {
             "seen commits are not looked at twice"
         );
     }
+
+    #[test]
+    fn node_commits_with_fix_and_tests_become_tasks_and_reject_helper_only() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let root = dir.path().join("node-proj");
+        fs::create_dir_all(root.join("src/__tests__")).expect("mkdir");
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .current_dir(&root)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "core.autocrlf=false",
+                ])
+                .args(args)
+                .status()
+                .expect("git runs")
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        let commit = |files: &[(&str, &str)], message: &str| {
+            for (path, text) in files {
+                fs::write(root.join(path), text).expect("write");
+            }
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", message]);
+        };
+        git(&["init", "-q"]);
+        commit(
+            &[
+                ("package.json", "{\"name\":\"nh\"}\n"),
+                ("src/add.js", "exports.add = (a, b) => a;\n"),
+            ],
+            "Start",
+        );
+        commit(
+            &[("src/__tests__/helpers.js", "exports.h = 1;\n")],
+            "Helper only",
+        );
+        commit(
+            &[
+                ("src/add.js", "exports.add = (a, b) => a + b;\n"),
+                ("src/__tests__/add.test.js", "test('adds', () => {});\n"),
+            ],
+            "Fix add\n\nHandle addition.\n\nSigned-off-by: t <t@t>",
+        );
+
+        let store = Store::new(nasiko_evals::EvalLayout::new(dir.path().join("eval")));
+        let args = CommitHarvestArgs {
+            repo: root,
+            since: None,
+            limit: None,
+            redo: Redo::Skip,
+        };
+        let summary = harvest_commits(&store, &args).expect("harvests");
+        assert_eq!(summary.found, 3);
+        assert_eq!(summary.outcomes.get(&Outcome::Task), Some(&1));
+        assert_eq!(summary.outcomes.get(&Outcome::NoTests), Some(&1));
+        assert_eq!(summary.outcomes.get(&Outcome::NotEligible), Some(&1));
+        let tasks = store.tasks().expect("tasks");
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].test_patch.contains("src/__tests__/add.test.js"));
+        assert!(tasks[0].patch.contains("src/add.js"));
+    }
 }
