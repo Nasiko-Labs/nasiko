@@ -339,6 +339,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled,
+            key_grant: None,
         }
     }
 

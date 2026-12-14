@@ -594,6 +594,17 @@ fn minimal_pool_opts() -> PgPoolOptions {
         .acquire_timeout(std::time::Duration::from_secs(30))
 }
 
+/// What a test may put in place of the app's defaults; `None` keeps the default.
+#[derive(Default)]
+struct Overrides {
+    oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
+    agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
+    spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
+    entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
+    egress: Option<nasiko_mcp_gateway::egress::EgressPolicy>,
+    key_grants: Option<Arc<dyn nasiko_llm_router::grants::KeyGrants>>,
+}
+
 impl TestServer {
     #[allow(dead_code)]
     pub async fn start() -> Self {
@@ -609,10 +620,7 @@ impl TestServer {
             configure,
             fake_runtime.clone(),
             fake_runtime,
-            None,
-            None,
-            None,
-            None,
+            Overrides::default(),
         )
         .await
     }
@@ -628,10 +636,7 @@ impl TestServer {
             |config, _| configure(config),
             fake_runtime.clone(),
             fake_runtime,
-            None,
-            None,
-            None,
-            None,
+            Overrides::default(),
         )
         .await
     }
@@ -643,10 +648,10 @@ impl TestServer {
             |_, _| {},
             fake_runtime.clone(),
             fake_runtime,
-            Some(oci_storage),
-            None,
-            None,
-            None,
+            Overrides {
+                oci_storage: Some(oci_storage),
+                ..Overrides::default()
+            },
         )
         .await
     }
@@ -661,10 +666,29 @@ impl TestServer {
             |_, _| {},
             fake_runtime.clone(),
             fake_runtime,
-            None,
-            None,
-            Some(spend_gate),
-            None,
+            Overrides {
+                spend_gate: Some(spend_gate),
+                ..Overrides::default()
+            },
+        )
+        .await
+    }
+
+    /// Same as [`start`](Self::start), with `key_grants` on the app's `AppState`: how a test plays
+    /// an edition that lends callers a key (the OSS default grants nothing).
+    #[allow(dead_code)]
+    pub async fn start_with_key_grants(
+        key_grants: Arc<dyn nasiko_llm_router::grants::KeyGrants>,
+    ) -> Self {
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |_, _| {},
+            fake_runtime.clone(),
+            fake_runtime,
+            Overrides {
+                key_grants: Some(key_grants),
+                ..Overrides::default()
+            },
         )
         .await
     }
@@ -679,10 +703,10 @@ impl TestServer {
             |_, _| {},
             fake_runtime.clone(),
             fake_runtime,
-            None,
-            Some(agent_wake),
-            None,
-            None,
+            Overrides {
+                agent_wake: Some(agent_wake),
+                ..Overrides::default()
+            },
         )
         .await
     }
@@ -699,10 +723,31 @@ impl TestServer {
             |_, _| {},
             fake_runtime.clone(),
             fake_runtime,
-            None,
-            None,
-            None,
-            Some(entitlements),
+            Overrides {
+                entitlements: Some(entitlements),
+                ..Overrides::default()
+            },
+        )
+        .await
+    }
+
+    /// Same as [`start_with`](Self::start_with), with the MCP gateway's egress policy replaced:
+    /// for `tests/mcp_private_networks.rs`, whose "private network" MCP servers run on loopback
+    /// (`EgressPolicy::opening_loopback_for_tests`).
+    #[allow(dead_code)]
+    pub async fn start_with_egress(
+        policy: nasiko_mcp_gateway::egress::EgressPolicy,
+        configure: impl FnOnce(&mut Config),
+    ) -> Self {
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |config, _| configure(config),
+            fake_runtime.clone(),
+            fake_runtime,
+            Overrides {
+                egress: Some(policy),
+                ..Overrides::default()
+            },
         )
         .await
     }
@@ -724,10 +769,7 @@ impl TestServer {
             |config, _| configure(config),
             runtime,
             Arc::new(FakeRuntime::default()),
-            None,
-            None,
-            None,
-            None,
+            Overrides::default(),
         )
         .await
     }
@@ -838,11 +880,16 @@ impl TestServer {
         configure: impl FnOnce(&mut Config, &str),
         runtime: Arc<dyn ContainerRuntime>,
         fake_handle: Arc<FakeRuntime>,
-        oci_storage: Option<Arc<dyn nasiko_runtime::BlobStore>>,
-        agent_wake: Option<Arc<dyn nasiko_server::agent_wake::AgentWake>>,
-        spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
-        entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
+        overrides: Overrides,
     ) -> Self {
+        let Overrides {
+            oci_storage,
+            agent_wake,
+            spend_gate,
+            entitlements,
+            egress,
+            key_grants,
+        } = overrides;
         let pg_admin = pg_admin_url();
         let db_name = format!("nasiko_test_{}", Uuid::new_v4().simple());
 
@@ -912,6 +959,9 @@ impl TestServer {
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
         }
+        if let Some(key_grants) = key_grants {
+            state.key_grants = key_grants;
+        }
         // The platform's default wake starts a parked row's own workload through the runtime, and
         // `FakeRuntime` models no scaling, so it would wait out its budget for an address a seeded
         // parked row never gets. Tests that exercise a wake install one (`RowWake`, or the default
@@ -921,6 +971,9 @@ impl TestServer {
         );
         if let Some(entitlements) = entitlements {
             state.mcp.entitlements = entitlements;
+        }
+        if let Some(policy) = egress {
+            state.mcp = state.mcp.clone().with_egress(policy);
         }
         let flow_events = state.flow_events.clone();
         let genai_metrics = state.genai_metrics.clone();
@@ -992,6 +1045,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
 
     Config {
         bind: "127.0.0.1:0".into(),
+        bootstrap_token: None,
         shutdown_drain_delay_secs: 0,
         shutdown_grace_secs: 0,
         domain: None,
@@ -1078,7 +1132,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
-        harness_runs: Default::default(),
         sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
         harness_sessions_enabled: true,
         build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
@@ -1135,10 +1188,11 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         ],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
-        preview_base_domain: None,
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,
+        mcp_private_networks: Vec::new(),
+        mcp_extra_ca_bundle: None,
         agent_current_time: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
@@ -1200,6 +1254,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         mcp_list_changed_max_streams: 0,
         seed_toolkits: vec![],
         seed_connectors: String::new(),
+        builtin_mcp_catalog: false,
         mcp_tool_search_mode: "".to_string(),
         mcp_tool_search_tool_limit: 0,
         app_base_url: "".to_string(),

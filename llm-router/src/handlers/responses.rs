@@ -96,9 +96,16 @@ pub(crate) fn gateway_error_response(error: GatewayError) -> Response {
     } else {
         error.to_string()
     };
-    let mut response = responses_error(status, message, code);
+    let on = match &error {
+        GatewayError::GrantRefused(refusal) => Some(refusal.on),
+        _ => None,
+    };
+    let mut response = responses_error(status, message, code, on);
     if let Some(secs) = retry_after {
         crate::error::mark_allowance_spent(&mut response, secs);
+    }
+    if let GatewayError::GrantRefused(refusal) = &error {
+        crate::error::mark_grant_refused(&mut response, refusal);
     }
     response
 }
@@ -152,6 +159,10 @@ async fn responses_core_as(
         turn_ordinal: user_turn_ordinal(body.get("input")),
         is_tool_continuation: is_tool_continuation(body.get("input")),
         query,
+        needs_tools: body
+            .get("tools")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| !tools.is_empty()),
     };
     let mut routed = resolve_routed_request_scoped(
         ctx,
@@ -505,6 +516,7 @@ fn classify_translated_error(error: ProviderError) -> TranslatedAttemptError {
         } else {
             "upstream_error"
         },
+        None,
     ))))
 }
 
@@ -962,6 +974,7 @@ impl AttemptGuard {
                 flow_id: routed.flow_id.clone(),
                 attribution_source: routed.attribution_source,
                 platform_paid: attempt.platform_paid,
+                key_grant: attempt.key_grant.clone(),
                 // Compressed once before any attempt (`compress_input`).
                 compress_metadata: routed.compression.metadata.clone(),
                 // /v1/responses does not share chat_core, so IP-2 never runs here (PRD §9).
@@ -1067,6 +1080,7 @@ fn log_response_usage(
             flow_id: routed.flow_id,
             attribution_source: routed.attribution_source,
             platform_paid: attempt.platform_paid,
+            key_grant: attempt.key_grant.clone(),
             compress_metadata: routed.compression.metadata,
             brevity_metadata: None,
             compact_tools_metadata: None,
@@ -1149,8 +1163,8 @@ fn error_code(error: &GatewayError) -> &'static str {
         | GatewayError::SecretNotFound(_)
         | GatewayError::SecretUnreadable(_)
         | GatewayError::NoApiKey { .. }
-        | GatewayError::NoSharedUserConfig
-        | GatewayError::KeyRejected(_) => "routing_configuration_error",
+        | GatewayError::NoSharedUserConfig => "routing_configuration_error",
+        GatewayError::GrantRefused(refusal) => refusal.code,
         GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
         GatewayError::Upstream(_) | GatewayError::UpstreamTimeout(_) => "upstream_error",
         GatewayError::Provider { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS => {
@@ -1165,25 +1179,31 @@ fn error_code(error: &GatewayError) -> &'static str {
     }
 }
 
-fn responses_error(status: StatusCode, message: String, code: &'static str) -> Response {
-    (
-        status,
-        Json(json!({
-            "error": {
-                "message": message,
-                "type": if status == StatusCode::UNAUTHORIZED {
-                    "authentication_error"
-                } else if status.is_server_error() {
-                    "server_error"
-                } else {
-                    "invalid_request_error"
-                },
-                "param": Value::Null,
-                "code": code,
-            }
-        })),
-    )
-        .into_response()
+/// `on` is set only by a key grant's refusal ([`GatewayError::GrantRefused`]): whose grant it is.
+fn responses_error(
+    status: StatusCode,
+    message: String,
+    code: &'static str,
+    on: Option<&'static str>,
+) -> Response {
+    let mut body = json!({
+        "error": {
+            "message": message,
+            "type": if status == StatusCode::UNAUTHORIZED {
+                "authentication_error"
+            } else if status.is_server_error() {
+                "server_error"
+            } else {
+                "invalid_request_error"
+            },
+            "param": Value::Null,
+            "code": code,
+        }
+    });
+    if let Some(on) = on {
+        body["error"]["on"] = json!(on);
+    }
+    (status, Json(body)).into_response()
 }
 
 #[cfg(test)]
@@ -1212,7 +1232,7 @@ mod tests {
 
     #[async_trait]
     impl crate::routing::TierRegistry for NoTiers {
-        async fn model_for(&self, _: &str, _: crate::routing::Tier) -> Option<String> {
+        async fn model_for(&self, _: &str, _: crate::routing::Tier, _: bool) -> Option<String> {
             None
         }
     }
@@ -1321,6 +1341,8 @@ mod tests {
             pricing: Arc::new(nasiko_pricing::PricingEngine::new(
                 PgPool::connect_lazy("postgres://u:p@127.0.0.1:5999/none").unwrap(),
             )),
+            price_gate: Arc::new(crate::routing::price_gate::PriceGate::off()),
+            refused_picks: Arc::default(),
             body_permits: crate::handlers::auth_layer::body_permit_pool(256 * 1024 * 1024),
             attachment_store: Arc::new(crate::attachments::NoAttachmentStore),
             attachment_cache: Arc::new(crate::attachments::AttachmentCache::new(
@@ -1330,6 +1352,7 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
+            key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
         }
     }
@@ -1373,6 +1396,41 @@ mod tests {
         assert_eq!(value["error"]["message"], "Internal server error");
         assert_eq!(value["error"]["type"], "server_error");
         assert_eq!(value["error"]["code"], "internal_error");
+    }
+
+    #[tokio::test]
+    async fn a_grant_refusal_is_a_403_with_code_and_on_and_is_marked() {
+        let response =
+            gateway_error_response(GatewayError::GrantRefused(crate::grants::GrantRefusal {
+                code: "key_paused",
+                on: "caller",
+                message: "your access is paused".into(),
+            }));
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response
+                .extensions()
+                .get::<crate::error::GrantRefusedMark>(),
+            Some(&crate::error::GrantRefusedMark {
+                code: "key_paused",
+                on: "caller"
+            })
+        );
+        let value: Value = serde_json::from_slice(&body(response).await).unwrap();
+        assert_eq!(value["error"]["code"], "key_paused");
+        assert_eq!(value["error"]["on"], "caller");
+        assert_eq!(value["error"]["message"], "your access is paused");
+
+        // No other error carries `on`.
+        let other = gateway_error_response(GatewayError::Forbidden("no flow".into()));
+        assert!(
+            other
+                .extensions()
+                .get::<crate::error::GrantRefusedMark>()
+                .is_none()
+        );
+        let value: Value = serde_json::from_slice(&body(other).await).unwrap();
+        assert!(value["error"].get("on").is_none(), "{value}");
     }
 
     #[tokio::test]
@@ -1788,6 +1846,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         };
         let routed = RoutedRequest {
             agent_id: AGENT.into(),
@@ -1796,6 +1855,7 @@ mod tests {
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2297,10 +2357,12 @@ mod tests {
                 coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
+                key_grant: None,
             },
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,
@@ -2350,10 +2412,12 @@ mod tests {
                 coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
+                key_grant: None,
             },
             flow_id: None,
             attribution_source: None,
             compression: crate::compress::Ledger::default(),
+            router_pick: None,
             routing_metadata: None,
             sticky_conv_id: None,
             eval_attempt: None,

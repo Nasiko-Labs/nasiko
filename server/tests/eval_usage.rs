@@ -70,6 +70,7 @@ fn call(owner: Uuid, agent: Uuid, model: (&str, &str), attempt: &str) -> UsageRe
         flow_id: None,
         attribution_source: None,
         platform_paid: true,
+        key_grant: None,
         compress_metadata: None,
         brevity_metadata: None,
         compact_tools_metadata: None,

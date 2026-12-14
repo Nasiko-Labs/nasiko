@@ -154,7 +154,13 @@ pub async fn execute_embeddings_once(
         http,
         cfg,
     )?;
-    attempts.start(&resolved.provider, &resolved.model, resolved.platform_paid);
+    // Embeddings never run on a key grant.
+    attempts.start(
+        &resolved.provider,
+        &resolved.model,
+        resolved.platform_paid,
+        None,
+    );
     let result = provider.embeddings(req, resolved).await;
     match &result {
         Ok(_) => attempts.settle(),
@@ -198,6 +204,8 @@ pub(crate) mod media;
 pub mod openai;
 pub mod openrouter;
 pub(crate) mod sse;
+#[cfg(test)]
+pub(crate) mod test_support;
 pub mod vertex;
 pub mod vertex_auth;
 
@@ -334,8 +342,8 @@ impl KeyOwner {
 
 /// A provider refusing the key it was sent (401, 403, or Gemini's 400 `API_KEY_INVALID`),
 /// reworded to say whose key it was and where to fix it, or `None` for any other failure.
-/// A 400 ([`GatewayError::KeyRejected`]): the caller's own token is fine, and no retry fixes a
-/// stored key. The provider's raw body is in the attempt log, not here.
+/// Stays a 502: the caller's own token is fine, and a 401 would send SDKs into a
+/// credential-refresh loop. The provider's raw body is in the attempt log, not here.
 pub(crate) fn rejected_key_error(
     err: &ProviderError,
     provider: &str,
@@ -367,7 +375,7 @@ pub(crate) fn rejected_key_error(
             "Ask your admin to update it in LLM router.".to_string(),
         ),
     };
-    Some(GatewayError::KeyRejected(format!(
+    Some(GatewayError::Upstream(format!(
         "provider '{provider}' rejected {whose} (HTTP {status}). {fix}"
     )))
 }
@@ -558,7 +566,7 @@ mod tests {
             KeyOwner::CustomProvider,
         )
         .unwrap();
-        assert_eq!(custom.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(custom.status(), axum::http::StatusCode::BAD_GATEWAY);
         assert_eq!(
             custom.to_string(),
             "Upstream LLM error: provider 'my-gw' rejected the API key stored for this provider \
@@ -636,6 +644,7 @@ mod tests {
             is_coding_agent: false,
             coding_integration: None,
             is_discovered_agent: false,
+            key_grant: None,
         }
     }
 

@@ -65,6 +65,21 @@ deployment's `payer::SharedCallPayer` answers `Owner` for a caller with no choic
 `429` with `Retry-After` when the payer said the owner's allowance for them is spent. Session-token
 (coding-agent) calls and coding-agent integrations are unchanged: they resolve on the agent owner.
 
+A deployment can also give the caller a key that is not theirs to use for a call
+(`grants::KeyGrants`, asked once the call is attributed and before its configuration is resolved;
+the default grants nothing, so every call resolves as described). The seam is told the model the
+call names. A count-tokens request is asked too, with no flow: for the session's user, else the
+token's owner. A granted call runs on the key, provider and
+model the grant names, and on nothing from the caller's own configuration: not the agent's attached
+config or its model pin, not the caller's default or keys, no tier routing and no fallback to
+another provider. A refusal answers `403` with a `code` and an `on` (`"agent"` or `"caller"`, whose
+grant it is). Replay-eval attempts are never asked, for a model call or a token count.
+
+`token_usage.metadata.key_source` records whose key paid: `"user_secret"` (the caller's own key),
+`"platform"` (the deployment's key) or `"granted"`. A granted call's row also carries the grant's record
+under `metadata.grant`, exactly as the deployment supplied it; the router does not read it. Anything that
+charges the platform's key looks only for `"platform"`, so a granted call is never counted as one.
+
 `token_usage.metadata.attribution` records `"traceparent"`, `"session"` or `"claim"` (the last two
 only for session-token calls). No unattributed usage rows exist.
 

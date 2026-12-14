@@ -55,6 +55,7 @@ fn record(
         flow_id: Some("0af7651916cd43dd8448eb211c80319c".into()),
         attribution_source: None,
         platform_paid: true,
+        key_grant: None,
         compress_metadata: None,
         brevity_metadata: None,
         compact_tools_metadata: None,

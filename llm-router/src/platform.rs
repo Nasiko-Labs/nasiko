@@ -332,6 +332,7 @@ impl PlatformLlm {
             flow_id: call.session_id.clone(),
             attribution_source: None,
             platform_paid: true,
+            key_grant: None,
             routing_metadata: None,
             compress_metadata: None,
             brevity_metadata: None,
@@ -554,6 +555,7 @@ fn platform_chat_config(
         is_discovered_agent: false,
         compress_enabled: false,
         agent_id: String::new(),
+        key_grant: None,
     })
 }
 

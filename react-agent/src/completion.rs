@@ -287,6 +287,7 @@ impl UsageModel {
             compress_enabled: false,
             // No agent row either, so no agent to key OpenAI's prompt cache by.
             agent_id: String::new(),
+            key_grant: None,
         }
     }
 

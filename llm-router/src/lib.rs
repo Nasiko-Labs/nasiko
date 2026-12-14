@@ -38,7 +38,7 @@ mod compress;
 pub mod config;
 pub mod error;
 mod eval_tag;
-pub mod guardrail;
+pub mod grants;
 pub mod handlers;
 pub mod inbound;
 pub mod inject;
@@ -57,6 +57,10 @@ pub mod usage;
 
 pub use config::GatewayConfig;
 pub use error::GatewayError;
+pub use grants::{
+    CallKind, GrantAnswer, GrantOutlook, GrantRefusal, GrantRequest, GrantSummary, KeyFailure,
+    KeyGrant, KeyGrantRef, KeyGrants, NoKeyGrants,
+};
 pub use inbound::InboundFormat;
 pub use inject::{LlmInjectCtx, inject_llm_base_url, inject_llm_env};
 pub use resolver::{ConfigCache, ResolvedConfig, ResolvedEmbeddingConfig};
@@ -120,14 +124,12 @@ pub struct LlmRouterCtx {
     /// Who pays for a call another user makes through an agent. [`payer::CallerPays`] unless the host
     /// supplies its own.
     pub payer: Arc<dyn payer::SharedCallPayer>,
+    /// Whether a key someone else granted the caller replaces the caller's own configuration.
+    /// [`NoKeyGrants`] unless the host supplies its own.
+    pub key_grants: Arc<dyn KeyGrants>,
     /// Where a discovered A2A agent's calls go as conversation turns. [`turns::NoTurnRecorder`]
     /// by default; the server swaps in one that keeps them as a chat session.
     pub turn_recorder: Arc<dyn turns::TurnRecorder>,
-    /// Inspects and redacts/rejects request and response content for PII and secrets. The
-    /// trait and its data types live in `nasiko-content-guardrail`, reusable outside this
-    /// router; [`guardrail`] adapts it to the chat IR. [`guardrail::NoGuardrail`] by default
-    /// (inert); the host may supply a real one.
-    pub content_guardrail: Arc<dyn guardrail::ContentGuardrail>,
 }
 
 impl LlmRouterCtx {
@@ -210,8 +212,8 @@ impl LlmRouterCtx {
             marker_signer,
             ledger: Arc::new(NoUsageLedger),
             payer: Arc::new(payer::CallerPays),
+            key_grants: Arc::new(NoKeyGrants),
             turn_recorder: Arc::new(turns::NoTurnRecorder),
-            content_guardrail: Arc::new(guardrail::NoGuardrail),
         }
     }
 

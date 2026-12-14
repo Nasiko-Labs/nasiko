@@ -41,6 +41,7 @@ fn record(owner: Uuid, agent: Uuid, flow_id: Option<&str>, input: i64, output: i
         flow_id: flow_id.map(str::to_string),
         attribution_source: None,
         platform_paid: true,
+        key_grant: None,
         compress_metadata: None,
         brevity_metadata: None,
         compact_tools_metadata: None,
