@@ -327,7 +327,7 @@ pub fn derive_mac_key(label: &[u8]) -> Result<[u8; 32], SecretsError> {
     let mut key = [0u8; 32];
     Hkdf::<Sha256>::new(None, &master)
         .expand(label, &mut key)
-        .expect("HKDF expand failed — label too long");
+        .expect("HKDF-SHA256 expands 32 bytes for any label");
     Ok(key)
 }
 
