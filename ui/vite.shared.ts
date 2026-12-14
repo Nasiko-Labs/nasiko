@@ -418,6 +418,10 @@ export function nasikoApp(o: AppOptions): UserConfig {
     server: {
       port,
       strictPort: true,
+      // The Tauri mobile host loads the dev UI over the network; `tauri android|ios dev` sets this to the
+      // computer's LAN address. Desktop and browser dev keep listening on localhost only.
+      host: process.env.TAURI_DEV_HOST || undefined,
+      hmr: process.env.TAURI_DEV_HOST ? { host: process.env.TAURI_DEV_HOST, port } : undefined,
       proxy: Object.fromEntries(
         proxy.paths.map((p) => [proxyKey(p), { target: proxy.target, changeOrigin: false }]),
       ),
