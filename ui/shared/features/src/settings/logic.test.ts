@@ -62,10 +62,14 @@ describe('allowedSections (each section as its API gates it)', () => {
     is_superuser,
     role,
   })
-  const layer = [{ key: 'license', requires: 'manage_users' as const }, { key: 'sso' }]
+  const layer = [{ key: 'for-admins', requires: 'manage_users' as const }, { key: 'for-creator' }]
   it.each([
-    ['creator', me(true, 'admin'), ['general', 'limits', 'registry', 'mcp', 'license', 'sso']],
-    ['admin', me(false, 'admin'), ['general', 'limits', 'registry', 'license']],
+    [
+      'creator',
+      me(true, 'admin'),
+      ['general', 'limits', 'registry', 'mcp', 'for-admins', 'for-creator'],
+    ],
+    ['admin', me(false, 'admin'), ['general', 'limits', 'registry', 'for-admins']],
     ['member', me(false, 'member'), []],
     ['an older server, no role', me(false), []],
     ['signed out', undefined, []],
