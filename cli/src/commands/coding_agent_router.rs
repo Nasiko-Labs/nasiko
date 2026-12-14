@@ -750,10 +750,15 @@ fn configure_agent_for_install(
     } else {
         (current, None)
     };
+    // A key grant runs instead of any config, and carries the `provider` and `model` fields
+    // every caller reads from one.
     let resolved = response
         .get("data")
-        .and_then(|data| data.get("llm_config"))
-        .filter(|value| !value.is_null())
+        .and_then(|data| {
+            data.get("llm_config")
+                .filter(|value| !value.is_null())
+                .or_else(|| data.get("granted"))
+        })
         .cloned();
     let Some(resolved) = resolved else {
         let error = anyhow::anyhow!(
