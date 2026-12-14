@@ -440,7 +440,7 @@ mod provider_key_tests {
             key_hash("sk-new"),
             "trimmed like the endpoints"
         );
-        // Pinned in ui/ee/mobile/app/src/platform/canonical.test.ts too.
+        // The phone app pins the same bytes in its own tests, so both sides must change together.
         assert_eq!(
             key_hash("sk-new"),
             "jamn7-5RzoYV_kD4kbsz7Q2hcq-rIkrkw_Q03tvfz-M"
