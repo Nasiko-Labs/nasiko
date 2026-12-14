@@ -3,7 +3,7 @@
   "strict": false,
   "endpoints": [
     { "id": "shell.health", "editions": ["oss", "ee"], "feature": "shell", "method": "GET", "path": "/health", "auth": "none" },
-    { "id": "shell.me", "editions": ["oss", "ee"], "feature": "shell", "method": "GET", "path": "/api/me", "placeholders": ["jti", "iat", "exp"] },
+    { "id": "shell.me", "editions": ["oss", "ee"], "feature": "shell", "method": "GET", "path": "/api/me", "placeholders": ["jti", "iat", "exp"], "allow": [{ "path": "$.role", "reason": "the workspace /api/me is to carry the caller's users.role (backend, not on development at 4466e2c54); the UI reads it for canManageUsers and treats it as absent on an older server. TODO: re-record (npm run record:live -- --only shell, and --edition ee) once the server sends it", "since": "2026-12-14" }] },
     { "id": "shell.openapi", "feature": "shell", "method": "GET", "path": "/api/openapi.json", "no_replay": "the server's own spec, recorded with the run so liveTypes.test.ts validates the other fixtures against it (plan §7.2); the mocks don't serve it" },
 
     { "id": "tokenops.dashboard-24h", "values": true, "feature": "tokenops", "method": "GET", "path": "/api/observability/finops/dashboard", "query": { "range": "24h", "view": "agent" }, "window": "hour" },
