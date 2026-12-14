@@ -928,23 +928,6 @@ async fn ready(
     }
 }
 
-/// `GET /api/me`: the caller's claims plus what they may manage, so the UI can tell
-/// an admin from a member without re-deriving the edition's role rule.
-#[derive(Serialize)]
-struct MeResponse {
-    #[serde(flatten)]
-    claims: Claims,
-    can_manage_users: bool,
-}
-
-async fn me(
-    axum::extract::State(state): axum::extract::State<AppState>,
-    claims: Claims,
-) -> Json<MeResponse> {
-    let identity: nasiko_auth::Identity = claims.clone().into();
-    let can_manage_users = state.auth.can_manage_users(&identity).await;
-    Json(MeResponse {
-        claims,
-        can_manage_users,
-    })
+async fn me(claims: Claims) -> Json<Claims> {
+    Json(claims)
 }

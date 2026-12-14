@@ -464,8 +464,8 @@ export interface SessionUser {
   id: string
   username: string
   is_superuser: boolean
-  /** `AuthService::can_manage_users`: superuser or an admin role. Absent: the superuser flag. */
-  can_manage_users?: boolean
+  /** The workspace role (`users.role`); `admin` manages users. Absent: the superuser flag alone. */
+  role?: string
 }
 /** Whether the seed admin, when not a superuser, is still an admin (`configureMocks({ orgAdmin })`); else a member. */
 let fixedOrgAdmin = false
@@ -480,10 +480,11 @@ function sessionUser(): SessionUser {
     id: v.id,
     username: v.username,
     is_superuser: su,
-    can_manage_users: su || (v.id === ADMIN_ID ? fixedOrgAdmin : v.role === 'admin'),
+    role: v.id === ADMIN_ID && !su ? (fixedOrgAdmin ? 'admin' : 'member') : v.role,
   }
 }
-const managesUsers = (u: SessionUser) => u.can_manage_users ?? u.is_superuser
+/** `AuthService::can_manage_users`: superuser or an admin role. */
+const managesUsers = (u: SessionUser) => u.is_superuser || u.role === 'admin'
 
 /** The signed-in user as `custom_providers::usable_by` sees them. */
 function providerViewer(): ProviderViewer {
@@ -804,7 +805,7 @@ export function configureMocks(
     lockPersona?: boolean
     /** The mock `me`'s superuser flag (v1c DX2); null returns to `?superuser=` / the default (true). */
     superuser?: boolean | null
-    /** With `superuser: false`, the seed admin is still a workspace admin (`can_manage_users`); default false. */
+    /** With `superuser: false`, the seed admin is still a workspace admin (`role: 'admin'`); default false. */
     orgAdmin?: boolean
     /** Chat page variants that combine, e.g. `['waiting', 'pending-flaky']` (v1c DX1). */
     chatVariants?: readonly (typeof CHAT_PAGE_VARIANTS)[number][]
@@ -1159,7 +1160,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         sub: v.id,
         username: v.username,
         is_superuser: v.is_superuser,
-        can_manage_users: managesUsers(v),
+        ...(v.role ? { role: v.role } : {}),
       })
     }),
     http.post('/api/auth/login', async ({ request }) => {

@@ -56,18 +56,18 @@ describe('settingsBody (update_settings writes every column)', () => {
 })
 
 describe('allowedSections (each section as its API gates it)', () => {
-  const me = (is_superuser: boolean, can_manage_users?: boolean) => ({
+  const me = (is_superuser: boolean, role?: string) => ({
     sub: 'u',
     username: 'u',
     is_superuser,
-    can_manage_users,
+    role,
   })
   const layer = [{ key: 'license', requires: 'manage_users' as const }, { key: 'sso' }]
   it.each([
-    ['creator', me(true, true), ['general', 'limits', 'registry', 'mcp', 'license', 'sso']],
-    ['admin', me(false, true), ['general', 'limits', 'registry', 'license']],
-    ['member', me(false, false), []],
-    ['an older server, no flag', me(false), []],
+    ['creator', me(true, 'admin'), ['general', 'limits', 'registry', 'mcp', 'license', 'sso']],
+    ['admin', me(false, 'admin'), ['general', 'limits', 'registry', 'license']],
+    ['member', me(false, 'member'), []],
+    ['an older server, no role', me(false), []],
     ['signed out', undefined, []],
   ])('%s', (_, who, keys) => {
     expect([...allowedSections(who, layer)]).toEqual(keys)
