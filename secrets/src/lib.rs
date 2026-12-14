@@ -318,6 +318,19 @@ impl SecretsCrypto {
     }
 }
 
+/// A 32-byte key for a MAC (an HMAC that pseudonymises or authenticates data), derived from the
+/// master key with HKDF-SHA256 under `label`, the way the scope keys are. Use one fixed label per
+/// purpose, never a UUID or a label another scope uses, so the key is independent from every
+/// encryption key; it is never an AES key. Fallible, for the request path.
+pub fn derive_mac_key(label: &[u8]) -> Result<[u8; 32], SecretsError> {
+    let master = try_load_master_key()?;
+    let mut key = [0u8; 32];
+    Hkdf::<Sha256>::new(None, &master)
+        .expand(label, &mut key)
+        .expect("HKDF expand failed — label too long");
+    Ok(key)
+}
+
 fn agent_state_info(agent_id: Uuid) -> Vec<u8> {
     [AGENT_STATE_SCOPE_PREFIX, agent_id.as_bytes().as_slice()].concat()
 }

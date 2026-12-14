@@ -1425,8 +1425,9 @@ async fn apply_price_gate(
 /// Whether the agent runs outside any flow: a coding-agent CLI integration, or an A2A agent the
 /// CLI discovered on a user's machine. Read before its config is resolved (the config depends on
 /// who the call is attributed to, and neither kind is ever attributed). A missing agent row is
-/// `NoRegistryEntry`, as the resolver reports it.
-async fn runs_outside_flows(
+/// `NoRegistryEntry`, as the resolver reports it. Public so a layer in front of the gateway bills
+/// the same person for these agents as the gateway does.
+pub async fn runs_outside_flows(
     store: &dyn RegistryStore,
     agent_id: &str,
 ) -> Result<bool, GatewayError> {
