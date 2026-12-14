@@ -557,10 +557,6 @@ pub struct Config {
     /// as its own text part (`AGENT_CONTEXT_CURRENT_TIME`, default on;
     /// `nasiko_types::agent_clock`). Off sends agent messages exactly as before.
     pub agent_current_time: bool,
-    /// Whether Agent X-ray checks agents' source and confirms them live after deploy
-    /// (`XRAY_ENABLED`, default on). Off, no report is made and every way in behaves as before:
-    /// an operator's switch, without a release.
-    pub xray_enabled: bool,
     // ─── OIDC SSO ───────────────────────────────────────────────────────────
     pub oidc_issuer_url: Option<String>,
     pub oidc_client_id: Option<String>,
@@ -1140,7 +1136,6 @@ impl Config {
             .map_err(anyhow::Error::msg)?,
             mcp_extra_ca_bundle: nonempty_env("MCP_EXTRA_CA_BUNDLE"),
             agent_current_time: env_bool("AGENT_CONTEXT_CURRENT_TIME", true),
-            xray_enabled: env_bool("XRAY_ENABLED", true),
             oidc_issuer_url: std::env::var("OIDC_ISSUER_URL")
                 .ok()
                 .filter(|s| !s.is_empty()),
