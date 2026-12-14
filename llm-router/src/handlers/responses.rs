@@ -23,6 +23,7 @@ use super::chat::{
 use crate::LlmRouterCtx;
 use crate::error::GatewayError;
 use crate::granted::{self, WireFormat, replies};
+use crate::grants::{KeyFailure, KeyGrantRef, KeyGrants};
 use crate::inbound::responses::{
     ResponsesRequest, ResponsesStreamRenderer, TerminalOutcome, parse_request, render_response,
 };
@@ -717,6 +718,12 @@ fn stream_response(
         request_bytes,
         ..Default::default()
     }));
+    // The provider's own words about its account must not reach the caller, so a granted call's
+    // events are held until whole and sent on reworded (`SseInspector::granted`).
+    let granted_key = attempt
+        .key_grant
+        .as_ref()
+        .map(|grant| (ctx.key_grants.clone(), grant.reference));
     let guard = ResponsesUsageGuard {
         ctx: ctx.clone(),
         routed: Some((routed, attempt)),
@@ -726,13 +733,23 @@ fn stream_response(
     let bytes = upstream.bytes_stream();
     let stream = async_stream::stream! {
         let _guard = guard;
-        let mut inspector = SseInspector::new(Arc::clone(&state));
+        let mut inspector = match granted_key {
+            Some(_) => SseInspector::granted(Arc::clone(&state)),
+            None => SseInspector::new(Arc::clone(&state)),
+        };
         futures::pin_mut!(bytes);
         while let Some(next) = bytes.next().await {
             match next {
                 Ok(chunk) => {
                     inspector.push(&chunk);
-                    yield Ok::<Bytes, std::io::Error>(chunk);
+                    match &granted_key {
+                        None => yield Ok::<Bytes, std::io::Error>(chunk),
+                        Some(granted) => {
+                            if let Some(events) = released_events(&mut inspector, granted).await {
+                                yield Ok(events);
+                            }
+                        }
+                    }
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "Responses upstream stream failed midstream");
@@ -744,8 +761,25 @@ fn stream_response(
             }
         }
         inspector.finish();
+        if let Some(granted) = &granted_key
+            && let Some(events) = released_events(&mut inspector, granted).await
+        {
+            yield Ok(events);
+        }
     };
     build_success_response(status, &headers, Body::from_stream(stream))
+}
+
+/// What a granted call's stream sends next. The key is marked before the event that says
+/// something about it goes out, as on the translated route.
+async fn released_events(
+    inspector: &mut SseInspector,
+    (keys, reference): &(Arc<dyn KeyGrants>, KeyGrantRef),
+) -> Option<Bytes> {
+    if let Some(failure) = inspector.take_key_failure() {
+        keys.key_failed(*reference, failure).await;
+    }
+    inspector.take_held()
 }
 
 fn build_success_response(
@@ -839,6 +873,11 @@ struct SseInspector {
     oversized: bool,
     separator_tail: Vec<u8>,
     state: Arc<Mutex<ResponseStreamState>>,
+    /// On a granted call, the events the stream may send next: each whole event, reworded when it
+    /// carries the provider's failure. `None` leaves the chunks to be sent as they came.
+    held: Option<Vec<u8>>,
+    /// What a failure event said about the key, until the stream takes it.
+    key_failure: Option<KeyFailure>,
 }
 
 impl SseInspector {
@@ -848,12 +887,49 @@ impl SseInspector {
             oversized: false,
             separator_tail: Vec::new(),
             state,
+            held: None,
+            key_failure: None,
         }
+    }
+
+    fn granted(state: Arc<Mutex<ResponseStreamState>>) -> Self {
+        Self {
+            held: Some(Vec::new()),
+            ..Self::new(state)
+        }
+    }
+
+    fn take_held(&mut self) -> Option<Bytes> {
+        let held = self.held.as_mut().filter(|held| !held.is_empty())?;
+        Some(Bytes::from(std::mem::take(held)))
+    }
+
+    fn take_key_failure(&mut self) -> Option<KeyFailure> {
+        self.key_failure.take()
+    }
+
+    /// Moves the event just read, and the separator that ended it, to `held`.
+    fn hold_event(&mut self, separator: &[u8]) {
+        let Some(held) = &mut self.held else {
+            return;
+        };
+        match reword_failure(&self.event) {
+            Some((event, key_failure)) => {
+                held.extend_from_slice(&event);
+                self.key_failure = key_failure.or(self.key_failure);
+            }
+            None => held.extend_from_slice(&self.event),
+        }
+        held.extend_from_slice(separator);
     }
 
     fn push(&mut self, chunk: &[u8]) {
         for &byte in chunk {
             if self.oversized {
+                // An event over the limit is not read, so a granted call sends it on as it is.
+                if let Some(held) = &mut self.held {
+                    held.push(byte);
+                }
                 self.separator_tail.push(byte);
                 if separator_len_at_end(&self.separator_tail).is_some() {
                     self.oversized = false;
@@ -866,8 +942,9 @@ impl SseInspector {
 
             self.event.push(byte);
             if let Some(separator_len) = separator_len_at_end(&self.event) {
-                self.event.truncate(self.event.len() - separator_len);
+                let separator = self.event.split_off(self.event.len() - separator_len);
                 inspect_event(&self.event, &self.state);
+                self.hold_event(&separator);
                 self.event.clear();
             } else if self.event.len() > MAX_INSPECTION_BYTES {
                 tracing::warn!(
@@ -877,6 +954,9 @@ impl SseInspector {
                 let keep_from = self.event.len().saturating_sub(3);
                 self.separator_tail
                     .extend_from_slice(&self.event[keep_from..]);
+                if let Some(held) = &mut self.held {
+                    held.append(&mut self.event);
+                }
                 self.event.clear();
                 self.oversized = true;
             }
@@ -886,6 +966,7 @@ impl SseInspector {
     fn finish(&mut self) {
         if !self.oversized && !self.event.is_empty() {
             inspect_event(&self.event, &self.state);
+            self.hold_event(&[]);
         }
     }
 }
@@ -900,17 +981,51 @@ fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
     }
 }
 
-fn inspect_event(event: &[u8], state: &Arc<Mutex<ResponseStreamState>>) {
-    let text = String::from_utf8_lossy(event);
+/// The JSON an SSE event carries in its `data:` lines.
+fn event_data(text: &str) -> Option<Value> {
     let data = text
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
         .collect::<Vec<_>>()
         .join("\n");
     if data.is_empty() {
-        return;
+        return None;
     }
-    let Ok(value) = serde_json::from_str::<Value>(&data) else {
+    serde_json::from_str(&data).ok()
+}
+
+/// A native stream's `response.failed` or `error` event with the provider's error replaced by the
+/// gateway's, and what the provider's error said about the key. `None` for any other event, and
+/// for a failure event with no error to replace.
+fn reword_failure(event: &[u8]) -> Option<(Vec<u8>, Option<KeyFailure>)> {
+    let text = String::from_utf8_lossy(event);
+    let mut value = event_data(&text)?;
+    // `response.failed` holds its error in the response; `error` holds it flat, or under `error`.
+    let at = match value.get("type")?.as_str()? {
+        "response.failed" => "/response/error",
+        "error" if value.get("error").is_some_and(|error| !error.is_null()) => "/error",
+        "error" => "",
+        _ => return None,
+    };
+    let code = value.pointer(&format!("{at}/code")).and_then(Value::as_str);
+    let reply = replies::stream_event_reply(code);
+    let words = json!({"code": error_code(&reply), "message": reply.to_string()});
+    if at.is_empty() {
+        value.as_object_mut()?.extend(words.as_object()?.clone());
+    } else {
+        *value.pointer_mut(at)? = words;
+    }
+    let mut lines: Vec<&str> = text
+        .lines()
+        .filter(|line| !line.starts_with("data:"))
+        .collect();
+    let data = format!("data: {value}");
+    lines.push(&data);
+    Some((lines.join("\n").into_bytes(), reply.key_failure()))
+}
+
+fn inspect_event(event: &[u8], state: &Arc<Mutex<ResponseStreamState>>) {
+    let Some(value) = event_data(&String::from_utf8_lossy(event)) else {
         return;
     };
     let Some(outcome) = terminal_event_outcome(value.get("type").and_then(Value::as_str)) else {

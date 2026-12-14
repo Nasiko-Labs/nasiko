@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::error::GatewayError;
 use crate::grants::{KeyFailure, KeyGrantRef, KeyGrants};
-use crate::providers::{KeyOwner, ProviderError, is_bad_key_400, rejected_key_error};
+use crate::providers::{KeyOwner, ProviderError, rejected_key_error};
 
 const KEY_REJECTED: &str =
     "The model provider rejected a key your organization granted. Ask an administrator.";
@@ -78,10 +78,29 @@ pub(crate) fn classify_gemini(status: u16, headers: &HeaderMap, body: &str) -> P
         return ProviderVerdict::OutOfCredit;
     }
     // Gemini answers a bad key with a 400 where the others send a 401.
-    if is_bad_key_400(status, body) {
+    if status == 400 && gemini_names_a_bad_key(body) {
         return ProviderVerdict::KeyRejected;
     }
     by_status(status, headers)
+}
+
+const GEMINI_BAD_KEY_MESSAGE: &str = "API key not valid";
+
+/// Whether Gemini's 400 is about the key, read from the fields Gemini sets and not by searching the
+/// body: a 400 quotes the request, so any caller could put the words in it, and this verdict marks
+/// the key. `body` is the error's JSON, or only its message when the error came inside a stream.
+fn gemini_names_a_bad_key(body: &str) -> bool {
+    let parsed = json_body(body);
+    let by_reason = parsed
+        .pointer("/error/details")
+        .and_then(Value::as_array)
+        .is_some_and(|details| {
+            details
+                .iter()
+                .any(|detail| text_at(detail, "/reason") == Some("API_KEY_INVALID"))
+        });
+    let message = text_at(&parsed, "/error/message").unwrap_or(body);
+    by_reason || message.starts_with(GEMINI_BAD_KEY_MESSAGE)
 }
 
 pub(crate) fn classify_openrouter(status: u16, headers: &HeaderMap, body: &str) -> ProviderVerdict {
@@ -141,7 +160,12 @@ pub(crate) fn reply(
     headers: &HeaderMap,
     body: &str,
 ) -> Option<GatewayError> {
-    Some(match classify(provider, status, headers, body) {
+    verdict_error(classify(provider, status, headers, body))
+}
+
+/// The gateway's words for a verdict, or `None` for a [`ProviderVerdict::RequestError`].
+fn verdict_error(verdict: ProviderVerdict) -> Option<GatewayError> {
+    Some(match verdict {
         ProviderVerdict::KeyRejected => GatewayError::GrantedProvider {
             status: StatusCode::BAD_GATEWAY,
             message: KEY_REJECTED,
@@ -163,6 +187,19 @@ pub(crate) fn reply(
         ProviderVerdict::Forbidden | ProviderVerdict::Upstream5xx => neutral(),
         ProviderVerdict::RequestError => return None,
     })
+}
+
+/// A native Responses stream's own `response.failed` or `error` event, in the gateway's words.
+/// The event has no status line, so what it says is read from its `error.code`.
+pub(crate) fn stream_event_reply(code: Option<&str>) -> GatewayError {
+    let verdict = match code {
+        Some("invalid_api_key") => ProviderVerdict::KeyRejected,
+        Some("insufficient_quota") => ProviderVerdict::OutOfCredit,
+        Some(code) if OPENAI_SPENT_CODES.contains(&code) => ProviderVerdict::OutOfCredit,
+        Some("rate_limit_exceeded") => ProviderVerdict::RateLimited { retry_after: None },
+        _ => ProviderVerdict::Upstream5xx,
+    };
+    verdict_error(verdict).unwrap_or_else(neutral)
 }
 
 fn neutral() -> GatewayError {

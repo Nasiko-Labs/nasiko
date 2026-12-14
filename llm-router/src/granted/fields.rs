@@ -48,20 +48,18 @@ impl Fields {
 }
 
 /// Checks `value` (an object, or an array of them) against `fields`. The error is the path of the
-/// first field that is not on a list, such as `.input[2].file_id`.
+/// first field that is not on a list, such as `.input[2].file_id`. A member that is `null` is not
+/// looked at: every provider reads it as absent, and SDKs send them for fields never set.
 fn walk(value: &Value, fields: &Fields) -> Result<(), String> {
     match value {
-        Value::Object(members) => {
-            members
-                .iter()
-                .try_for_each(|(key, member)| match fields.get(key) {
-                    None => Err(format!(".{key}")),
-                    Some(None) => Ok(()),
-                    Some(Some(nested)) => {
-                        walk(member, nested).map_err(|rest| format!(".{key}{rest}"))
-                    }
-                })
-        }
+        Value::Object(members) => members
+            .iter()
+            .filter(|(_, member)| !member.is_null())
+            .try_for_each(|(key, member)| match fields.get(key) {
+                None => Err(format!(".{key}")),
+                Some(None) => Ok(()),
+                Some(Some(nested)) => walk(member, nested).map_err(|rest| format!(".{key}{rest}")),
+            }),
         Value::Array(items) => items
             .iter()
             .enumerate()
@@ -138,7 +136,22 @@ fn responses(body: &Value) -> Result<(), String> {
                 | "reasoning"
                 | "web_search_call"
         )
-    })
+    })?;
+    untyped_items_are_messages(body.get("input"))
+}
+
+/// An item with no `type` counts as a message, which `kinds` admits. OpenAI also reads an item
+/// that has only an `id` as an `item_reference`, so it is a message only when it has a `role`.
+fn untyped_items_are_messages(input: Option<&Value>) -> Result<(), String> {
+    let items = input.and_then(Value::as_array).into_iter().flatten();
+    for (i, item) in items.enumerate() {
+        let typed = item.get("type").is_some_and(Value::is_string);
+        let has_role = item.get("role").is_some_and(Value::is_string);
+        if !typed && !has_role {
+            return Err(format!("input[{i}] (no type)"));
+        }
+    }
+    Ok(())
 }
 
 fn messages(body: &Value) -> Result<(), String> {
@@ -190,6 +203,9 @@ static CHAT_MESSAGE: Fields = Fields(&[
     ("tool_call_id", None),        // which call a tool result answers
     ("refusal", None),             // the assistant's earlier refusal, echoed
     ("reasoning_content", None),   // the assistant's earlier reasoning text, echoed
+    ("annotations", None),         // an earlier answer's citations, echoed
+    ("reasoning", None),           // an earlier answer's reasoning (OpenRouter's spelling), echoed
+    ("reasoning_details", None),   // an earlier answer's reasoning detail, echoed
 ]);
 
 static CHAT_PART: Fields = Fields(&[
@@ -264,6 +280,7 @@ static RESPONSES_PART: Fields = Fields(&[
     ("filename", None),    // the name of those bytes
     ("annotations", None), // an earlier answer's citations, echoed
     ("logprobs", None),    // an earlier answer's, echoed
+    ("refusal", None),     // an earlier answer's refusal, echoed
 ]);
 
 // ── Messages ─────────────────────────────────────────────────────────────────────────────────
