@@ -33,7 +33,11 @@ use crate::providers::{ProviderError, fallback, provider_for};
 use crate::resolver::{PgRegistry, RegistryStore, RequestHint};
 use crate::usage::{self, CallFailure, UsageRecord};
 
+// ponytail: a granted call's non-terminal event over this goes on unread and unreworded (an `error` event keeps the provider's words); a check on the event's first bytes would lift it.
 const MAX_INSPECTION_BYTES: usize = 1024 * 1024;
+/// What a terminal event may hold beyond the request it echoes: the response's own output (images
+/// included). With the body limit it bounds the event a granted call reads whole for its usage.
+const GRANTED_TERMINAL_MARGIN_BYTES: usize = 16 * 1024 * 1024;
 const TRANSLATION_HEADER: &str = "x-nasiko-responses-translation";
 const REQUEST_HEADERS: &[&str] = &[
     "x-codex-turn-state",
@@ -731,10 +735,14 @@ fn stream_response(
         state: Arc::clone(&state),
     };
     let bytes = upstream.bytes_stream();
+    let terminal_event_limit = ctx
+        .cfg
+        .max_body_bytes
+        .saturating_add(GRANTED_TERMINAL_MARGIN_BYTES);
     let stream = async_stream::stream! {
         let _guard = guard;
         let mut inspector = match granted_key {
-            Some(_) => SseInspector::granted(Arc::clone(&state)),
+            Some(_) => SseInspector::granted(Arc::clone(&state), terminal_event_limit),
             None => SseInspector::new(Arc::clone(&state)),
         };
         futures::pin_mut!(bytes);
@@ -765,6 +773,16 @@ fn stream_response(
             && let Some(events) = released_events(&mut inspector, granted).await
         {
             yield Ok(events);
+        }
+        if let Some((_, reference)) = &granted_key {
+            let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            // A call that did not fail has usage; without it no budget counts the call.
+            if state.details.is_none() && state.failure.is_none() {
+                tracing::error!(
+                    ?reference,
+                    "a granted call's usage was not read, so no budget counts it"
+                );
+            }
         }
     };
     build_success_response(status, &headers, Body::from_stream(stream))
@@ -878,6 +896,12 @@ struct SseInspector {
     held: Option<Vec<u8>>,
     /// What a failure event said about the key, until the stream takes it.
     key_failure: Option<KeyFailure>,
+    /// The size past which the event being read is skipped: `MAX_INSPECTION_BYTES`, or
+    /// `terminal_limit` once the event opens as a terminal one.
+    limit: usize,
+    /// How large a terminal event may be and still be read for its usage. A granted call raises
+    /// it, since its terminal event echoes the request; any other call's stays at the limit above.
+    terminal_limit: usize,
 }
 
 impl SseInspector {
@@ -889,12 +913,15 @@ impl SseInspector {
             state,
             held: None,
             key_failure: None,
+            limit: MAX_INSPECTION_BYTES,
+            terminal_limit: MAX_INSPECTION_BYTES,
         }
     }
 
-    fn granted(state: Arc<Mutex<ResponseStreamState>>) -> Self {
+    fn granted(state: Arc<Mutex<ResponseStreamState>>, terminal_limit: usize) -> Self {
         Self {
             held: Some(Vec::new()),
+            terminal_limit,
             ..Self::new(state)
         }
     }
@@ -946,9 +973,14 @@ impl SseInspector {
                 inspect_event(&self.event, &self.state);
                 self.hold_event(&separator);
                 self.event.clear();
-            } else if self.event.len() > MAX_INSPECTION_BYTES {
+                self.limit = MAX_INSPECTION_BYTES;
+            } else if self.event.len() > self.limit {
+                if self.limit < self.terminal_limit && opens_terminal_event(&self.event) {
+                    self.limit = self.terminal_limit;
+                    continue;
+                }
                 tracing::warn!(
-                    limit = MAX_INSPECTION_BYTES,
+                    limit = self.limit,
                     "Responses SSE event exceeded inspection limit; skipping event"
                 );
                 let keep_from = self.event.len().saturating_sub(3);
@@ -958,6 +990,7 @@ impl SseInspector {
                     held.append(&mut self.event);
                 }
                 self.event.clear();
+                self.limit = MAX_INSPECTION_BYTES;
                 self.oversized = true;
             }
         }
@@ -969,6 +1002,21 @@ impl SseInspector {
             self.hold_event(&[]);
         }
     }
+}
+
+/// Whether the event being read opens as a terminal one, judged from its first line: the
+/// `event:` the provider names it by, or else the `type` its data opens with.
+fn opens_terminal_event(event: &[u8]) -> bool {
+    let head = String::from_utf8_lossy(&event[..event.len().min(128)]);
+    let line = head.lines().next().unwrap_or_default();
+    let kind = match line.strip_prefix("event:") {
+        Some(name) => Some(name.trim()),
+        None => line
+            .strip_prefix("data:")
+            .and_then(|data| data.trim_start().strip_prefix("{\"type\":\""))
+            .and_then(|rest| rest.split('"').next()),
+    };
+    terminal_event_outcome(kind).is_some()
 }
 
 fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
@@ -1009,7 +1057,12 @@ fn reword_failure(event: &[u8]) -> Option<(Vec<u8>, Option<KeyFailure>)> {
     };
     let code = value.pointer(&format!("{at}/code")).and_then(Value::as_str);
     let reply = replies::stream_event_reply(code);
-    let words = json!({"code": error_code(&reply), "message": reply.to_string()});
+    let words = match code {
+        Some(replies::CONTEXT_LENGTH_EXCEEDED) => {
+            json!({"code": replies::CONTEXT_LENGTH_EXCEEDED, "message": replies::CONTEXT_TOO_LONG})
+        }
+        _ => json!({"code": error_code(&reply), "message": reply.to_string()}),
+    };
     if at.is_empty() {
         value.as_object_mut()?.extend(words.as_object()?.clone());
     } else {

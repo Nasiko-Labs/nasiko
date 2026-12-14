@@ -20,6 +20,11 @@ const ACCOUNT_OUT_OF_CREDIT: &str = "The model provider account behind the key y
      granted cannot take calls right now. Ask an administrator.";
 const RATE_LIMITED: &str = "The model provider is limiting requests. Try again shortly.";
 const NEUTRAL: &str = "The model provider could not serve this request.";
+/// The `error.code` of a prompt past the model's window. It describes the request alone, so a
+/// stream's failure event keeps it and a client shortens its context.
+pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+pub(crate) const CONTEXT_TOO_LONG: &str =
+    "The conversation is too long for the model. Shorten it and try again.";
 
 /// What a provider's failure says, whichever provider sent it.
 #[derive(Debug, Clone, PartialEq)]
