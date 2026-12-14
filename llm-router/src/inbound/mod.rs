@@ -78,6 +78,15 @@ pub fn inbound_for(format: InboundFormat) -> Box<dyn InboundParser> {
 /// (never delegated to a provider client).
 pub trait InboundParser: Send + Sync {
     fn parse_chat(&self, body: Value) -> Result<ChatRequest, GatewayError>;
+    /// [`parse_chat`](Self::parse_chat) that also gives the body back when parsing only read it,
+    /// so a caller that may need to look at what was sent keeps it without a copy. `None` from a
+    /// parser that consumes the body: OpenAI's, whose IR serializes back to the same body.
+    fn parse_chat_keeping(
+        &self,
+        body: Value,
+    ) -> Result<(ChatRequest, Option<Value>), GatewayError> {
+        Ok((self.parse_chat(body)?, None))
+    }
     fn render_chat_response(&self, resp: ChatResponse) -> Value;
     /// Create a fresh, stateful renderer for one streaming response. Owning the SSE
     /// framing here lets each format speak its own wire protocol (OpenAI emits flat

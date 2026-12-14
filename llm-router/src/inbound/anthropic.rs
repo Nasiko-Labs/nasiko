@@ -31,8 +31,9 @@ use crate::ir::{
 
 pub struct AnthropicInbound;
 
-impl InboundParser for AnthropicInbound {
-    fn parse_chat(&self, body: Value) -> Result<ChatRequest, GatewayError> {
+impl AnthropicInbound {
+    /// [`InboundParser::parse_chat`] over a borrowed body: parsing only reads it.
+    fn parse_chat_ref(&self, body: &Value) -> Result<ChatRequest, GatewayError> {
         let mut oa_messages: Vec<Value> = Vec::new();
 
         // Anthropic carries the system prompt at the top level (string or block array).
@@ -75,6 +76,19 @@ impl InboundParser for AnthropicInbound {
 
         serde_json::from_value(oa)
             .map_err(|e| GatewayError::BadRequest(format!("invalid anthropic request: {e}")))
+    }
+}
+
+impl InboundParser for AnthropicInbound {
+    fn parse_chat(&self, body: Value) -> Result<ChatRequest, GatewayError> {
+        self.parse_chat_ref(&body)
+    }
+
+    fn parse_chat_keeping(
+        &self,
+        body: Value,
+    ) -> Result<(ChatRequest, Option<Value>), GatewayError> {
+        Ok((self.parse_chat_ref(&body)?, Some(body)))
     }
 
     fn render_chat_response(&self, resp: ChatResponse) -> Value {

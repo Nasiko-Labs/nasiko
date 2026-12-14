@@ -134,6 +134,7 @@ impl TokenSource {
                 status: status.as_u16(),
                 message: format!("ADC token request failed: {text}"),
                 retryable: status.is_server_error(),
+                headers: Default::default(),
             });
         }
         serde_json::from_str(&text)

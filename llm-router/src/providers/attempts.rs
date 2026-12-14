@@ -113,6 +113,7 @@ mod tests {
             status: code,
             message: "upstream".into(),
             retryable: true,
+            headers: Default::default(),
         }
     }
 

@@ -87,6 +87,7 @@ pub(crate) async fn count_tokens(
         .await
         .map_err(|e| ProviderError::Transport(e.to_string()))?;
     let status = resp.status();
+    let headers = resp.headers().clone();
     let text = resp
         .text()
         .await
@@ -96,6 +97,7 @@ pub(crate) async fn count_tokens(
             status: status.as_u16(),
             message: text,
             retryable: false,
+            headers: Box::new(headers),
         });
     }
     serde_json::from_str(&text).map_err(|e| ProviderError::Parse(e.to_string()))
@@ -122,8 +124,9 @@ impl ProviderClient for AnthropicProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            return Err(status_error(status, text, req, cfg));
+            return Err(status_error(status, headers, text, req, cfg));
         }
 
         let value: Value = resp
@@ -153,8 +156,9 @@ impl ProviderClient for AnthropicProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let text = resp.text().await.unwrap_or_default();
-            return Err(status_error(status, text, req, cfg));
+            return Err(status_error(status, headers, text, req, cfg));
         }
 
         let model = cfg.model.clone();
@@ -196,6 +200,7 @@ impl ProviderClient for AnthropicProvider {
                             status: 502,
                             message: message.to_string(),
                             retryable: false,
+                            headers: Default::default(),
                         });
                         return;
                     }
@@ -343,6 +348,7 @@ impl ProviderClient for AnthropicProvider {
             status: 501,
             message: "Anthropic has no embeddings API".to_string(),
             retryable: false,
+            headers: Default::default(),
         })
     }
 
@@ -373,6 +379,7 @@ const FORCED_TOOL_CHOICE_REFUSED: &str = "tool_choice: type \"tool\" and \"any\"
 
 fn status_error(
     status: reqwest::StatusCode,
+    headers: reqwest::header::HeaderMap,
     text: String,
     req: &ChatRequest,
     cfg: &ResolvedConfig,
@@ -401,6 +408,7 @@ fn status_error(
         status: status.as_u16(),
         message: text,
         retryable: status.as_u16() == 429 || status.is_server_error(),
+        headers: Box::new(headers),
     }
 }
 
@@ -621,6 +629,11 @@ fn to_anthropic_request(req: &ChatRequest, cfg: &ResolvedConfig) -> Result<Value
     }
     if let Some(choice) = req.tool_choice.as_ref().and_then(tool_choice_to_anthropic) {
         body["tool_choice"] = choice;
+    }
+    // A granted key's calls name the person to Anthropic, so one person's abuse is attributable to
+    // them and not to the whole key.
+    if let Some(grant) = &cfg.key_grant {
+        body["metadata"] = json!({ "user_id": grant.end_user });
     }
     Ok(body)
 }
@@ -1021,6 +1034,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.droppable_param(&deprecated).as_deref(),
@@ -1035,6 +1049,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.droppable_param(&unsupported).as_deref(),
@@ -1050,6 +1065,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.droppable_param(&structural), None);
 
@@ -1058,7 +1074,8 @@ mod tests {
             provider.droppable_param(&ProviderError::Status {
                 status: 529,
                 message: "overloaded".into(),
-                retryable: true
+                retryable: true,
+                headers: Default::default()
             }),
             None
         );

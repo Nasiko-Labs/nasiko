@@ -9,7 +9,7 @@ use std::time::Instant;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -22,6 +22,7 @@ use super::chat::{
 };
 use crate::LlmRouterCtx;
 use crate::error::GatewayError;
+use crate::granted::{self, WireFormat, replies};
 use crate::inbound::responses::{
     ResponsesRequest, ResponsesStreamRenderer, TerminalOutcome, parse_request, render_response,
 };
@@ -107,6 +108,13 @@ pub(crate) fn gateway_error_response(error: GatewayError) -> Response {
     if let GatewayError::GrantRefused(refusal) = &error {
         crate::error::mark_grant_refused(&mut response, refusal);
     }
+    if let GatewayError::GrantedProvider {
+        retry_after: Some(value),
+        ..
+    } = &error
+    {
+        response.headers_mut().insert(RETRY_AFTER, value.clone());
+    }
     response
 }
 
@@ -179,6 +187,15 @@ async fn responses_core_as(
         eval.as_ref(),
     )
     .await?;
+    if let Some(grant) = &routed.resolved.key_grant {
+        granted::check_fields(WireFormat::Responses, &body)?;
+        granted::apply_grant(
+            WireFormat::Responses,
+            &mut body,
+            grant,
+            &routed.resolved.model,
+        );
+    }
     routed.compression = compress_input(ctx, &routed, &mut body).await;
     let attempts = fallback::build_attempts(&routed.resolved, &ctx.cfg);
     let native_primary = routed.resolved.provider == "openai";
@@ -250,7 +267,7 @@ async fn responses_core_as(
         let status = upstream.status();
         if !status.is_success() {
             guard.fail_status(status.as_u16());
-            let response = passthrough_error(upstream).await?;
+            let response = passthrough_error(ctx, &attempt, upstream).await?;
             if matches!(status.as_u16(), 404 | 429) || status.is_server_error() {
                 last_response = Some(response);
                 continue;
@@ -259,7 +276,7 @@ async fn responses_core_as(
         }
         forget_unless_routed_model_answered(ctx, &routed, &attempt).await;
         let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
-        return if stream {
+        let response = if stream {
             guard.disarm();
             stream_response(
                 ctx,
@@ -282,6 +299,7 @@ async fn responses_core_as(
             )
             .await
         };
+        return response.map(|response| without_account_headers(response, &attempt));
     }
     last_response.map(Ok).unwrap_or_else(|| {
         Err(last_error.unwrap_or_else(|| GatewayError::Upstream("no Responses attempts".into())))
@@ -422,7 +440,7 @@ async fn translated_attempt(
                         continue;
                     }
                     guard.fail("provider", failure_of(&error), &error);
-                    return Err(classify_translated_error(error));
+                    return Err(translated_failure(ctx, attempt, error).await);
                 }
             }
         } else {
@@ -472,7 +490,7 @@ async fn translated_attempt(
                         continue;
                     }
                     guard.fail("provider", failure_of(&error), &error);
-                    return Err(classify_translated_error(error));
+                    return Err(translated_failure(ctx, attempt, error).await);
                 }
             }
         }
@@ -492,6 +510,21 @@ async fn forget_unless_routed_model_answered(
         (&attempt.provider, &attempt.model),
     )
     .await;
+}
+
+/// A translated attempt's provider failure. A granted call has one attempt, so its failure is
+/// final: worded by the gateway, with the key marked when the answer was about it.
+async fn translated_failure(
+    ctx: &LlmRouterCtx,
+    attempt: &crate::resolver::ResolvedConfig,
+    error: ProviderError,
+) -> TranslatedAttemptError {
+    let Some(grant) = &attempt.key_grant else {
+        return classify_translated_error(error);
+    };
+    let reworded =
+        replies::granted_error(&*ctx.key_grants, grant.reference, &attempt.provider, error).await;
+    TranslatedAttemptError::Terminal(Box::new(mark_lossy(gateway_error_response(reworded))))
 }
 
 fn classify_translated_error(error: ProviderError) -> TranslatedAttemptError {
@@ -542,6 +575,14 @@ fn translated_stream_response(
         state: Arc::clone(&usage_state),
     };
     let model = attempt.model.clone();
+    // What a failure inside the stream needs to tell the key's keeper, which outlives `ctx`.
+    let granted_key = attempt.key_grant.as_ref().map(|grant| {
+        (
+            ctx.key_grants.clone(),
+            grant.reference,
+            attempt.provider.clone(),
+        )
+    });
     let mut renderer = ResponsesStreamRenderer::new(model.clone(), parsed.tool_kinds.clone());
     let stream = async_stream::stream! {
         let _guard = guard;
@@ -569,7 +610,14 @@ fn translated_stream_response(
                         state.finish_reason = Some("failed:stream".into());
                         state.failure = Some(mid_stream_failure(&error));
                     }
-                    for frame in renderer.fail(error.to_string()) { yield Ok(frame); }
+                    // On a granted call the client reads the gateway's words, not the provider's.
+                    let message = match &granted_key {
+                        Some((keys, reference, provider)) => {
+                            replies::stream_failure(&**keys, *reference, provider, &error).await.to_string()
+                        }
+                        None => error.to_string(),
+                    };
+                    for frame in renderer.fail(message) { yield Ok(frame); }
                     return;
                 }
             }
@@ -717,21 +765,53 @@ fn build_success_response(
     })
 }
 
-async fn passthrough_error(upstream: reqwest::Response) -> Result<Response, GatewayError> {
+/// The provider's refusal as the caller gets it. On a granted call it is the gateway's own reply
+/// when the provider's concerns the account (and the key is marked if it was about the key),
+/// and the provider's when it describes only the request.
+async fn passthrough_error(
+    ctx: &LlmRouterCtx,
+    attempt: &crate::resolver::ResolvedConfig,
+    upstream: reqwest::Response,
+) -> Result<Response, GatewayError> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let headers = upstream.headers().clone();
     let bytes = upstream.bytes().await.map_err(|error| {
         GatewayError::Upstream(format!("failed to read upstream error: {error}"))
     })?;
+    if let Some(grant) = &attempt.key_grant
+        && let Some(error) = replies::reply(
+            &attempt.provider,
+            status.as_u16(),
+            &headers,
+            &String::from_utf8_lossy(&bytes),
+        )
+    {
+        replies::mark_failed_key(&*ctx.key_grants, grant.reference, &error).await;
+        return Ok(gateway_error_response(error));
+    }
     let mut response = Response::builder().status(status);
     if let Some(content_type) = headers.get(CONTENT_TYPE) {
         response = response.header(CONTENT_TYPE, content_type);
     }
     response = copy_response_headers(response, &headers);
-    response.body(Body::from(bytes)).map_err(|error| {
-        GatewayError::Internal(format!("failed to proxy upstream error response: {error}"))
-    })
+    response
+        .body(Body::from(bytes))
+        .map(|response| without_account_headers(response, attempt))
+        .map_err(|error| {
+            GatewayError::Internal(format!("failed to proxy upstream error response: {error}"))
+        })
+}
+
+/// A reply to a granted call carries none of the provider's account headers.
+fn without_account_headers(
+    mut response: Response,
+    attempt: &crate::resolver::ResolvedConfig,
+) -> Response {
+    if attempt.key_grant.is_some() {
+        replies::strip_account_headers(response.headers_mut());
+    }
+    response
 }
 
 fn copy_response_headers(
@@ -1165,8 +1245,20 @@ fn error_code(error: &GatewayError) -> &'static str {
         | GatewayError::NoApiKey { .. }
         | GatewayError::NoSharedUserConfig => "routing_configuration_error",
         GatewayError::GrantRefused(refusal) => refusal.code,
+        GatewayError::NotAvailableOnGrantedKey(_) => crate::error::NOT_AVAILABLE_ON_GRANTED_KEY,
         GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
-        GatewayError::Upstream(_) | GatewayError::UpstreamTimeout(_) => "upstream_error",
+        GatewayError::GrantedProvider {
+            key_failure: Some(failure),
+            ..
+        } => crate::error::key_failure_code(*failure),
+        GatewayError::GrantedProvider { status, .. }
+            if *status == StatusCode::TOO_MANY_REQUESTS =>
+        {
+            "rate_limit_exceeded"
+        }
+        GatewayError::Upstream(_)
+        | GatewayError::UpstreamTimeout(_)
+        | GatewayError::GrantedProvider { .. } => "upstream_error",
         GatewayError::Provider { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS => {
             "rate_limit_exceeded"
         }

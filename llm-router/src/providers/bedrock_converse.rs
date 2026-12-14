@@ -96,6 +96,7 @@ impl BedrockConverseProvider {
             status: status.as_u16(),
             message: body,
             retryable: status.as_u16() == 429 || status.is_server_error(),
+            headers: Default::default(),
         }
     }
 }
@@ -274,6 +275,7 @@ impl ProviderClient for BedrockConverseProvider {
             status: 501,
             message: "Bedrock Converse has no embeddings endpoint".to_string(),
             retryable: false,
+            headers: Default::default(),
         })
     }
 
@@ -467,6 +469,7 @@ fn converse_event_stream(
                         status: 400,
                         message: msg,
                         retryable: false,
+                        headers: Default::default(),
                     });
                     return;
                 }

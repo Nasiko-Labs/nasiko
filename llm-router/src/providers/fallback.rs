@@ -290,7 +290,11 @@ impl Failures {
     fn note(&mut self, attempt: &ResolvedConfig, err: ProviderError) -> Option<GatewayError> {
         let ends_chain = ends_the_chain(&err);
         let rejected = matches!(err, ProviderError::Rejected(_));
-        let key_owner = KeyOwner::of(attempt.platform_paid, attempt.custom_endpoint.is_some());
+        let key_owner = if attempt.key_grant.is_some() {
+            KeyOwner::Granted
+        } else {
+            KeyOwner::of(attempt.platform_paid, attempt.custom_endpoint.is_some())
+        };
         let err = super::rejected_key_error(&err, &attempt.provider, key_owner)
             .unwrap_or_else(|| GatewayError::from(err));
         self.last_timeout = match &err {
@@ -773,6 +777,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -827,6 +832,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         let mut req = chat_req();
         let mut cfg = primary("openai", vec![]); // temperature: Some(0.3)
@@ -861,6 +867,7 @@ mod tests {
                 status: 401,
                 message: json!({ "error": { "code": "invalid_api_key" } }).to_string(),
                 retryable: false,
+                headers: Default::default(),
             },
             &mut req,
             &mut cfg,
@@ -909,6 +916,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         let mut req = chat_req();
         let mut cfg = primary("openai", vec![]);
@@ -1272,6 +1280,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         let mut req = chat_req();
         let mut cfg = primary("openai", vec![]);
@@ -1619,6 +1628,7 @@ mod tests {
             status,
             message: body.into(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -2321,6 +2331,7 @@ mod tests {
             status: 400,
             message: "API key not valid. Please pass a valid API key.".into(),
             retryable: false,
+            headers: Default::default(),
         };
         assert!(!ends_the_chain(&bad_key));
     }

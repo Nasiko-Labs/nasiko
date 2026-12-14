@@ -28,8 +28,9 @@ use crate::ir::{
 
 pub struct GeminiInbound;
 
-impl InboundParser for GeminiInbound {
-    fn parse_chat(&self, body: Value) -> Result<ChatRequest, GatewayError> {
+impl GeminiInbound {
+    /// [`InboundParser::parse_chat`] over a borrowed body: parsing only reads it.
+    fn parse_chat_ref(&self, body: &Value) -> Result<ChatRequest, GatewayError> {
         let mut oa_messages: Vec<Value> = Vec::new();
 
         if let Some(si) = body
@@ -171,6 +172,19 @@ impl InboundParser for GeminiInbound {
 
         serde_json::from_value(oa)
             .map_err(|e| GatewayError::BadRequest(format!("invalid gemini request: {e}")))
+    }
+}
+
+impl InboundParser for GeminiInbound {
+    fn parse_chat(&self, body: Value) -> Result<ChatRequest, GatewayError> {
+        self.parse_chat_ref(&body)
+    }
+
+    fn parse_chat_keeping(
+        &self,
+        body: Value,
+    ) -> Result<(ChatRequest, Option<Value>), GatewayError> {
+        Ok((self.parse_chat_ref(&body)?, Some(body)))
     }
 
     fn render_chat_response(&self, resp: ChatResponse) -> Value {

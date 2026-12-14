@@ -38,6 +38,7 @@ mod compress;
 pub mod config;
 pub mod error;
 mod eval_tag;
+mod granted;
 pub mod grants;
 pub mod handlers;
 pub mod inbound;

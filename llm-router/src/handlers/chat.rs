@@ -28,6 +28,7 @@ use super::auth_layer::rejected_body;
 use crate::LlmRouterCtx;
 use crate::auth::{EvalScope, caller_credential, verify_agent_token, verify_session_credential};
 use crate::error::GatewayError;
+use crate::granted::{self, WireFormat, replies};
 use crate::grants::{CallKind, GrantAnswer, GrantRequest};
 use crate::inbound::{ChatStreamRenderer, InboundFormat, inbound_for};
 use crate::ir::{ChatChunk, Usage};
@@ -376,14 +377,24 @@ async fn count_tokens_as(
             .await?
         }
     };
-    let (provider, model, api_key) = match granted {
-        GrantAnswer::Granted(grant) => (grant.provider, grant.model, grant.api_key),
+    let (provider, model, api_key, key_reference) = match granted {
+        GrantAnswer::Granted(grant) => {
+            // The count endpoint takes file ids, which would let a caller probe the
+            // organization's stored files.
+            granted::check_fields(WireFormat::Messages, &body)?;
+            (
+                grant.provider,
+                grant.model,
+                grant.api_key,
+                Some(grant.reference),
+            )
+        }
         GrantAnswer::Refused(refusal) => return Err(GatewayError::GrantRefused(refusal)),
         GrantAnswer::NotGranted => {
             let resolved =
                 crate::resolver::resolve(store, &ctx.cache, &ctx.cfg, &agent_id, &owner_id, hint)
                     .await?;
-            (resolved.provider, resolved.model, resolved.api_key)
+            (resolved.provider, resolved.model, resolved.api_key, None)
         }
     };
     if provider != "anthropic" {
@@ -399,13 +410,24 @@ async fn count_tokens_as(
             .into_response());
     }
     body["model"] = Value::String(model);
-    let counted = crate::providers::anthropic::count_tokens(
+    let counted = match crate::providers::anthropic::count_tokens(
         &ctx.http,
         &ctx.cfg.anthropic_api_base,
         &api_key,
         &body,
     )
-    .await?;
+    .await
+    {
+        Ok(counted) => counted,
+        Err(error) => {
+            return Err(match key_reference {
+                Some(reference) => {
+                    replies::granted_error(&*ctx.key_grants, reference, &provider, error).await
+                }
+                None => error.into(),
+            });
+        }
+    };
     Ok(Json(counted).into_response())
 }
 
@@ -497,7 +519,7 @@ async fn chat_core_as(
     );
 
     let inbound = inbound_for(format);
-    let mut req = inbound.parse_chat(body)?;
+    let (mut req, sent) = inbound.parse_chat_keeping(body)?;
     if let Some(stream) = force_stream {
         req.stream = Some(stream);
     }
@@ -550,6 +572,7 @@ async fn chat_core_as(
         sticky_conv_id,
         eval_attempt,
     } = routed;
+    hold_to_grant_rules(format, &resolved, &req, sent)?;
     // A discovered agent's call is also a turn of its conversation (see `crate::turns`). Read
     // the user message before compression can rewrite the request.
     // In a tool loop the latest user message is the question every call of the loop repeats,
@@ -781,6 +804,7 @@ async fn chat_core_as(
                 &mut attempts,
             ),
         );
+        mark_refused_key(ctx, &resolved, established.as_ref().err()).await;
         let (stream, (provider, model)) = established?;
         forget_route_that_did_not_answer(
             ctx,
@@ -842,6 +866,7 @@ async fn chat_core_as(
             &mut attempts,
         ),
     );
+    mark_refused_key(ctx, &resolved, answered.as_ref().err()).await;
     let (mut resp, (mut provider, mut model)) = answered?;
     forget_route_that_did_not_answer(
         ctx,
@@ -929,6 +954,7 @@ async fn chat_core_as(
                 &mut attempts,
             ),
         );
+        mark_refused_key(ctx, &resolved, resent.as_ref().err()).await;
         (resp, (provider, model)) = resent?;
     }
     let latency_ms = started.elapsed().as_millis() as i64;
@@ -986,6 +1012,27 @@ async fn chat_core_as(
     );
 
     Ok(Json(inbound.render_chat_response(resp)).into_response())
+}
+
+/// Holds a call on a key grant to the fields a granted key allows ([`granted::check_fields`]); any
+/// other call passes untouched. `sent` is the body as the caller sent it when the parser kept it;
+/// OpenAI's parser does not, and `req` serializes back to the same body. Taking `sent` by value
+/// frees it here, so a call with no grant holds it no longer than the resolve.
+fn hold_to_grant_rules(
+    format: InboundFormat,
+    resolved: &crate::resolver::ResolvedConfig,
+    req: &crate::ir::ChatRequest,
+    sent: Option<Value>,
+) -> Result<(), GatewayError> {
+    if resolved.key_grant.is_none() {
+        return Ok(());
+    }
+    let sent = match sent {
+        Some(sent) => sent,
+        None => serde_json::to_value(req)
+            .map_err(|e| GatewayError::Internal(format!("chat request did not serialize: {e}")))?,
+    };
+    granted::check_fields(format.into(), &sent)
 }
 
 /// [`resolve_routed_request_scoped`] for a caller with no eval scope (the tests' entry point).
@@ -1275,6 +1322,17 @@ fn noted_failures(
     failed
 }
 
+/// Tells the keeper of a granted key when the chain's last word is the provider refusing it.
+async fn mark_refused_key(
+    ctx: &LlmRouterCtx,
+    resolved: &crate::resolver::ResolvedConfig,
+    failure: Option<&GatewayError>,
+) {
+    if let (Some(grant), Some(error)) = (&resolved.key_grant, failure) {
+        replies::mark_failed_key(&*ctx.key_grants, grant.reference, error).await;
+    }
+}
+
 fn keep_configured_model_as_fallback(resolved: &mut crate::resolver::ResolvedConfig) {
     let configured = format!("{}/{}", resolved.provider, resolved.model);
     let listed = resolved
@@ -1545,6 +1603,10 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
         reply: turn.is_some().then(StreamedReply::default),
         ..StreamState::default()
     }));
+    // What a failure inside the stream needs to tell the key's keeper, which outlives `ctx`.
+    let granted_key = key_grant
+        .as_ref()
+        .map(|grant| (ctx.key_grants.clone(), grant.reference, provider.clone()));
     let guard = UsageGuard {
         db: ctx.db.clone(),
         pricing: ctx.pricing.clone(),
@@ -1610,6 +1672,10 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
                     tracing::error!(error = %e, "provider stream error");
                     state.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failure =
                         Some(crate::providers::attempts::mid_stream_failure(&e));
+                    // The stream ends here whatever the provider said; only the key is told.
+                    if let Some((keys, reference, provider)) = &granted_key {
+                        replies::stream_failure(&**keys, *reference, provider, &e).await;
+                    }
                     break;
                 }
             }

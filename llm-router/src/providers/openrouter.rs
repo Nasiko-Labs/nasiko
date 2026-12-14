@@ -71,11 +71,16 @@ impl OpenRouterProvider {
     }
 
     /// 429 and 5xx are retryable (transient); other 4xx are request-shape errors.
-    fn status_error(status: reqwest::StatusCode, body: String) -> ProviderError {
+    fn status_error(
+        status: reqwest::StatusCode,
+        headers: reqwest::header::HeaderMap,
+        body: String,
+    ) -> ProviderError {
         ProviderError::Status {
             status: status.as_u16(),
             message: body,
             retryable: status.as_u16() == 429 || status.is_server_error(),
+            headers: Box::new(headers),
         }
     }
 
@@ -112,8 +117,9 @@ impl ProviderClient for OpenRouterProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let mut parsed: ChatResponse = resp
@@ -144,8 +150,9 @@ impl ProviderClient for OpenRouterProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let model = cfg.model.clone();
@@ -187,8 +194,9 @@ impl ProviderClient for OpenRouterProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let mut parsed: EmbeddingsResponse = resp
@@ -591,6 +599,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.droppable_param(&unsupported).as_deref(),

@@ -110,6 +110,11 @@ impl OpenAiProvider {
         if self.cache_key {
             add_cache_key(&mut extra, cfg);
         }
+        // A granted key's calls name the person to OpenAI, so one person's abuse is attributable to
+        // them and not to the whole key.
+        if let Some(grant) = cfg.key_grant.as_ref().filter(|_| cfg.provider == "openai") {
+            extra.insert("safety_identifier".to_string(), json!(grant.end_user));
+        }
         let tools = self.outbound_tools(req, &messages, &cfg.model);
         Ok(Outbound {
             model: &cfg.model,
@@ -185,11 +190,16 @@ impl OpenAiProvider {
 
     /// Map a non-2xx provider response to a [`ProviderError`]. 429 and 5xx are
     /// retryable (transient); other 4xx are request-shape errors and are not.
-    fn status_error(status: reqwest::StatusCode, body: String) -> ProviderError {
+    fn status_error(
+        status: reqwest::StatusCode,
+        headers: reqwest::header::HeaderMap,
+        body: String,
+    ) -> ProviderError {
         ProviderError::Status {
             status: status.as_u16(),
             message: body,
             retryable: status.as_u16() == 429 || status.is_server_error(),
+            headers: Box::new(headers),
         }
     }
 }
@@ -649,8 +659,9 @@ impl ProviderClient for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let mut parsed: ChatResponse = resp
@@ -682,8 +693,9 @@ impl ProviderClient for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         // OpenAI chunks are already in IR shape; parse each, normalize the model.
@@ -732,8 +744,9 @@ impl ProviderClient for OpenAiProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            let headers = resp.headers().clone();
             let body = resp.text().await.unwrap_or_default();
-            return Err(Self::status_error(status, body));
+            return Err(Self::status_error(status, headers, body));
         }
 
         let mut parsed: EmbeddingsResponse = resp
@@ -1090,6 +1103,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.droppable_param(&unsupported).as_deref(),
@@ -1102,6 +1116,7 @@ mod tests {
             message: json!({ "error": { "code": "invalid_api_key", "param": "temperature" } })
                 .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.droppable_param(&other_400), None);
 
@@ -1110,7 +1125,8 @@ mod tests {
             provider.droppable_param(&ProviderError::Status {
                 status: 500,
                 message: "boom".into(),
-                retryable: true
+                retryable: true,
+                headers: Default::default()
             }),
             None
         );
@@ -1122,7 +1138,8 @@ mod tests {
             provider.droppable_param(&ProviderError::Status {
                 status: 400,
                 message: "not json".into(),
-                retryable: false
+                retryable: false,
+                headers: Default::default()
             }),
             None
         );
@@ -1143,6 +1160,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -1161,6 +1179,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -1179,6 +1198,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -1220,6 +1240,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             provider.repairable_param(&grouped),
@@ -1238,6 +1259,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&no_ceiling), None);
     }
@@ -1276,6 +1298,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&unsupported), None);
     }
@@ -1296,6 +1319,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&other_complaint), None);
 
@@ -1311,6 +1335,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(provider.repairable_param(&other_param), None);
 
@@ -1319,7 +1344,8 @@ mod tests {
             provider.repairable_param(&ProviderError::Status {
                 status: 500,
                 message: "boom".into(),
-                retryable: true
+                retryable: true,
+                headers: Default::default()
             }),
             None
         );
@@ -1331,7 +1357,8 @@ mod tests {
             provider.repairable_param(&ProviderError::Status {
                 status: 400,
                 message: "not json".into(),
-                retryable: false
+                retryable: false,
+                headers: Default::default()
             }),
             None
         );
@@ -1833,6 +1860,7 @@ mod tests {
             status: 400,
             message: r#"{"error":{"code":"BadRequest","message":"Unrecognized request argument supplied: max_completion_tokens"}}"#.into(),
             retryable: false,
+            headers: Default::default(),
         };
         assert_eq!(
             azure.droppable_param(&err).as_deref(),
@@ -2022,6 +2050,7 @@ mod tests {
             status,
             message: body.into(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 

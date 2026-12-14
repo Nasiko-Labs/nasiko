@@ -76,6 +76,7 @@ fn require_platform_paid(platform_paid: bool) -> Result<(), ProviderError> {
             status: 400,
             message: "vertex uses platform ADC credentials only; per-user API key secrets are not supported for provider 'vertex'".into(),
             retryable: false,
+            headers: Default::default(),
         })
     }
 }

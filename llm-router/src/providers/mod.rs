@@ -284,6 +284,10 @@ pub enum ProviderError {
         status: u16,
         message: String,
         retryable: bool,
+        /// The provider's response headers, empty for an error that did not come from a
+        /// response. A granted call reads `Retry-After` from them (`granted::replies`). Boxed so
+        /// the error stays small enough to return by value.
+        headers: Box<axum::http::HeaderMap>,
     },
     #[error("transport error: {0}")]
     Transport(String),
@@ -328,6 +332,9 @@ pub(crate) enum KeyOwner {
     Platform,
     /// The key stored with a custom provider in LLM router.
     CustomProvider,
+    /// A key someone else granted the caller ([`crate::grants`]): the provider's answers about it
+    /// are worded by [`crate::granted::replies`], not here.
+    Granted,
 }
 
 impl KeyOwner {
@@ -344,21 +351,29 @@ impl KeyOwner {
 /// reworded to say whose key it was and where to fix it, or `None` for any other failure.
 /// Stays a 502: the caller's own token is fine, and a 401 would send SDKs into a
 /// credential-refresh loop. The provider's raw body is in the attempt log, not here.
+///
+/// On a granted key every failure that concerns the account is reworded, not only a refused
+/// key (a 429, a 5xx, a spent account), and `None` still means the provider's answer describes
+/// the request and passes through.
 pub(crate) fn rejected_key_error(
     err: &ProviderError,
     provider: &str,
     owner: KeyOwner,
 ) -> Option<GatewayError> {
     let ProviderError::Status {
-        status, message, ..
+        status,
+        message,
+        headers,
+        ..
     } = err
     else {
         return None;
     };
-    if !matches!(status, 401 | 403) && !is_bad_key_400(*status, message) {
-        return None;
-    }
     let (whose, fix) = match owner {
+        KeyOwner::Granted => {
+            return crate::granted::replies::reply(provider, *status, headers, message);
+        }
+        _ if !matches!(status, 401 | 403) && !is_bad_key_400(*status, message) => return None,
         KeyOwner::User => (
             "the API key from your LLM config",
             "Update the key in LLM router.".to_string(),
@@ -489,7 +504,8 @@ mod tests {
             ProviderError::Status {
                 status: 503,
                 message: "x".into(),
-                retryable: true
+                retryable: true,
+                headers: Default::default()
             }
             .retryable()
         );
@@ -497,7 +513,8 @@ mod tests {
             !ProviderError::Status {
                 status: 400,
                 message: "x".into(),
-                retryable: false
+                retryable: false,
+                headers: Default::default()
             }
             .retryable()
         );
@@ -515,6 +532,7 @@ mod tests {
             status,
             message: message.into(),
             retryable: status == 429 || status >= 500,
+            headers: Default::default(),
         }
         .into()
     }
@@ -559,6 +577,7 @@ mod tests {
             status,
             message: message.into(),
             retryable: false,
+            headers: Default::default(),
         };
         let custom = rejected_key_error(
             &refused(403, "forbidden"),

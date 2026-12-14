@@ -577,6 +577,7 @@ mod tests {
             status,
             message: body.into(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
