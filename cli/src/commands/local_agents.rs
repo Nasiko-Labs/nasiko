@@ -689,6 +689,7 @@ pub fn connect(target: Option<&str>, options: &ConnectOptions) -> Result<()> {
         destination.as_ref(),
         prompter.as_ref(),
         &fetch_llm_configs,
+        &coding_agent_router::grant_covers_routing_agent,
     )?;
     verify_plan(
         &mut plan,
@@ -955,6 +956,7 @@ pub fn offer_reporting() -> Result<()> {
         destination.as_ref(),
         prompter.as_ref(),
         &fetch_llm_configs,
+        &coding_agent_router::grant_covers_routing_agent,
     )?;
     if !declined.is_empty() {
         integration::record_declined(&declined)?;
@@ -1015,6 +1017,7 @@ fn login_offer(
     destination: Option<&ReportingDestination>,
     prompter: &dyn Prompter,
     load_configs: &dyn Fn() -> Result<Vec<Value>>,
+    covered_by_grant: &dyn Fn(&str, Option<&str>) -> Result<bool>,
 ) -> Result<(Offer, Vec<&'static str>)> {
     if !prompter.interactive() {
         return Ok((Offer::NotAsked, Vec::new()));
@@ -1055,6 +1058,7 @@ fn login_offer(
         destination,
         prompter,
         load_configs,
+        covered_by_grant,
     )?;
     Ok((Offer::Accepted(plan), declined))
 }
@@ -1274,6 +1278,7 @@ fn build_plan(
     destination: Option<&ReportingDestination>,
     prompter: &dyn Prompter,
     load_configs: &dyn Fn() -> Result<Vec<Value>>,
+    covered_by_grant: &dyn Fn(&str, Option<&str>) -> Result<bool>,
 ) -> Result<Plan> {
     let mut agents: Vec<AgentPlan> = Vec::with_capacity(targets.len());
     for view in targets {
@@ -1345,7 +1350,16 @@ fn build_plan(
         let reconnecting = routed
             .iter()
             .any(|&i| agents[i].routing == RoutingStep::Connect { reconnect: true });
-        match choose_llm_config(options, prompter, load_configs, reconnecting)? {
+        // A key grant runs instead of any config, so it must cover every agent being routed.
+        let all_covered = || -> Result<bool> {
+            for &i in &routed {
+                if !covered_by_grant(agents[i].view.local.id, options.agent.as_deref())? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        match choose_llm_config(options, prompter, load_configs, &all_covered, reconnecting)? {
             Some(chosen) => {
                 choices.llm_config = chosen.reference;
                 choices.llm_config_label = chosen.label;
@@ -1790,6 +1804,7 @@ fn choose_llm_config(
     options: &ConnectOptions,
     prompter: &dyn Prompter,
     load_configs: &dyn Fn() -> Result<Vec<Value>>,
+    all_covered_by_grant: &dyn Fn() -> Result<bool>,
     reconnecting: bool,
 ) -> Result<Option<ConfigChoice>> {
     let keep_current = ConfigChoice {
@@ -1807,6 +1822,9 @@ fn choose_llm_config(
     }
     let configs = load_configs()?;
     if configs.is_empty() && !reconnecting {
+        if all_covered_by_grant()? {
+            return Ok(Some(keep_current));
+        }
         term::print_warning(&format!(
             "You have no LLM configs yet. Create one with `{}`.",
             term::cyan_stderr(&format!(
@@ -3301,7 +3319,14 @@ mod tests {
         prompter: &dyn Prompter,
         load_configs: &dyn Fn() -> Result<Vec<Value>>,
     ) -> Result<Plan> {
-        build_plan(targets, options, Some(&here()), prompter, load_configs)
+        build_plan(
+            targets,
+            options,
+            Some(&here()),
+            prompter,
+            load_configs,
+            &no_grant_expected,
+        )
     }
 
     fn configs() -> Result<Vec<Value>> {
@@ -3313,6 +3338,10 @@ mod tests {
 
     fn no_configs_expected() -> Result<Vec<Value>> {
         bail!("LLM configs must not be fetched here")
+    }
+
+    fn no_grant_expected(_: &str, _: Option<&str>) -> Result<bool> {
+        bail!("key grants must not be looked up here")
     }
 
     #[test]
@@ -3556,6 +3585,7 @@ mod tests {
             Some(&hosted()),
             prompter,
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap()
     }
@@ -3583,6 +3613,7 @@ mod tests {
             Some(&enterprise),
             &Scripted::new(&[false, true, true], &[]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         assert_eq!(
@@ -3658,6 +3689,7 @@ mod tests {
             Some(&unreachable()),
             &Unattended,
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         assert_eq!(plan.agents[0].reporting, ReportingStep::Keep);
@@ -3673,6 +3705,7 @@ mod tests {
             Some(&unreachable()),
             &Unattended,
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         assert_eq!(off.agents[0].reporting, TOKENS_ONLY);
@@ -3691,6 +3724,7 @@ mod tests {
             Some(&unreachable()),
             &Scripted::new(&[false, true], &[]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         assert_eq!(plan.agents[0].reporting, TOKENS_ONLY);
@@ -4977,6 +5011,7 @@ mod tests {
             Some(&here()),
             &Scripted::new(&[true, false], &[]).picking(&[0, 1], &[false, false]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         assert!(declined.is_empty());
@@ -5035,6 +5070,7 @@ mod tests {
             Some(&here()),
             &Scripted::new(&[], &[]).picking(&[], &[false, false]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
 
@@ -5054,6 +5090,7 @@ mod tests {
             Some(&here()),
             &Scripted::new(&[false], &[]).picking(&[0], &[false, false]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
 
@@ -5081,6 +5118,7 @@ mod tests {
             Some(&here()),
             &Scripted::new(&[true], &[]).picking(&[0], &[false]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         let mut plan = plan_of_offer(offer);
@@ -5095,6 +5133,7 @@ mod tests {
             Some(&here()),
             &Unattended,
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         assert!(matches!(offer, Offer::NotAsked));
@@ -5652,6 +5691,7 @@ mod tests {
             Some(&here()),
             &Scripted::new(&[false], &[]).picking(&[0, 1], &[false, false]),
             &no_configs_expected,
+            &no_grant_expected,
         )
         .unwrap();
         let plan = plan_of_offer(offer);

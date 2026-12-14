@@ -2,9 +2,10 @@
 //! and the settings each harness needs to actually go there.
 //!
 //! The harness images are generic. They carry no model, no provider and no endpoint, because
-//! those are the session user's: the model comes from the LLM config the router resolves for
-//! the session's agent, the user's own harness agent (the config attached to it, else the user's
-//! default, else the platform default), and the router and MCP gateway are reached with the sandbox's own
+//! those are the session user's: the model comes from the key grant that covers the session's
+//! agent, else from the LLM config the router resolves for it, the user's own harness agent (the
+//! config attached to it, else the user's default, else the platform default), and the router
+//! and MCP gateway are reached with the sandbox's own
 //! credentials ([`super::identity::session_env`]). What this module adds is the harness-specific
 //! shape of those settings — a config object for OpenCode, a `config.toml` for Codex, env for
 //! Claude Code — rendered per turn so a changed setting reaches a running sandbox on its next
@@ -75,7 +76,7 @@ impl ModelChoice {
 /// The model is the config's `model`, else its tier models in the router's own fallback order.
 /// A read failure logs and falls back to the platform default: the choice is a preference, and a
 /// turn that cannot read it should still run. A grant that refuses the agent, or cannot be read,
-/// falls through the same way: the router is the one that refuses the turn.
+/// falls through to the LLM config: the router is the one that refuses the turn.
 pub async fn model_choice_for_agent(
     db: &PgPool,
     grants: &dyn KeyGrants,

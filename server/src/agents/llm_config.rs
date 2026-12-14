@@ -7,7 +7,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use nasiko_llm_router::{
-    GatewayConfig, GatewayError, GrantOutlook,
+    GatewayConfig, GrantOutlook,
     auth::{DEFAULT_TTL_SECONDS, mint_agent_token, parse_algorithm},
 };
 use serde::{Deserialize, Serialize};
@@ -508,34 +508,49 @@ impl AgentRouting {
     }
 }
 
-/// [`resolve_agent_config`] behind the key-grant seam, which the router asks first too. A
-/// grant that covers the agent runs instead of any config, so the config is reported as not in
-/// use. A grant that refuses the agent is the answer: the router will refuse every call, and
-/// no config is shown that it will not read. For a coding agent the billed person is its owner.
-async fn resolve_agent_routing(
+/// What the key-grant seam says about the agent, which the router asks first too: the grant's
+/// `{provider, model}` when one covers the agent, `None` when none does. A grant that refuses
+/// the agent is the answer: the router will refuse every call, so this is a `403` in the
+/// server's own error shape. For a coding agent the billed person is its owner.
+async fn granted_key_for(
     state: &AppState,
     agent_id: Uuid,
+    owner: Uuid,
+) -> Result<Option<Value>, axum::response::Response> {
+    match state.key_grants.outlook_for(agent_id, owner).await {
+        Ok(GrantOutlook::Granted(grant)) => Ok(Some(
+            json!({"provider": grant.provider, "model": grant.model}),
+        )),
+        Ok(GrantOutlook::Refused(refusal)) => Err((
+            StatusCode::FORBIDDEN,
+            Json(json!({"error": refusal.message, "code": refusal.code, "on": refusal.on})),
+        )
+            .into_response()),
+        Ok(GrantOutlook::NotGranted) => Ok(None),
+        Err(error) => Err(error.into_response()),
+    }
+}
+
+/// [`resolve_agent_config`] behind a grant from [`granted_key_for`]: a grant that covers the
+/// agent runs instead of any config, so the config is reported as not in use.
+async fn routing_behind(
+    db: &sqlx::PgPool,
+    granted: Option<Value>,
     attached: Option<Uuid>,
     owner: Uuid,
-) -> Result<AgentRouting, axum::response::Response> {
-    match state.key_grants.outlook_for(agent_id, owner).await {
-        Ok(GrantOutlook::Granted(grant)) => Ok(AgentRouting {
+) -> AgentRouting {
+    if granted.is_some() {
+        return AgentRouting {
             config: None,
             source: "none",
-            granted: Some(json!({"provider": grant.provider, "model": grant.model})),
-        }),
-        Ok(GrantOutlook::Refused(refusal)) => {
-            Err(GatewayError::GrantRefused(refusal).into_response())
-        }
-        Ok(GrantOutlook::NotGranted) => {
-            let (config, source) = resolve_agent_config(&state.db, attached, owner).await;
-            Ok(AgentRouting {
-                config,
-                source,
-                granted: None,
-            })
-        }
-        Err(error) => Err(error.into_response()),
+            granted,
+        };
+    }
+    let (config, source) = resolve_agent_config(db, attached, owner).await;
+    AgentRouting {
+        config,
+        source,
+        granted: None,
     }
 }
 
@@ -608,10 +623,11 @@ pub(crate) async fn get_llm_config(
     let Some((attached, inbound_format, agent_pin)) = row else {
         return (StatusCode::NOT_FOUND, "agent not found").into_response();
     };
-    let routing = match resolve_agent_routing(&state, agent_id, attached, owner).await {
-        Ok(routing) => routing,
+    let granted = match granted_key_for(&state, agent_id, owner).await {
+        Ok(granted) => granted,
         Err(response) => return response,
     };
+    let routing = routing_behind(&state.db, granted, attached, owner).await;
     let mut body = json!({
         "agent_id": agent_id,
         "llm_config_id": attached,
@@ -721,6 +737,13 @@ async fn apply_llm_config_update(
     {
         Ok(owner) => owner,
         Err(resp) => return resp,
+    };
+
+    // Asked before any write: a grant that refuses (or a seam that cannot answer) must leave the
+    // agent exactly as it was, not answer 403 or 500 over a change that was already committed.
+    let granted = match granted_key_for(state, agent_id, owner).await {
+        Ok(granted) => granted,
+        Err(response) => return response,
     };
 
     // Attach / detach. A config must be owned by the AGENT owner (not the caller) so its secret
@@ -836,10 +859,7 @@ async fn apply_llm_config_update(
             .ok()
             .flatten();
     let (attached, agent_pin) = row.unwrap_or((None, None));
-    let routing = match resolve_agent_routing(state, agent_id, attached, owner).await {
-        Ok(routing) => routing,
-        Err(response) => return response,
-    };
+    let routing = routing_behind(&state.db, granted, attached, owner).await;
     let mut body = json!({
         "agent_id": agent_id,
         "llm_config_id": attached,

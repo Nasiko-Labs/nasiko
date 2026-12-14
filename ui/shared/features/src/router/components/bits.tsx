@@ -21,16 +21,21 @@ import type { RoutingSource } from '../types'
 export function KeySourceChip({ source, className }: { source: KeySource; className?: string }) {
   const user = source.kind === 'user'
   const Icon = user ? KeyRound : Building2
+  const label = user
+    ? copy.yourKey(source.secret)
+    : source.kind === 'granted'
+      ? copy.providedKey
+      : copy.platformKey
   return (
     <span
-      title={user ? copy.yourKey(source.secret) : copy.platformKey}
+      title={label}
       className={cn(
         'inline-flex max-w-full items-center gap-1 rounded-md border border-border bg-muted px-1.5 py-0.5 text-xs text-muted-foreground',
         className,
       )}
     >
       <Icon className="size-3 shrink-0" aria-hidden />
-      <span className="truncate">{user ? copy.yourKey(source.secret) : copy.platformKey}</span>
+      <span className="truncate">{label}</span>
     </span>
   )
 }
@@ -62,13 +67,15 @@ export function Warn({
 export function SourceBadge({
   source,
   viewerIsOwner = true,
+  granted = false,
 }: {
   source: RoutingSource
   viewerIsOwner?: boolean
+  granted?: boolean
 }) {
   return (
     <Badge variant="outline" data-source={source}>
-      {sourceLabel(source, viewerIsOwner)}
+      {sourceLabel(source, viewerIsOwner, granted)}
     </Badge>
   )
 }

@@ -302,7 +302,7 @@ function Body({
     )
   }
 
-  const sentence = routingSentence(routing.llm_config, routing.pinned_model)
+  const sentence = routingSentence(routing.llm_config, routing.pinned_model, routing.granted)
   const cfg = routing.llm_config
 
   return (
@@ -314,16 +314,16 @@ function Body({
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4 text-sm">
         <dl className="grid grid-cols-[7rem_minmax(0,1fr)] gap-x-3 gap-y-2">
           <dt className="text-muted-foreground">{copy.labelSource}</dt>
-          <dd>{sourceLabel(routing.source, isOwner)}</dd>
+          <dd>{sourceLabel(routing.source, isOwner, !!routing.granted)}</dd>
           <dt className="text-muted-foreground">{copy.labelProvider}</dt>
-          <dd>{cfg?.provider ?? copy.none}</dd>
+          <dd>{cfg?.provider ?? routing.granted?.provider ?? copy.none}</dd>
           <dt className="text-muted-foreground">{copy.labelModel}</dt>
           <dd>
             <SentenceText sentence={sentence} full />
           </dd>
           <dt className="text-muted-foreground">{copy.labelKey}</dt>
           <dd>
-            <KeySourceChip source={keySource(cfg)} />
+            <KeySourceChip source={keySource(cfg, routing.granted)} />
           </dd>
           <dt className="text-muted-foreground">{copy.labelFallbacks}</dt>
           <dd>

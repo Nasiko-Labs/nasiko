@@ -40,7 +40,7 @@ export function configPin(c: RoutingConfig): string | null {
   return c.pinned_model || c.model || null
 }
 
-type SentenceKind = 'override' | 'pinned' | 'tiered' | 'single' | 'none'
+type SentenceKind = 'granted' | 'override' | 'pinned' | 'tiered' | 'single' | 'none'
 
 export interface Sentence {
   kind: SentenceKind
@@ -52,8 +52,16 @@ export interface Sentence {
   tiers: string[]
 }
 
+/** The key grant that covers an agent (`AgentRouting.granted`): it runs instead of any config or pin. */
+export type GrantedKey = NonNullable<AgentRouting['granted']>
+
 /** The one routing sentence rows, sheets and the agent card share (plan §4.7). */
-export function routingSentence(config: RoutingConfig | null, agentPin: string | null): Sentence {
+export function routingSentence(
+  config: RoutingConfig | null,
+  agentPin: string | null,
+  granted: GrantedKey | null = null,
+): Sentence {
+  if (granted) return one('granted', copy.provided(granted.provider, granted.model))
   if (agentPin) return one('override', copy.overridden(agentPin))
   if (!config) return one('none', copy.noConfig)
   const pin = configPin(config)
@@ -78,10 +86,15 @@ const one = (kind: SentenceKind, text: string): Sentence => ({
 
 // ─── keys and fallbacks ─────────────────────────────────────────────────────
 
-export type KeySource = { kind: 'user'; secret: string } | { kind: 'platform' }
+export type KeySource =
+  { kind: 'user'; secret: string } | { kind: 'platform' } | { kind: 'granted' }
 
-/** A config with a saved key pays with it; no config, or no key name, uses the platform key. */
-export function keySource(config: RoutingConfig | null): KeySource {
+/** A config with a saved key pays with it; no config, or no key name, uses the platform key; a grant pays instead of both. */
+export function keySource(
+  config: RoutingConfig | null,
+  granted: GrantedKey | null = null,
+): KeySource {
+  if (granted) return { kind: 'granted' }
   return config?.api_key_secret_name
     ? { kind: 'user', secret: config.api_key_secret_name }
     : { kind: 'platform' }
@@ -207,7 +220,7 @@ export function affects(
   const ok = rows.flatMap((r) => (r.state === 'ok' ? [r.routing] : []))
   const attached = ok.filter((r) => r.source === 'attached' && r.llm_config_id === config.id).length
   const onDefault = ok.filter((r) => r.source === 'owner-default').length
-  const none = ok.filter((r) => r.source === 'none').length
+  const none = ok.filter((r) => r.source === 'none' && !r.granted).length
   const n =
     kind === 'edit'
       ? attached + (config.is_default ? onDefault : 0)

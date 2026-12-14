@@ -91,13 +91,13 @@ function Card({
         <Skeleton className="h-10" />
       ) : (
         <div className="flex flex-wrap items-center gap-2">
-          <SourceBadge source={routing.source} viewerIsOwner={owner} />
+          <SourceBadge source={routing.source} viewerIsOwner={owner} granted={!!routing.granted} />
           <SentenceText
-            sentence={routingSentence(routing.llm_config, routing.pinned_model)}
+            sentence={routingSentence(routing.llm_config, routing.pinned_model, routing.granted)}
             full
             className="min-w-0"
           />
-          <KeySourceChip source={keySource(routing.llm_config)} />
+          <KeySourceChip source={keySource(routing.llm_config, routing.granted)} />
           <Button
             size="sm"
             variant="ghost"
