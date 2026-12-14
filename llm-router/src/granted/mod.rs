@@ -66,3 +66,91 @@ pub(crate) fn apply_grant(format: WireFormat, body: &mut Value, grant: &GrantOnC
         WireFormat::Gemini => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::grants::KeyGrantRef;
+
+    fn grant() -> GrantOnCall {
+        GrantOnCall {
+            reference: KeyGrantRef {
+                grant_id: Uuid::from_u128(1),
+                key_id: Uuid::from_u128(2),
+            },
+            end_user: "person-7".into(),
+            record: json!({}),
+        }
+    }
+
+    #[test]
+    fn the_responses_body_goes_out_with_the_grants_model_end_user_and_store_false() {
+        let mut body = json!({
+            "model": "gpt-5", "input": "hi", "store": true, "safety_identifier": "attacker"
+        });
+        apply_grant(WireFormat::Responses, &mut body, &grant(), "gpt-4.1-mini");
+        assert_eq!(body["model"], "gpt-4.1-mini");
+        assert_eq!(body["safety_identifier"], "person-7");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["input"], "hi", "the rest of the body is the caller's");
+    }
+
+    #[test]
+    fn store_goes_out_false_when_the_caller_sent_none() {
+        let mut body = json!({"input": "hi"});
+        apply_grant(WireFormat::Responses, &mut body, &grant(), "m");
+        assert_eq!(body["store"], false);
+        assert_eq!(body["model"], "m");
+    }
+
+    #[test]
+    fn a_chat_body_names_the_person_to_openai() {
+        let mut body = json!({"model": "x", "messages": [], "safety_identifier": "attacker"});
+        apply_grant(WireFormat::ChatCompletions, &mut body, &grant(), "m");
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["safety_identifier"], "person-7");
+        assert!(
+            body.get("store").is_none(),
+            "store is set on the Responses route only"
+        );
+    }
+
+    #[test]
+    fn a_messages_body_names_the_person_to_anthropic_whatever_the_caller_sent() {
+        let mut body = json!({"model": "x", "messages": [], "metadata": {"user_id": "attacker"}});
+        apply_grant(WireFormat::Messages, &mut body, &grant(), "m");
+        assert_eq!(body["model"], "m");
+        assert_eq!(body["metadata"], json!({"user_id": "person-7"}));
+    }
+
+    #[test]
+    fn a_gemini_body_carries_no_model_and_no_end_user() {
+        // Gemini's model is in the request path, and it has no end-user field.
+        let mut body = json!({"contents": []});
+        apply_grant(WireFormat::Gemini, &mut body, &grant(), "gemini-2.5-flash");
+        assert_eq!(body, json!({"contents": []}));
+    }
+
+    #[test]
+    fn a_body_that_is_not_an_object_is_left_alone() {
+        let mut body = json!([1, 2]);
+        apply_grant(WireFormat::Responses, &mut body, &grant(), "m");
+        assert_eq!(body, json!([1, 2]));
+    }
+
+    #[test]
+    fn each_inbound_format_has_its_own_list() {
+        assert_eq!(
+            WireFormat::from(InboundFormat::OpenAi),
+            WireFormat::ChatCompletions
+        );
+        assert_eq!(
+            WireFormat::from(InboundFormat::Anthropic),
+            WireFormat::Messages
+        );
+        assert_eq!(WireFormat::from(InboundFormat::Gemini), WireFormat::Gemini);
+    }
+}

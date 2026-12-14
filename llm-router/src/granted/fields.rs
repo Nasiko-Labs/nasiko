@@ -399,3 +399,592 @@ static GEMINI_GENERATION: Fields = Fields(&[
     ("logprobs", None),           // the same
     ("thinkingConfig", None),     // reasoning setting
 ]);
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// The field a refused body is named by, or `None` when the body is admitted.
+    fn refusal(format: WireFormat, body: Value) -> Option<String> {
+        match check_fields(format, &body) {
+            Ok(()) => None,
+            Err(GatewayError::NotAvailableOnGrantedKey(what)) => Some(what),
+            Err(other) => panic!("a refusal of the wrong kind: {other}"),
+        }
+    }
+
+    fn assert_admitted(format: WireFormat, body: Value) {
+        let refused = refusal(format, body.clone());
+        assert_eq!(refused, None, "{format:?} refused an admitted body: {body}");
+    }
+
+    fn assert_refused(format: WireFormat, body: Value, named: &str) {
+        let refused = refusal(format, body.clone());
+        assert_eq!(
+            refused.as_deref(),
+            Some(named),
+            "{format:?} should refuse {body} naming {named}"
+        );
+    }
+
+    /// `body` with `extra` merged into its top level.
+    fn with(mut body: Value, extra: Value) -> Value {
+        body.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        body
+    }
+
+    fn chat() -> Value {
+        json!({"messages": [{"role": "user", "content": "hello"}]})
+    }
+
+    fn responses() -> Value {
+        json!({"input": "hello"})
+    }
+
+    fn messages() -> Value {
+        json!({"max_tokens": 10, "messages": [{"role": "user", "content": "hello"}]})
+    }
+
+    fn gemini() -> Value {
+        json!({"contents": [{"role": "user", "parts": [{"text": "hello"}]}]})
+    }
+
+    /// What every format refuses, whatever it is called there: another model or route, plugins, a
+    /// tier, a stored object, a background run (TRD 8.4).
+    fn refused_everywhere() -> [(&'static str, Value); 6] {
+        [
+            ("models", json!(["openai/gpt-4o", "anthropic/claude"])),
+            ("route", json!("fallback")),
+            ("plugins", json!([{"id": "web"}])),
+            ("service_tier", json!("priority")),
+            ("previous_response_id", json!("resp_123")),
+            ("background", json!(true)),
+        ]
+    }
+
+    // ── a field that is not on the list ──────────────────────────────────────────────────────
+
+    #[test]
+    fn a_field_not_on_the_list_is_refused_by_name_on_every_format() {
+        for (format, base) in [
+            (WireFormat::ChatCompletions, chat()),
+            (WireFormat::Responses, responses()),
+            (WireFormat::Messages, messages()),
+            (WireFormat::Gemini, gemini()),
+        ] {
+            for (field, value) in refused_everywhere() {
+                assert_refused(format, with(base.clone(), json!({ field: value })), field);
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_a_provider_adds_next_month_is_refused_until_someone_has_looked_at_it() {
+        for (format, base) in [
+            (WireFormat::ChatCompletions, chat()),
+            (WireFormat::Responses, responses()),
+            (WireFormat::Messages, messages()),
+            (WireFormat::Gemini, gemini()),
+        ] {
+            assert_refused(
+                format,
+                with(base, json!({"a_field_from_next_month": 1})),
+                "a_field_from_next_month",
+            );
+        }
+    }
+
+    #[test]
+    fn a_null_member_is_read_as_absent_by_every_format() {
+        // SDKs send `null` for fields never set; every provider reads it as absent.
+        assert_admitted(
+            WireFormat::Responses,
+            with(
+                responses(),
+                json!({"previous_response_id": null, "conversation": null}),
+            ),
+        );
+        assert_admitted(
+            WireFormat::ChatCompletions,
+            json!({"messages": [{"role": "user", "content": "hi", "audio": null}], "models": null}),
+        );
+        assert_admitted(
+            WireFormat::Messages,
+            with(messages(), json!({"container": null})),
+        );
+        assert_admitted(
+            WireFormat::Gemini,
+            with(gemini(), json!({"cachedContent": null})),
+        );
+        // A value is still a value.
+        assert_refused(
+            WireFormat::Responses,
+            with(responses(), json!({"previous_response_id": "resp_1"})),
+            "previous_response_id",
+        );
+    }
+
+    #[test]
+    fn a_nested_field_is_named_with_its_path() {
+        assert_refused(
+            WireFormat::ChatCompletions,
+            json!({"messages": [
+                {"role": "user", "content": "hi"},
+                {"role": "user", "content": [{"type": "file", "file": {"file_id": "file-1"}}]},
+            ]}),
+            "messages[1].content[0].file.file_id",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": [
+                {"role": "user", "content": [{"type": "input_file", "file_id": "file-1"}]},
+            ]}),
+            "input[0].content[0].file_id",
+        );
+        assert_refused(
+            WireFormat::Messages,
+            json!({"messages": [{"role": "user", "content": [
+                {"type": "document", "source": {"type": "file", "file_id": "file_1"}},
+            ]}]}),
+            "messages[0].content[0].source.file_id",
+        );
+        assert_refused(
+            WireFormat::Gemini,
+            json!({"contents": [{"role": "user", "parts": [
+                {"fileData": {"fileUri": "files/abc", "mimeType": "application/pdf"}},
+            ]}]}),
+            "contents[0].parts[0].fileData",
+        );
+    }
+
+    // ── provider-run tools ───────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn a_tool_the_provider_runs_is_refused_on_every_format() {
+        for kind in [
+            "code_interpreter",
+            "image_generation",
+            "file_search",
+            "mcp",
+            "computer_use_preview",
+        ] {
+            let tool = json!({"type": kind});
+            assert_refused(
+                WireFormat::ChatCompletions,
+                with(chat(), json!({"tools": [tool.clone()]})),
+                &format!("tools[0] (type \"{kind}\")"),
+            );
+            assert_refused(
+                WireFormat::Responses,
+                with(responses(), json!({"tools": [tool]})),
+                &format!("tools[0] (type \"{kind}\")"),
+            );
+        }
+        for kind in ["code_execution_20250522", "bash_20250124", "mcp_toolset"] {
+            assert_refused(
+                WireFormat::Messages,
+                with(messages(), json!({"tools": [{"type": kind, "name": "x"}]})),
+                &format!("tools[0] (type \"{kind}\")"),
+            );
+        }
+        for tool in [
+            "codeExecution",
+            "urlContext",
+            "googleSearchRetrieval",
+            "fileSearch",
+            "retrieval",
+        ] {
+            assert_refused(
+                WireFormat::Gemini,
+                with(gemini(), json!({"tools": [{ tool: {} }]})),
+                &format!("tools[0].{tool}"),
+            );
+        }
+    }
+
+    #[test]
+    fn a_provider_run_tool_inside_a_namespace_is_refused_too() {
+        assert_refused(
+            WireFormat::Responses,
+            with(
+                responses(),
+                json!({"tools": [{"type": "namespace", "name": "mcp__x", "tools": [
+                    {"type": "function", "name": "ok", "parameters": {"type": "object"}},
+                    {"type": "code_interpreter"},
+                ]}]}),
+            ),
+            "tools[0].tools[1] (type \"code_interpreter\")",
+        );
+    }
+
+    #[test]
+    fn a_tool_the_callers_agent_runs_is_admitted() {
+        let function = json!({"type": "function", "function": {"name": "Read", "parameters": {"type": "object"}}});
+        assert_admitted(
+            WireFormat::ChatCompletions,
+            with(
+                chat(),
+                json!({"tools": [function, {"type": "custom", "custom": {"name": "patch"}}]}),
+            ),
+        );
+        assert_admitted(
+            WireFormat::Responses,
+            with(
+                responses(),
+                json!({"tools": [
+                    {"type": "function", "name": "Read", "parameters": {"type": "object"}},
+                    {"type": "custom", "name": "apply_patch"},
+                    {"type": "local_shell"},
+                    {"type": "namespace", "name": "mcp__nasiko", "tools": [
+                        {"type": "function", "name": "nasiko_call_tool", "parameters": {"type": "object"}},
+                    ]},
+                ]}),
+            ),
+        );
+        // A Messages tool with no `type` is one the caller's agent runs.
+        assert_admitted(
+            WireFormat::Messages,
+            with(
+                messages(),
+                json!({"tools": [
+                    {"name": "Read", "input_schema": {"type": "object"}},
+                    {"type": "custom", "name": "Edit", "input_schema": {"type": "object"}},
+                ]}),
+            ),
+        );
+        assert_admitted(
+            WireFormat::Gemini,
+            with(
+                gemini(),
+                json!({"tools": [{"functionDeclarations": [{"name": "Read"}]}]}),
+            ),
+        );
+    }
+
+    // ── web search is the one provider-run tool admitted ─────────────────────────────────────
+
+    #[test]
+    fn web_search_is_admitted_on_anthropic_openai_responses_and_gemini() {
+        assert_admitted(
+            WireFormat::Messages,
+            with(
+                messages(),
+                json!({"tools": [{"type": "web_search_20250305", "name": "web_search", "max_uses": 3}]}),
+            ),
+        );
+        // Anthropic's versions differ only by date.
+        assert_admitted(
+            WireFormat::Messages,
+            with(
+                messages(),
+                json!({"tools": [{"type": "web_search_20260209", "name": "web_search"}]}),
+            ),
+        );
+        for kind in ["web_search", "web_search_preview"] {
+            assert_admitted(
+                WireFormat::Responses,
+                with(responses(), json!({"tools": [{"type": kind}]})),
+            );
+        }
+        assert_admitted(
+            WireFormat::Gemini,
+            with(gemini(), json!({"tools": [{"googleSearch": {}}]})),
+        );
+    }
+
+    #[test]
+    fn openrouter_web_plugin_is_refused() {
+        // The plugin is a choice among paid search engines, not the provider's own search.
+        assert_refused(
+            WireFormat::ChatCompletions,
+            with(
+                chat(),
+                json!({"plugins": [{"id": "web", "max_results": 5}]}),
+            ),
+            "plugins",
+        );
+        assert_refused(
+            WireFormat::ChatCompletions,
+            with(chat(), json!({"web_search_options": {}})),
+            "web_search_options",
+        );
+        assert_refused(
+            WireFormat::ChatCompletions,
+            with(
+                chat(),
+                json!({"tools": [{"type": "openrouter:web_search"}]}),
+            ),
+            "tools[0] (type \"openrouter:web_search\")",
+        );
+    }
+
+    // ── objects stored at the provider ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_reference_to_an_object_stored_at_the_provider_is_refused() {
+        // Responses: an item reference, a conversation, a stored prompt, a file id.
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": [{"type": "item_reference", "id": "msg_1"}]}),
+            "input[0] (type \"item_reference\")",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            with(responses(), json!({"conversation": "conv_1"})),
+            "conversation",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            with(responses(), json!({"prompt": {"id": "pmpt_1"}})),
+            "prompt",
+        );
+        // An item with only an `id` is read by OpenAI as an item reference.
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": [{"id": "msg_1"}]}),
+            "input[0] (no type)",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": [{"id": "msg_1", "type": null}]}),
+            "input[0] (no type)",
+        );
+        // Anthropic: a file id and a container upload.
+        assert_refused(
+            WireFormat::Messages,
+            json!({"max_tokens": 5, "messages": [{"role": "user", "content": [
+                {"type": "container_upload", "file_id": "file_1"},
+            ]}]}),
+            "messages[0].content[0].file_id",
+        );
+        assert_refused(
+            WireFormat::Messages,
+            with(messages(), json!({"container": "container_1"})),
+            "container",
+        );
+        // Gemini: cached content.
+        assert_refused(
+            WireFormat::Gemini,
+            with(gemini(), json!({"cachedContent": "cachedContents/abc"})),
+            "cachedContent",
+        );
+    }
+
+    #[test]
+    fn an_item_with_a_role_and_no_type_is_a_message() {
+        assert_admitted(
+            WireFormat::Responses,
+            json!({"input": [
+                {"role": "user", "content": "hi"},
+                {"role": "user", "type": null, "content": "again"},
+            ]}),
+        );
+    }
+
+    // ── a service tier, a background run ─────────────────────────────────────────────────────
+
+    #[test]
+    fn a_service_tier_is_refused_by_the_name_each_format_gives_it() {
+        assert_refused(
+            WireFormat::ChatCompletions,
+            with(chat(), json!({"service_tier": "flex"})),
+            "service_tier",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            with(responses(), json!({"service_tier": "priority"})),
+            "service_tier",
+        );
+        assert_refused(
+            WireFormat::Messages,
+            with(messages(), json!({"service_tier": "auto"})),
+            "service_tier",
+        );
+        assert_refused(
+            WireFormat::Gemini,
+            with(gemini(), json!({"serviceTier": "priority"})),
+            "serviceTier",
+        );
+    }
+
+    // ── store ────────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn store_true_is_refused_and_false_is_admitted() {
+        for (format, base) in [
+            (WireFormat::ChatCompletions, chat()),
+            (WireFormat::Responses, responses()),
+        ] {
+            assert_refused(
+                format,
+                with(base.clone(), json!({"store": true})),
+                "store: true",
+            );
+            assert_admitted(format, with(base.clone(), json!({"store": false})));
+            assert_admitted(format, with(base, json!({"store": null})));
+        }
+    }
+
+    // ── what is admitted ─────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_conversation_and_every_setting_on_the_list_is_admitted_on_chat_completions() {
+        assert_admitted(
+            WireFormat::ChatCompletions,
+            json!({
+                "model": "gpt-4o", "stream": true, "stream_options": {"include_usage": true},
+                "messages": [
+                    {"role": "system", "content": "rules"},
+                    {"role": "user", "name": "a", "content": [
+                        {"type": "text", "text": "look", "cache_control": {"type": "ephemeral"}},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                        {"type": "input_audio", "input_audio": {"data": "AAAA", "format": "wav"}},
+                        {"type": "video_url", "video_url": {"url": "https://example.test/v.mp4"}},
+                        {"type": "file", "file": {"file_data": "data:application/pdf;base64,AAAA", "filename": "a.pdf"}},
+                    ]},
+                    {"role": "assistant", "content": null, "refusal": null, "reasoning_content": "t",
+                     "annotations": [], "reasoning": "t", "reasoning_details": [],
+                     "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": "{}"}}]},
+                    {"role": "tool", "tool_call_id": "c1", "content": "done"},
+                ],
+                "tool_choice": "auto", "parallel_tool_calls": true,
+                "temperature": 0.2, "top_p": 0.9, "frequency_penalty": 0, "presence_penalty": 0,
+                "logit_bias": {}, "seed": 1, "n": 1, "logprobs": true, "top_logprobs": 2,
+                "max_tokens": 10, "max_completion_tokens": 10, "stop": ["x"],
+                "response_format": {"type": "json_object"}, "reasoning_effort": "low",
+                "reasoning": {"effort": "low"}, "verbosity": "low", "prompt_cache_key": "k",
+                "safety_identifier": "someone", "store": false, "usage": {"include": true},
+            }),
+        );
+    }
+
+    #[test]
+    fn the_conversation_and_every_setting_on_the_list_is_admitted_on_responses() {
+        assert_admitted(
+            WireFormat::Responses,
+            json!({
+                "model": "gpt-5", "instructions": "rules", "stream": true,
+                "stream_options": {"include_obfuscation": false},
+                "input": [
+                    {"role": "developer", "content": [{"type": "input_text", "text": "rules"}]},
+                    {"role": "user", "content": [
+                        {"type": "input_text", "text": "look"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "low"},
+                        {"type": "input_file", "file_data": "AAAA", "filename": "a.pdf"},
+                        {"type": "input_file", "file_url": "https://example.test/a.pdf"},
+                    ]},
+                    {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "AAAA"},
+                    {"type": "message", "role": "assistant", "id": "msg_1", "status": "completed",
+                     "phase": "final_answer", "content": [{"type": "output_text", "text": "ok",
+                     "annotations": [], "logprobs": []}, {"type": "refusal", "refusal": "no"}]},
+                    {"type": "function_call", "call_id": "c1", "name": "f", "namespace": "n", "arguments": "{}"},
+                    {"type": "function_call_output", "call_id": "c1", "output": "done"},
+                    {"type": "custom_tool_call", "call_id": "c2", "name": "patch", "input": "x"},
+                    {"type": "custom_tool_call_output", "call_id": "c2",
+                     "output": [{"type": "input_text", "text": "ok"}]},
+                    {"type": "local_shell_call", "call_id": "c3", "action": {"type": "exec", "command": ["ls"]}},
+                    {"type": "local_shell_call_output", "call_id": "c3", "output": "x"},
+                    {"type": "web_search_call", "id": "ws_1", "status": "completed", "action": {"type": "search"}},
+                ],
+                "tools": [{"type": "web_search"}], "tool_choice": "auto", "parallel_tool_calls": true,
+                "max_tool_calls": 4, "temperature": 0.2, "top_p": 0.9, "top_logprobs": 2,
+                "max_output_tokens": 100, "truncation": "disabled",
+                "text": {"verbosity": "low"}, "reasoning": {"effort": "high"},
+                "include": ["reasoning.encrypted_content"], "prompt_cache_key": "k",
+                "safety_identifier": "someone", "store": false,
+                "client_metadata": {"cli_version": "0.48.0"},
+            }),
+        );
+    }
+
+    #[test]
+    fn the_conversation_and_every_setting_on_the_list_is_admitted_on_messages() {
+        assert_admitted(
+            WireFormat::Messages,
+            json!({
+                "model": "claude-sonnet-4-5", "max_tokens": 100, "stream": true,
+                "system": [{"type": "text", "text": "rules", "cache_control": {"type": "ephemeral"}}],
+                "messages": [
+                    {"role": "user", "content": [
+                        {"type": "text", "text": "look", "citations": []},
+                        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}},
+                        {"type": "image", "source": {"type": "url", "url": "https://example.test/a.png"}},
+                        {"type": "document", "title": "t", "context": "c", "citations": {"enabled": true},
+                         "source": {"type": "content", "content": [{"type": "text", "text": "body"}]}},
+                    ]},
+                    {"role": "assistant", "content": [
+                        {"type": "thinking", "thinking": "t", "signature": "s"},
+                        {"type": "redacted_thinking", "data": "AAAA"},
+                        {"type": "tool_use", "id": "t1", "name": "Read", "input": {}},
+                        {"type": "web_search_tool_result", "tool_use_id": "t2", "content": [
+                            {"type": "web_search_result", "url": "https://example.test", "title": "x",
+                             "page_age": "1d", "encrypted_content": "AAAA"}]},
+                    ]},
+                    {"role": "user", "content": [
+                        {"type": "tool_result", "tool_use_id": "t1", "is_error": false,
+                         "content": [{"type": "text", "text": "ok"}], "cache_control": {"type": "ephemeral"}},
+                    ]},
+                ],
+                "tools": [{"name": "Read", "input_schema": {"type": "object"}}],
+                "tool_choice": {"type": "auto"}, "temperature": 0.2, "top_p": 0.9, "top_k": 5,
+                "stop_sequences": ["x"], "thinking": {"type": "enabled", "budget_tokens": 1024},
+                "output_config": {"effort": "high"}, "output_format": {"type": "json_schema"},
+                "context_management": {"edits": []}, "cache_control": {"type": "ephemeral"},
+                "metadata": {"user_id": "someone"},
+            }),
+        );
+        // `metadata` carries the end-user id and nothing else.
+        assert_refused(
+            WireFormat::Messages,
+            with(
+                messages(),
+                json!({"metadata": {"user_id": "a", "tenant": "b"}}),
+            ),
+            "metadata.tenant",
+        );
+    }
+
+    #[test]
+    fn the_conversation_and_every_setting_on_the_list_is_admitted_on_gemini() {
+        assert_admitted(
+            WireFormat::Gemini,
+            json!({
+                "systemInstruction": {"parts": [{"text": "rules"}]},
+                "system_instruction": {"parts": [{"text": "rules"}]},
+                "contents": [
+                    {"role": "user", "parts": [
+                        {"text": "look"},
+                        {"inlineData": {"mimeType": "image/png", "data": "AAAA"}, "videoMetadata": {"startOffset": "1s"}},
+                    ]},
+                    {"role": "model", "parts": [
+                        {"text": "t", "thought": true, "thoughtSignature": "s"},
+                        {"functionCall": {"name": "f", "args": {}}},
+                    ]},
+                    {"role": "user", "parts": [{"functionResponse": {"name": "f", "response": {}}}]},
+                ],
+                "tools": [{"functionDeclarations": [{"name": "f"}]}, {"googleSearch": {}}],
+                "toolConfig": {"functionCallingConfig": {"mode": "AUTO"}},
+                "safetySettings": [{"category": "HARM_CATEGORY_HARASSMENT", "threshold": "BLOCK_NONE"}],
+                "generationConfig": {
+                    "stopSequences": ["x"], "responseMimeType": "application/json",
+                    "responseSchema": {}, "responseJsonSchema": {}, "candidateCount": 1,
+                    "maxOutputTokens": 10, "temperature": 0.2, "topP": 0.9, "topK": 5, "seed": 1,
+                    "presencePenalty": 0, "frequencyPenalty": 0, "responseLogprobs": true,
+                    "logprobs": 2, "thinkingConfig": {"thinkingBudget": 128},
+                },
+            }),
+        );
+        // Audio and image output are billed above the price list.
+        for field in ["responseModalities", "speechConfig", "imageConfig"] {
+            assert_refused(
+                WireFormat::Gemini,
+                with(gemini(), json!({"generationConfig": { field: "x" }})),
+                &format!("generationConfig.{field}"),
+            );
+        }
+    }
+}

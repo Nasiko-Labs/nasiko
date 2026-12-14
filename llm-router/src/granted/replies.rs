@@ -290,3 +290,686 @@ pub(crate) fn strip_account_headers(headers: &mut HeaderMap) {
         headers.remove(name);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use axum::response::IntoResponse;
+    use serde_json::json;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::grants::{GrantAnswer, GrantOutlook, GrantRequest};
+
+    const PROVIDERS: [&str; 4] = ["openai", "anthropic", "gemini", "openrouter"];
+
+    fn none() -> HeaderMap {
+        HeaderMap::new()
+    }
+
+    fn with_retry_after(seconds: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_str(seconds).unwrap());
+        headers
+    }
+
+    fn verdict(provider: &str, status: u16, headers: &HeaderMap, body: Value) -> ProviderVerdict {
+        classify(provider, status, headers, &body.to_string())
+    }
+
+    fn rate_limited(retry_after: Option<&str>) -> ProviderVerdict {
+        ProviderVerdict::RateLimited {
+            retry_after: retry_after.map(|seconds| HeaderValue::from_str(seconds).unwrap()),
+        }
+    }
+
+    // ── TRD 8.5 signal table: OpenAI ─────────────────────────────────────────────────────────
+
+    #[test]
+    fn openai_429_with_error_type_insufficient_quota_is_out_of_credit() {
+        let body = json!({"error": {"type": "insufficient_quota", "code": "x", "message": "You exceeded your current quota"}});
+        assert_eq!(
+            verdict("openai", 429, &none(), body),
+            ProviderVerdict::OutOfCredit
+        );
+    }
+
+    #[test]
+    fn openai_429_with_a_spend_error_code_is_out_of_credit() {
+        for code in [
+            "credit_balance_exhausted",
+            "organization_spend_limit_exceeded",
+            "project_spend_limit_exceeded",
+            "api_key_spend_limit_exceeded",
+            "organization_usage_limit_exceeded",
+        ] {
+            let body = json!({"error": {"type": "invalid_request_error", "code": code}});
+            assert_eq!(
+                verdict("openai", 429, &none(), body),
+                ProviderVerdict::OutOfCredit,
+                "{code}"
+            );
+        }
+    }
+
+    #[test]
+    fn openai_429_that_is_a_rate_limit_keeps_its_retry_after() {
+        let body = json!({"error": {"type": "tokens", "code": "rate_limit_exceeded",
+            "message": "Rate limit reached for gpt-4o in organization org-secret"}});
+        assert_eq!(
+            verdict("openai", 429, &with_retry_after("7"), body),
+            rate_limited(Some("7"))
+        );
+    }
+
+    #[test]
+    fn openai_spend_codes_are_read_only_on_a_429() {
+        // A 400 that quotes the words is the request's business, not the account's.
+        let body = json!({"error": {"type": "insufficient_quota", "code": "insufficient_quota"}});
+        assert_eq!(
+            verdict("openai", 400, &none(), body),
+            ProviderVerdict::RequestError
+        );
+    }
+
+    // ── Anthropic ────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn anthropic_402_is_out_of_credit() {
+        let body = json!({"type": "error", "error": {"type": "billing_error", "message": "x"}});
+        assert_eq!(
+            verdict("anthropic", 402, &none(), body),
+            ProviderVerdict::OutOfCredit
+        );
+        // Whatever the body says.
+        assert_eq!(
+            classify("anthropic", 402, &none(), "not json"),
+            ProviderVerdict::OutOfCredit
+        );
+    }
+
+    #[test]
+    fn anthropic_error_type_billing_error_is_out_of_credit() {
+        let body = json!({"type": "error", "error": {"type": "billing_error", "message": "x"}});
+        assert_eq!(
+            verdict("anthropic", 400, &none(), body),
+            ProviderVerdict::OutOfCredit
+        );
+    }
+
+    #[test]
+    fn anthropic_429_with_enforced_spend_limit_reached_is_out_of_credit() {
+        let body = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "x",
+            "details": {"error_code": "enforced_spend_limit_reached"}}});
+        assert_eq!(
+            verdict("anthropic", 429, &none(), body),
+            ProviderVerdict::OutOfCredit
+        );
+    }
+
+    #[test]
+    fn anthropic_429_that_is_a_rate_limit_keeps_its_retry_after() {
+        let body = json!({"type": "error", "error": {"type": "rate_limit_error", "message": "x"}});
+        assert_eq!(
+            verdict("anthropic", 429, &with_retry_after("30"), body),
+            rate_limited(Some("30"))
+        );
+    }
+
+    // ── Gemini ───────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn gemini_402_is_out_of_credit() {
+        let body = json!({"error": {"code": 402, "message": "x"}});
+        assert_eq!(
+            verdict("gemini", 402, &none(), body),
+            ProviderVerdict::OutOfCredit
+        );
+    }
+
+    #[test]
+    fn gemini_400_for_a_bad_key_is_key_rejected() {
+        let by_reason = json!({"error": {"code": 400, "status": "INVALID_ARGUMENT",
+            "message": "something else", "details": [{"reason": "API_KEY_INVALID"}]}});
+        assert_eq!(
+            verdict("gemini", 400, &none(), by_reason),
+            ProviderVerdict::KeyRejected
+        );
+        let by_message = json!({"error": {"code": 400,
+            "message": "API key not valid. Please pass a valid API key."}});
+        assert_eq!(
+            verdict("gemini", 400, &none(), by_message),
+            ProviderVerdict::KeyRejected
+        );
+        // Inside a stream the adapter keeps only the message.
+        assert_eq!(
+            classify(
+                "gemini",
+                400,
+                &none(),
+                "API key not valid. Please pass a valid API key."
+            ),
+            ProviderVerdict::KeyRejected
+        );
+    }
+
+    #[test]
+    fn gemini_400_that_only_quotes_the_words_does_not_mark_the_key() {
+        // A 400 echoes the request, so any caller could put the words in it.
+        for body in [
+            json!({"error": {"code": 400, "message": "Unsupported MIME type: audio/API_KEY_INVALID"}}),
+            json!({"error": {"code": 400, "message": "Invalid value at 'x': API key not valid"}}),
+        ] {
+            assert_eq!(
+                verdict("gemini", 400, &none(), body),
+                ProviderVerdict::RequestError
+            );
+        }
+        assert_eq!(
+            classify(
+                "gemini",
+                400,
+                &none(),
+                "Unsupported MIME type: audio/API_KEY_INVALID"
+            ),
+            ProviderVerdict::RequestError
+        );
+    }
+
+    #[test]
+    fn gemini_429_is_a_rate_limit_even_when_it_is_a_spend_limit() {
+        // Gemini reports a spend limit as the same 429 as a rate limit: not told apart.
+        let body = json!({"error": {"code": 429, "status": "RESOURCE_EXHAUSTED",
+            "message": "You exceeded your current quota"}});
+        assert_eq!(
+            verdict("gemini", 429, &with_retry_after("12"), body),
+            rate_limited(Some("12"))
+        );
+    }
+
+    // ── OpenRouter ───────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn openrouter_402_with_no_retry_after_is_out_of_credit() {
+        let body = json!({"error": {"code": 402, "message": "Payment required"}});
+        assert_eq!(
+            verdict("openrouter", 402, &none(), body),
+            ProviderVerdict::OutOfCredit
+        );
+    }
+
+    #[test]
+    fn openrouter_402_with_a_retry_after_is_not_told_apart_from_any_4xx() {
+        let body = json!({"error": {"code": 402, "message": "x"}});
+        assert_eq!(
+            verdict("openrouter", 402, &with_retry_after("5"), body),
+            ProviderVerdict::RequestError
+        );
+    }
+
+    #[test]
+    fn openrouter_403_naming_a_budget_or_key_limit_is_out_of_credit() {
+        for source in ["budget", "key", "Key Limit", "org_budget", "api_key_limit"] {
+            let body = json!({"error": {"code": 403, "message": "x",
+                "metadata": {"limit_source": source}}});
+            assert_eq!(
+                verdict("openrouter", 403, &none(), body),
+                ProviderVerdict::OutOfCredit,
+                "{source}"
+            );
+        }
+    }
+
+    #[test]
+    fn openrouter_403_naming_no_limit_is_forbidden() {
+        for body in [
+            json!({"error": {"code": 403, "message": "x", "metadata": {"limit_source": "region"}}}),
+            json!({"error": {"code": 403, "message": "model not permitted"}}),
+        ] {
+            assert_eq!(
+                verdict("openrouter", 403, &none(), body),
+                ProviderVerdict::Forbidden
+            );
+        }
+    }
+
+    // ── the rows every provider shares ───────────────────────────────────────────────────────
+
+    #[test]
+    fn a_401_is_a_rejected_key_on_every_provider() {
+        for provider in PROVIDERS {
+            assert_eq!(
+                classify(provider, 401, &none(), r#"{"error":{"message":"bad key"}}"#),
+                ProviderVerdict::KeyRejected,
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_403_that_is_none_of_the_above_is_forbidden_on_every_provider() {
+        for provider in PROVIDERS {
+            assert_eq!(
+                classify(
+                    provider,
+                    403,
+                    &none(),
+                    r#"{"error":{"message":"no access to model"}}"#
+                ),
+                ProviderVerdict::Forbidden,
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_429_is_a_rate_limit_with_the_providers_retry_after_on_every_provider() {
+        for provider in PROVIDERS {
+            assert_eq!(
+                classify(provider, 429, &with_retry_after("9"), "{}"),
+                rate_limited(Some("9")),
+                "{provider}"
+            );
+            assert_eq!(
+                classify(provider, 429, &none(), "{}"),
+                rate_limited(None),
+                "{provider}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_5xx_is_an_upstream_failure_on_every_provider() {
+        for provider in PROVIDERS {
+            for status in [500, 502, 503, 529] {
+                assert_eq!(
+                    classify(provider, status, &none(), "boom"),
+                    ProviderVerdict::Upstream5xx,
+                    "{provider} {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn any_other_4xx_describes_the_request_on_every_provider() {
+        for provider in PROVIDERS {
+            for status in [400, 404, 409, 413, 422] {
+                assert_eq!(
+                    classify(
+                        provider,
+                        status,
+                        &none(),
+                        r#"{"error":{"message":"too long"}}"#
+                    ),
+                    ProviderVerdict::RequestError,
+                    "{provider} {status}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_provider_with_no_signals_of_its_own_is_read_by_status_alone() {
+        assert_eq!(
+            classify("vertex", 401, &none(), ""),
+            ProviderVerdict::KeyRejected
+        );
+        assert_eq!(
+            classify("vertex", 400, &none(), ""),
+            ProviderVerdict::RequestError
+        );
+    }
+
+    // ── what the caller is told ──────────────────────────────────────────────────────────────
+
+    fn gateway_reply(provider: &str, status: u16, headers: &HeaderMap, body: &str) -> GatewayError {
+        reply(provider, status, headers, body)
+            .unwrap_or_else(|| panic!("{provider} {status} should be reworded"))
+    }
+
+    async fn body_of(error: GatewayError) -> (StatusCode, HeaderMap, Value) {
+        let response = error.into_response();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        (
+            parts.status,
+            parts.headers,
+            serde_json::from_slice(&bytes).unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_answers_502_with_its_own_code_and_marks_it_rejected() {
+        for provider in PROVIDERS {
+            let error = gateway_reply(
+                provider,
+                401,
+                &none(),
+                r#"{"error":{"message":"Incorrect API key provided: sk-live-secret"}}"#,
+            );
+            assert_eq!(
+                error.key_failure(),
+                Some(KeyFailure::Rejected),
+                "{provider}"
+            );
+            let (status, _, body) = body_of(error).await;
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{provider}");
+            assert_eq!(body["error"]["code"], "provider_key_rejected", "{provider}");
+            let message = body["error"]["message"].as_str().unwrap();
+            assert!(message.contains("rejected a key"), "{message}");
+            assert!(message.contains("Ask an administrator"), "{message}");
+            assert!(!message.contains("sk-live-secret"), "{message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_spent_account_answers_502_with_its_own_code_and_marks_it_out_of_credit() {
+        let cases = [
+            (
+                "openai",
+                429,
+                r#"{"error":{"type":"insufficient_quota","message":"org-secret is out"}}"#,
+            ),
+            (
+                "anthropic",
+                402,
+                r#"{"error":{"type":"billing_error","message":"org-secret is out"}}"#,
+            ),
+            (
+                "gemini",
+                402,
+                r#"{"error":{"message":"org-secret is out"}}"#,
+            ),
+            (
+                "openrouter",
+                402,
+                r#"{"error":{"message":"org-secret is out"}}"#,
+            ),
+        ];
+        for (provider, status, body) in cases {
+            let error = gateway_reply(provider, status, &none(), body);
+            assert_eq!(
+                error.key_failure(),
+                Some(KeyFailure::OutOfCredit),
+                "{provider}"
+            );
+            let (status, _, body) = body_of(error).await;
+            // Neither a 402 (a Budget is used up) nor a 429 (retry).
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{provider}");
+            assert_eq!(
+                body["error"]["code"], "provider_account_out_of_credit",
+                "{provider}"
+            );
+            assert!(
+                !body.to_string().contains("org-secret"),
+                "{provider}: {body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_403_and_a_5xx_answer_502_with_neutral_text_and_mark_nothing() {
+        for provider in PROVIDERS {
+            for status in [403, 500, 503] {
+                let error = gateway_reply(
+                    provider,
+                    status,
+                    &none(),
+                    r#"{"error":{"message":"org-secret lacks region"}}"#,
+                );
+                assert_eq!(error.key_failure(), None, "{provider} {status}");
+                let (status_out, _, body) = body_of(error).await;
+                assert_eq!(status_out, StatusCode::BAD_GATEWAY, "{provider} {status}");
+                assert_eq!(body["error"]["message"], NEUTRAL, "{provider} {status}");
+                assert!(
+                    !body.to_string().contains("org-secret"),
+                    "{provider} {status}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_429_keeps_its_status_and_retry_after_with_the_gateways_own_text() {
+        for provider in PROVIDERS {
+            let error = gateway_reply(
+                provider,
+                429,
+                &with_retry_after("11"),
+                r#"{"error":{"message":"Rate limit reached in organization org-secret: Limit 30000"}}"#,
+            );
+            assert_eq!(error.key_failure(), None, "{provider}");
+            let (status, headers, body) = body_of(error).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{provider}");
+            assert_eq!(headers[RETRY_AFTER], "11", "{provider}");
+            assert_eq!(body["error"]["message"], RATE_LIMITED, "{provider}");
+            assert!(!body.to_string().contains("org-secret"), "{provider}");
+        }
+    }
+
+    #[test]
+    fn a_429_with_no_retry_after_sends_none() {
+        let error = gateway_reply("openai", 429, &none(), "{}");
+        let response = error.into_response();
+        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(!response.headers().contains_key(RETRY_AFTER));
+    }
+
+    #[test]
+    fn a_failure_that_describes_the_request_is_not_reworded() {
+        for provider in PROVIDERS {
+            for status in [400, 404, 413, 422] {
+                assert!(
+                    reply(
+                        provider,
+                        status,
+                        &none(),
+                        r#"{"error":{"code":"context_length_exceeded"}}"#
+                    )
+                    .is_none(),
+                    "{provider} {status} passes through"
+                );
+            }
+        }
+    }
+
+    // ── a stream's own failure event (the Responses route) ───────────────────────────────────
+
+    #[test]
+    fn a_failure_event_is_worded_from_its_error_code() {
+        let key = |code| stream_event_reply(code).key_failure();
+        assert_eq!(key(Some("invalid_api_key")), Some(KeyFailure::Rejected));
+        assert_eq!(
+            key(Some("insufficient_quota")),
+            Some(KeyFailure::OutOfCredit)
+        );
+        for code in OPENAI_SPENT_CODES {
+            assert_eq!(key(Some(code)), Some(KeyFailure::OutOfCredit), "{code}");
+        }
+        // A rate limit and anything else mark nothing.
+        assert_eq!(key(Some("rate_limit_exceeded")), None);
+        assert_eq!(key(Some("server_error")), None);
+        assert_eq!(key(None), None);
+        assert_eq!(
+            stream_event_reply(Some("rate_limit_exceeded")).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert_eq!(
+            stream_event_reply(Some("server_error")).status(),
+            StatusCode::BAD_GATEWAY
+        );
+        assert_eq!(stream_event_reply(None).to_string(), NEUTRAL);
+    }
+
+    // ── headers ──────────────────────────────────────────────────────────────────────────────
+
+    #[test]
+    fn the_providers_account_headers_are_removed_and_the_rest_kept() {
+        let mut headers = HeaderMap::new();
+        for name in [
+            "openai-organization",
+            "openai-project",
+            "anthropic-organization-id",
+            "retry-after",
+            "x-ratelimit-limit-requests",
+            "x-ratelimit-remaining-tokens",
+            "anthropic-ratelimit-requests-limit",
+            "anthropic-ratelimit-tokens-reset",
+            "x-codex-primary-used-percent",
+            "x-codex-secondary-reset-at",
+        ] {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static("secret"),
+            );
+        }
+        for name in [
+            "content-type",
+            "x-request-id",
+            "openai-model",
+            "x-codex-turn-state",
+        ] {
+            headers.insert(
+                HeaderName::from_static(name),
+                HeaderValue::from_static("kept"),
+            );
+        }
+        strip_account_headers(&mut headers);
+        let mut left: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
+        left.sort_unstable();
+        assert_eq!(
+            left,
+            [
+                "content-type",
+                "openai-model",
+                "x-codex-turn-state",
+                "x-request-id"
+            ]
+        );
+    }
+
+    // ── marking the key ──────────────────────────────────────────────────────────────────────
+
+    /// Records what it is told about a key.
+    #[derive(Default)]
+    struct Keeper {
+        told: Mutex<Vec<(KeyGrantRef, KeyFailure)>>,
+    }
+
+    #[async_trait]
+    impl KeyGrants for Keeper {
+        async fn grant_for(&self, _: &GrantRequest<'_>) -> Result<GrantAnswer, GatewayError> {
+            Ok(GrantAnswer::NotGranted)
+        }
+        async fn outlook_for(&self, _: Uuid, _: Uuid) -> Result<GrantOutlook, GatewayError> {
+            Ok(GrantOutlook::NotGranted)
+        }
+        async fn key_failed(&self, reference: KeyGrantRef, failure: KeyFailure) {
+            self.told.lock().unwrap().push((reference, failure));
+        }
+    }
+
+    fn reference() -> KeyGrantRef {
+        KeyGrantRef {
+            grant_id: Uuid::from_u128(1),
+            key_id: Uuid::from_u128(2),
+        }
+    }
+
+    fn status_error(status: u16, body: &str) -> ProviderError {
+        ProviderError::Status {
+            status,
+            message: body.into(),
+            retryable: false,
+            headers: Box::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_key_is_marked_once_and_only_for_an_answer_about_the_key() {
+        let cases = [
+            (401, "", Some(KeyFailure::Rejected)),
+            (402, "", None), // openai: a 402 is not one of its signals
+            (
+                429,
+                r#"{"error":{"type":"insufficient_quota"}}"#,
+                Some(KeyFailure::OutOfCredit),
+            ),
+            (429, "{}", None),
+            (403, "{}", None),
+            (500, "{}", None),
+            (400, "{}", None),
+        ];
+        for (status, body, expected) in cases {
+            let keeper = Keeper::default();
+            granted_error(&keeper, reference(), "openai", status_error(status, body)).await;
+            let told = keeper.told.lock().unwrap().clone();
+            let expected: Vec<_> = expected
+                .map(|failure| (reference(), failure))
+                .into_iter()
+                .collect();
+            assert_eq!(told, expected, "openai {status} {body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failure_that_describes_the_request_comes_back_in_the_providers_words() {
+        let keeper = Keeper::default();
+        let body = r#"{"error":{"code":"context_length_exceeded","message":"maximum context length is 128000 tokens"}}"#;
+        let error = granted_error(&keeper, reference(), "openai", status_error(400, body)).await;
+        assert_eq!(error.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            error.to_string().contains("maximum context length"),
+            "{error}"
+        );
+        assert!(keeper.told.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_failure_inside_a_stream_is_always_in_the_gateways_words() {
+        // The status line was sent long ago, so even a 400 has no request error to pass through.
+        let keeper = Keeper::default();
+        let error = stream_failure(
+            &keeper,
+            reference(),
+            "gemini",
+            &status_error(400, "context too long for org-secret"),
+        )
+        .await;
+        assert_eq!(error.to_string(), NEUTRAL);
+        assert!(keeper.told.lock().unwrap().is_empty());
+
+        let error = stream_failure(
+            &keeper,
+            reference(),
+            "gemini",
+            &ProviderError::Transport("connection reset by org-secret".into()),
+        )
+        .await;
+        assert_eq!(error.to_string(), NEUTRAL);
+        assert!(keeper.told.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_ends_on_a_rejected_key_or_a_spent_account_marks_the_key() {
+        let keeper = Keeper::default();
+        stream_failure(
+            &keeper,
+            reference(),
+            "gemini",
+            &status_error(400, "API key not valid. Please pass a valid API key."),
+        )
+        .await;
+        stream_failure(&keeper, reference(), "gemini", &status_error(402, "x")).await;
+        assert_eq!(
+            keeper.told.lock().unwrap().clone(),
+            [
+                (reference(), KeyFailure::Rejected),
+                (reference(), KeyFailure::OutOfCredit)
+            ]
+        );
+    }
+}
