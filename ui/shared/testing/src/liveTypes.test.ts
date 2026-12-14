@@ -107,6 +107,7 @@ const WIRE: Record<string, z.ZodType> = {
     sub: z.string(),
     username: z.string(),
     is_superuser: z.boolean(),
+    can_manage_users: z.boolean().optional(),
   }) satisfies z.ZodType<Me>,
   '/api/observability/finops/spend-timeseries': envelope(
     z.object({

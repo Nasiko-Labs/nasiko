@@ -2,7 +2,26 @@
  * Settings' pure rules (plans/feat-settings.md §3), each mirroring nasiko-cloud-rs `43833316` so a form says what the
  * server would say before the request goes out. Tested in `logic.test.ts`.
  */
+import type { SettingsCapability, SettingsSection } from '@nasiko/app-core/edition/edition'
+import { canManageUsers, type Me } from '@nasiko/data-access/auth'
+import { CORE_REQUIRES, CORE_SECTIONS } from './search'
 import { SETTINGS_FIELDS, type Settings, type SettingsField } from './types'
+
+// ─── who may open what ───────────────────────────────────────────────────────
+
+export const hasCapability = (me: Me | undefined, c: SettingsCapability): boolean =>
+  c === 'superuser' ? me?.is_superuser === true : canManageUsers(me)
+
+/** The `/settings?section=` keys the caller may open: the core's and a layer's, each by its `requires`. */
+export function allowedSections(
+  me: Me | undefined,
+  layer: readonly Pick<SettingsSection, 'key' | 'requires'>[],
+): Set<string> {
+  return new Set([
+    ...CORE_SECTIONS.filter((k) => hasCapability(me, CORE_REQUIRES[k])),
+    ...layer.filter((s) => hasCapability(me, s.requires ?? 'superuser')).map((s) => s.key),
+  ])
+}
 
 // ─── workspace settings (oss/server/src/settings.rs) ────────────────────────
 
@@ -14,17 +33,22 @@ export const valuesOf = (s: Settings): SettingsValues =>
     SETTINGS_FIELDS.map((k) => [k, s[k] == null ? '' : String(s[k])]),
   ) as SettingsValues
 
+/** Columns the PUT writes that the form never shows: always sent back as freshly read. */
+const KEPT_FIELDS = ['default_embedding_provider', 'default_embedding_model'] as const
+
 /**
  * The PUT body. `update_settings` writes every column, so the body carries all of them: the fields the user edited
  * from the form, every other one from a FRESH read, so another admin's save (or a column the form never showed) is
- * sent back unchanged instead of overwritten with the page's stale copy or nulled (ST-2).
+ * sent back unchanged instead of overwritten with the page's stale copy or nulled (ST-2). Leaving the embedding pair
+ * out would read as clearing it, which the server refuses with 428 `embedding_change_requires_confirmation`.
  */
 export function settingsBody(
   fresh: Settings,
   values: SettingsValues,
   edited: ReadonlySet<SettingsField>,
-): Record<SettingsField, string | null> {
-  const body = {} as Record<SettingsField, string | null>
+): Record<SettingsField | (typeof KEPT_FIELDS)[number], string | null> {
+  const body = {} as Record<SettingsField | (typeof KEPT_FIELDS)[number], string | null>
+  for (const k of KEPT_FIELDS) body[k] = fresh[k] ?? null
   for (const k of SETTINGS_FIELDS) {
     if (!edited.has(k)) {
       body[k] = fresh[k] ?? null

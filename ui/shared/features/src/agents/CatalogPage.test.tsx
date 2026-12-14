@@ -7,6 +7,7 @@ import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { describe, expect, it } from 'vitest'
+import { configureMocks } from '@nasiko/mocks/handlers'
 import { ADMIN_ID } from '@nasiko/mocks/seed-harness'
 import { seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
@@ -49,6 +50,22 @@ describe('catalog', () => {
     await userEvent.click(screen.getByRole('switch', { name: /Coding harnesses/ }))
     await waitFor(() => expect(cards().length).toBeGreaterThan(live.length))
     expect(screen.getAllByText('Coding harness').length).toBeGreaterThan(0)
+  })
+
+  it.each([
+    ['an admin', true],
+    ['a member', false],
+  ])('reads owner names (GET /api/users) for %s: %s', async (_, orgAdmin) => {
+    configureMocks({ superuser: false, orgAdmin })
+    const reqs = recordRequests()
+    try {
+      renderApp('/agents')
+      await firstCard()
+      expect(reqs.urls.some((u) => u.pathname === '/api/users')).toBe(orgAdmin)
+    } finally {
+      reqs.stop()
+      configureMocks({ superuser: null, orgAdmin: false })
+    }
   })
 
   it('search filters by name, and a miss offers Clear search', async () => {

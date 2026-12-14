@@ -9,8 +9,9 @@
  *   `/settings?section=` for the sections of the one form.
  * - Security: (EE: Single sign-on), Secrets (`/settings/secrets`), then a layer's `personalSettingsLinks` (its own
  *   routes), each listed once its own `available` check, when it has one, answers true.
- * A layer's rows come from the `settingsSections` slot, placed after the row they name. A member sees Secrets only:
- * the workspace sections are superuser-gated on the API. A `personalSettingsLinks` row with `group: 'workspace'` sits
+ * A layer's rows come from the `settingsSections` slot, placed after the row they name. Each section is listed to
+ * whoever its API lets in (`CORE_REQUIRES`, a layer section's `requires`): an admin sees General, Flow limits and
+ * Registry, the creator every section too, a member Secrets only. A `personalSettingsLinks` row with `group: 'workspace'` sits
  * in Workspace, after those sections, and shows the group to a member too. This is the sidebar's Organization → Settings.
  * With `account`, the same layout holds the account's own settings (the account menu's Settings): Appearance
  * (`/account/appearance`; the lab's, this browser's mode and theme) and Password (`/account/password`; Change
@@ -39,7 +40,8 @@ import { meQuery } from '@nasiko/data-access/auth'
 import { useMediaQuery } from '@nasiko/ui/lib/useMediaQuery'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from './copy'
-import { CORE_SECTIONS } from './search'
+import { hasCapability } from './logic'
+import { CORE_REQUIRES, CORE_SECTIONS } from './search'
 
 interface Row {
   key: string
@@ -76,7 +78,7 @@ export function SettingsLayout({
   const [sheetOpen, setSheetOpen] = useState(false)
   const { settingsSections, personalSettingsLinks } = useSlots()
   const location = useRouterState({ select: (s) => s.location })
-  const admin = me.data?.is_superuser === true
+  const can = (c: Parameters<typeof hasCapability>[1]) => hasCapability(me.data, c)
   const userId = me.data?.sub
   const linkChecks = useQueries({
     queries: personalSettingsLinks.map((l): UseQueryOptions<boolean> =>
@@ -86,29 +88,31 @@ export function SettingsLayout({
     ),
   })
   const links = personalSettingsLinks.filter((l, i) => !l.available || linkChecks[i]?.data === true)
-  // Every user's own, like Secrets — never gated by `admin` (personalSettingsLinks is a plain nav link to the layer's
+  // Every user's own, like Secrets — never gated by a capability (personalSettingsLinks is a plain nav link to the layer's
   // own route, not a `/settings?section=` page).
   const linkRows = (g: 'workspace' | 'security' | 'account') =>
     links
       .filter((l) => (l.group ?? 'security') === g)
       .map((l): Row => ({ key: l.key, label: l.label, to: l.to, reloadDocument: l.reloadDocument }))
   // A layer's section with its own `available` check is listed once that answers true (EE: Memory recall, absent
-  // while memory is off). Asked only for an admin, who alone sees the sections.
+  // while memory is off). Asked only of a caller the section's `requires` lets in.
+  const allowed = (s: SettingsSection) => can(s.requires ?? 'superuser')
   const sectionChecks = useQueries({
     queries: settingsSections.map((s): UseQueryOptions<boolean> =>
-      s.available && admin && userId
+      s.available && allowed(s) && userId
         ? s.available(userId)
         : { queryKey: ['settings-section', s.key], queryFn: skipToken },
     ),
   })
   const sections = settingsSections.filter(
-    (s, i) => !s.available || sectionChecks[i]?.data === true,
+    (s, i) => allowed(s) && (!s.available || sectionChecks[i]?.data === true),
   )
   const inGroup = (g: 'workspace' | 'security') => sections.filter((s) => s.group === g)
+  const coreSections = CORE_SECTIONS.filter((k) => can(CORE_REQUIRES[k]))
   const workspaceRows = [
-    ...(admin
+    ...(coreSections.length
       ? withLayer(
-          CORE_SECTIONS.flatMap((k): Row[] => [
+          coreSections.flatMap((k): Row[] => [
             {
               key: k,
               label: copy.sections[k].label,
@@ -116,8 +120,9 @@ export function SettingsLayout({
               // General is the default: its link carries no section.
               section: k === 'general' ? undefined : k,
             },
-            // A sub-page after Flow limits (plans/feat-context-optimization.md F4): its own route and read.
-            ...(k === 'limits'
+            // A sub-page after Flow limits (plans/feat-context-optimization.md F4): its own route and read,
+            // superuser-only on the API (`PUT /api/settings/context-tiers`).
+            ...(k === 'limits' && can('superuser')
               ? [
                   {
                     key: 'optimization-tiers',
@@ -154,7 +159,7 @@ export function SettingsLayout({
           key: 'security',
           label: copy.nav.security,
           rows: [
-            ...withLayer([], admin ? inGroup('security') : []),
+            ...withLayer([], inGroup('security')),
             { key: 'secrets', label: copy.secrets.title, to: '/settings/secrets' },
             ...linkRows('security'),
           ],

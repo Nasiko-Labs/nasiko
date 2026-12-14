@@ -527,7 +527,7 @@ export function useUsage24h(enabled: boolean) {
   })
 }
 
-/** Superusers only (users router is behind require_superuser). */
+/** Admins and superusers (the users router is behind require_user_manager); pass `canManageUsers(me)`. */
 export function useUsers(enabled: boolean) {
   return useQuery({
     queryKey: agentKeys.users,

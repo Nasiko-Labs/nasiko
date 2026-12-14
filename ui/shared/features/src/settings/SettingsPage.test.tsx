@@ -10,7 +10,9 @@ import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
+afterEach(() =>
+  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
+)
 
 const T = { timeout: 12000 }
 const f = copy.fields
@@ -88,6 +90,8 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
     expect(put?.body).toEqual({
       registry_url: 'https://registry.example.com',
       catalog_tabs: 'devops, finance',
+      default_embedding_provider: null,
+      default_embedding_model: null,
     })
     bodies.stop()
     // The fresh form shows the saved row, and saves again.
@@ -174,6 +178,38 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
         .getAllByRole('link')
         .map((l) => l.textContent),
     ).toEqual(['Secrets'])
+  })
+
+  it('opens General for an admin who is not the creator, without the superuser-only sections', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings')
+    expect(await screen.findByRole('heading', { level: 1, name: 'General' }, T)).toBeInTheDocument()
+    expect(
+      within(await sectionNav())
+        .getAllByRole('link')
+        .map((l) => l.textContent),
+    ).toEqual(['General', 'Flow limits', 'Registry', 'Secrets'])
+  })
+
+  it('lets an admin save the registry', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings?section=registry')
+    const url = await screen.findByLabelText(f.registry_url.label, {}, T)
+    await userEvent.type(url, 'registry.example.com')
+    await userEvent.click(screen.getByRole('button', { name: copy.save }))
+    expect(await screen.findByText(copy.saved, {}, T)).toBeInTheDocument()
+  })
+
+  it('shows an admin General for a superuser-only section asked for by URL', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings?section=mcp')
+    expect(await screen.findByRole('heading', { level: 1, name: 'General' }, T)).toBeInTheDocument()
+  })
+
+  it('sends an admin from Optimization tiers to their own settings, as before', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    const { router } = renderApp('/settings/optimization-tiers')
+    await waitFor(() => expect(router.state.location.pathname).toBe('/optimization'), T)
   })
 
   it('the account menu’s Settings opens Account settings: Appearance, Password and Keyboard shortcuts', async () => {

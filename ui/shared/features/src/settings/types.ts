@@ -24,6 +24,9 @@ export const settingsSchema = z.looseObject({
   flow_timeout_secs: int,
   registry_url: text,
   catalog_tabs: text,
+  // Not form fields: read so a save sends them back unchanged (logic.ts `settingsBody`).
+  default_embedding_provider: text,
+  default_embedding_model: text,
 })
 export type Settings = z.infer<typeof settingsSchema>
 

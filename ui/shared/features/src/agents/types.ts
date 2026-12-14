@@ -75,7 +75,7 @@ export interface UserSearchResult {
   display_name: string
 }
 
-/** `GET /api/users` (users/routes.rs `UserRow`, superuser only), inside `{data, total}`. */
+/** `GET /api/users` (users/routes.rs `UserRow`, admin or superuser: `require_user_manager`), inside `{data, total}`. */
 export interface UserRow {
   id: string
   username: string

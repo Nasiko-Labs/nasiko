@@ -3,9 +3,11 @@
  * shows them: General, Flow limits and Registry are sections of ONE form with one Save changes, so an edit in one
  * section survives a switch to another and is saved with the rest. A layer's section (EE: Single sign-on) renders
  * instead, with the form kept mounted (hidden) so its edits survive that switch too.
- * Admin-only (the route redirects everyone else to Secrets).
+ * Admins only (the route redirects everyone else to Secrets); a section the caller may not open (`allowedSections`)
+ * shows General instead, as an unknown one does.
  */
 import { zodResolver } from '@hookform/resolvers/zod'
+import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { useId, useState } from 'react'
 import { useForm } from 'react-hook-form'
@@ -18,13 +20,14 @@ import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { PanelError } from '@nasiko/ui/composites/panel'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Input } from '@nasiko/ui/primitives/input'
+import { meQuery } from '@nasiko/data-access/auth'
 import { ApiError } from '@nasiko/data-access/client'
 import { useSaveSettings, useSettings } from './api'
 import { BuiltinMcpSection } from './BuiltinMcpSection'
 import { ComposioSection } from './ComposioSection'
 import { SettingRow, SettingRows } from './components/SettingRow'
 import { copy } from './copy'
-import { registryProblem, valuesOf, type SettingsValues } from './logic'
+import { allowedSections, registryProblem, valuesOf, type SettingsValues } from './logic'
 import { CORE_SECTIONS, type CoreSection, type SettingsSearch } from './search'
 import { SETTINGS_FIELDS, type RunningField, type Settings, type SettingsField } from './types'
 
@@ -78,13 +81,16 @@ export function SettingsPage({
   setSearch: (patch: Partial<SettingsSearch>) => void
 }) {
   const { settingsSections } = useSlots()
+  const me = useQuery(meQuery)
+  const allowed = allowedSections(me.data, settingsSections)
   const settings = useSettings()
   // A saved form is replaced by a fresh one on the saved row: under the React Compiler a reset() form stops
   // reaching its fields (plans/feat-settings.md §3).
   const [saves, setSaves] = useState(0)
-  const layer = settingsSections.find((s) => s.key === search.section)
-  const section: CoreSection = (CORE_SECTIONS as readonly string[]).includes(search.section ?? '')
-    ? (search.section as CoreSection)
+  const open = search.section && allowed.has(search.section) ? search.section : undefined
+  const layer = settingsSections.find((s) => s.key === open)
+  const section: CoreSection = (CORE_SECTIONS as readonly string[]).includes(open ?? '')
+    ? (open as CoreSection)
     : 'general'
   const head = copy.sections[section]
   return (

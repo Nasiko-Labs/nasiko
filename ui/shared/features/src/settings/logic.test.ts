@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { copy } from './copy'
 import {
   ago,
+  allowedSections,
   configsUsing,
   registryProblem,
   secretNameProblem,
@@ -22,8 +23,22 @@ describe('settingsBody (update_settings writes every column)', () => {
       catalog_tabs: ' finance ',
     }
     const body = settingsBody(fresh, values, new Set(['catalog_tabs'] as const))
-    expect(Object.keys(body).sort()).toEqual([...SETTINGS_FIELDS].sort())
-    expect(body).toEqual({ ...fresh, catalog_tabs: 'finance' })
+    expect(Object.keys(body).sort()).toEqual(
+      [...SETTINGS_FIELDS, 'default_embedding_model', 'default_embedding_provider'].sort(),
+    )
+    expect(body).toEqual({
+      ...fresh,
+      catalog_tabs: 'finance',
+      default_embedding_provider: null,
+      default_embedding_model: null,
+    })
+  })
+
+  it('sends the embedding pair back as read, so a save never reads as clearing it (428)', () => {
+    const stored = { ...fresh, default_embedding_provider: 'openai', default_embedding_model: 'e3' }
+    const body = settingsBody(stored, valuesOf(stored), new Set(['catalog_tabs'] as const))
+    expect(body.default_embedding_provider).toBe('openai')
+    expect(body.default_embedding_model).toBe('e3')
   })
 
   it('sends a cleared field as null, never undefined', () => {
@@ -37,6 +52,25 @@ describe('settingsBody (update_settings writes every column)', () => {
   it('reads nulls as empty fields, and never what the server runs', () => {
     const values = valuesOf({ registry_url: null, max_flow_depth: 5, default_provider: 'openai' })
     expect(values).toEqual({ registry_url: '', catalog_tabs: '' })
+  })
+})
+
+describe('allowedSections (each section as its API gates it)', () => {
+  const me = (is_superuser: boolean, can_manage_users?: boolean) => ({
+    sub: 'u',
+    username: 'u',
+    is_superuser,
+    can_manage_users,
+  })
+  const layer = [{ key: 'license', requires: 'manage_users' as const }, { key: 'sso' }]
+  it.each([
+    ['creator', me(true, true), ['general', 'limits', 'registry', 'mcp', 'license', 'sso']],
+    ['admin', me(false, true), ['general', 'limits', 'registry', 'license']],
+    ['member', me(false, false), []],
+    ['an older server, no flag', me(false), []],
+    ['signed out', undefined, []],
+  ])('%s', (_, who, keys) => {
+    expect([...allowedSections(who, layer)]).toEqual(keys)
   })
 })
 

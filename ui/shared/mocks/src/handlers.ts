@@ -464,19 +464,26 @@ export interface SessionUser {
   id: string
   username: string
   is_superuser: boolean
+  /** `AuthService::can_manage_users`: superuser or an admin role. Absent: the superuser flag. */
+  can_manage_users?: boolean
 }
+/** Whether the seed admin, when not a superuser, is still an admin (`configureMocks({ orgAdmin })`); else a member. */
+let fixedOrgAdmin = false
 /** An edition's mocks may keep their own session (`configureMocks({ session })`); null: the viewer. */
 let editionSession: (() => SessionUser) | null = null
 function sessionUser(): SessionUser {
   if (editionSession) return editionSession()
   const v = viewer()
   // The seed admin's flag follows `?superuser=0` / configureMocks({ superuser }) (v1c DX2).
+  const su = v.id === ADMIN_ID ? superuser() : v.is_superuser
   return {
     id: v.id,
     username: v.username,
-    is_superuser: v.id === ADMIN_ID ? superuser() : v.is_superuser,
+    is_superuser: su,
+    can_manage_users: su || (v.id === ADMIN_ID ? fixedOrgAdmin : v.role === 'admin'),
   }
 }
+const managesUsers = (u: SessionUser) => u.can_manage_users ?? u.is_superuser
 
 /** The signed-in user as `custom_providers::usable_by` sees them. */
 function providerViewer(): ProviderViewer {
@@ -777,6 +784,7 @@ export function resetAgentsMock() {
   tryRunHarness = null
   // The chat knobs tests can turn (v1c DX3).
   fixedSuperuser = null
+  fixedOrgAdmin = false
   fixedPageVariants = new Set()
 }
 
@@ -796,6 +804,8 @@ export function configureMocks(
     lockPersona?: boolean
     /** The mock `me`'s superuser flag (v1c DX2); null returns to `?superuser=` / the default (true). */
     superuser?: boolean | null
+    /** With `superuser: false`, the seed admin is still a workspace admin (`can_manage_users`); default false. */
+    orgAdmin?: boolean
     /** Chat page variants that combine, e.g. `['waiting', 'pending-flaky']` (v1c DX1). */
     chatVariants?: readonly (typeof CHAT_PAGE_VARIANTS)[number][]
     /** Router page variants that combine, e.g. `['router-legacy']` (plan §6). */
@@ -818,6 +828,7 @@ export function configureMocks(
   if (opts.persistOnboarding !== undefined) persistOnboarding = opts.persistOnboarding
   if (opts.session !== undefined) editionSession = opts.session
   if (opts.superuser !== undefined) fixedSuperuser = opts.superuser
+  if (opts.orgAdmin !== undefined) fixedOrgAdmin = opts.orgAdmin
   // Each family replaces only its own variants, so chat, router and budget variants combine.
   const setFamily = (family: readonly string[], next: readonly string[]) => {
     fixedPageVariants = new Set([
@@ -1144,7 +1155,12 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       // The session is the viewer: OSS gates /api/users/me behind an admin, so the Harnesses page falls back to these
       // claims for anyone else. An edition's mocks may keep another session (EE: the seed admin, whatever the persona).
       const v = sessionUser()
-      return HttpResponse.json({ sub: v.id, username: v.username, is_superuser: v.is_superuser })
+      return HttpResponse.json({
+        sub: v.id,
+        username: v.username,
+        is_superuser: v.is_superuser,
+        can_manage_users: managesUsers(v),
+      })
     }),
     http.post('/api/auth/login', async ({ request }) => {
       const body = (await request.json().catch(() => ({}))) as {
@@ -2310,11 +2326,11 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         ? HttpResponse.json({ ...(settingsRow ?? SETTINGS_DEFAULTS), ...SETTINGS_RUNNING })
         : unauthorized(),
     ),
-    // `update_settings`: superuser-only, and it writes EVERY column, so a field left out becomes null (ST-2). The
+    // `update_settings`: `can_manage_users`, and it writes EVERY column, so a field left out becomes null (ST-2). The
     // running values in a body (models, provider, flow limits) are ignored: they come from the server's environment.
     http.put('/api/settings', async ({ request }) => {
       if (!loggedIn) return unauthorized()
-      if (!sessionUser().is_superuser) return text('requires superuser', 403)
+      if (!managesUsers(sessionUser())) return text('requires admin role', 403)
       const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
       settingsRow = Object.fromEntries(
         Object.keys(SETTINGS_DEFAULTS).map((k) => [k, body[k] ?? null]),
