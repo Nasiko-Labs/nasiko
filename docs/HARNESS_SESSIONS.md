@@ -480,13 +480,20 @@ something was left out.
 
 #### Background tasks
 
-Claude Code and Codex leave work running past a reply as **background tasks**: Claude Code's background
-shells (`Bash` with `run_in_background`) and Codex's background terminals (a command it leaves running).
-Their adapters report them through the `asyncTasks` extension, which the session declares at `initialize`
-for those two harnesses (`_meta.jetbrains.air = {version: 1, capabilities: ["asyncTasks"]}`,
+Claude Code leaves work running past a reply as **background tasks**: its background shells (`Bash` with
+`run_in_background`). Its adapter reports them through the `asyncTasks` extension, which the session
+declares at `initialize` (`_meta.jetbrains.air = {version: 1, capabilities: ["asyncTasks"]}`,
 `server/src/coding/client_methods.rs` `reports_async_tasks`; recorded in
-`server/tests/fixtures/adapter_captures/{claude-code,codex}/async_tasks/`). OpenCode has none: a command
-it puts in the background with `&` is a plain process that nothing reports.
+`server/tests/fixtures/adapter_captures/claude-code/async_tasks/`). Declaring it makes the session an AIR
+client, and an AIR client gets each adapter's AIR form of subagents: Claude Code's still announces them
+with `subagent_update`, Codex's with `subagent_spawned` and `subagent_state_update`, which the client does
+not read. So Codex is not asked, and its subagents show; its background commands come from its open
+calls instead (its adapter reports them only when asked: `codex/async_tasks/`). Each call still open at
+the answer is a task of the call's id (kind `shell`, named by its command), ended `completed`, or `failed`
+for a failed call or a non-zero exit, when the call ends
+(`codex/async_tasks/background_terminals_undeclared.json`). OpenCode has none: a command it puts in the background with `&` is a plain process that nothing
+reports. So the web UI lists an OpenCode session's listening ports there instead ("Listening on :5173", from
+`GET /api/sessions/{id}/ports`, read after each turn and when the agent map opens).
 
 - The stream sends a `task` event whenever one changes, its whole record (`server/src/coding/tasks.rs`):
   `id`, `kind` (the adapter's `taskType`: `shell`, ...), `name` (masked as a tool title is; a Codex
@@ -498,9 +505,9 @@ it puts in the background with `&` is a plain process that nothing reports.
   fields), rewritten as it changes, and `GET /api/sessions/{id}`'s `background.tasks` lists the running
   phase's.
 - A running task is work, like a subagent at work: a turn answered while one runs goes on in a
-  background phase, and so does a Codex turn answered with a call of its own still open (Codex reports
-  a command it leaves running only after the answer, and keeps its call open until the command exits;
-  the phase then gives that saved call its final status). The phase stays while a task runs, and a
+  background phase, and so does a Codex turn answered with a call of its own still open (Codex keeps the
+  call of a command it leaves running open until the command exits; each such call is that turn's task,
+  and the phase gives the saved call and its task their final status). The phase stays while a task runs, and a
   running task counts as activity for `HARNESS_BACKGROUND_IDLE_SECS`; `HARNESS_BACKGROUND_MAX_SECS` still
   ends it. Claude Code starts a cycle of its own when a task ends, which the phase shows and saves as any
   cycle of its own; Codex says nothing.

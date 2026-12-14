@@ -20,11 +20,13 @@ import {
   codingSessionSchema,
   codingSessionsPageSchema,
   harnessesSchema,
+  listeningPortsSchema,
   subagentTranscriptSchema,
   wokenSchema,
   type CodingSession,
   type CodingSessionsPage,
   type Harness,
+  type ListeningPorts,
   type OpenCodingSession,
   type SubagentTranscript,
   type Woken,
@@ -46,6 +48,9 @@ export const codingSessionKeys = {
     ['coding-sessions', 'transcript', sessionId, subagentId] as const,
   /** The session's asks to stop a subagent (mutations, kept a while after the map closes). */
   stops: (sessionId: string) => ['coding-sessions', 'stop-subagent', sessionId] as const,
+  /** The ports listening in the session's sandbox, as read after its turn that ended `after`. */
+  ports: (sessionId: string, after: string | null) =>
+    ['coding-sessions', 'ports', sessionId, after] as const,
 }
 
 const harnessesQuery = queryOptions({
@@ -319,6 +324,29 @@ export const useSubagentTranscript = (
       }),
     retry: false,
     meta: { path: '/api/sessions/:id/subagents/:subagent_id/transcript' },
+  })
+
+/**
+ * The ports listening in the session's sandbox (`GET …/ports`), for an OpenCode session: what it starts with `&` (a dev
+ * server) nothing else reports. Read once per turn that ended (`after`, the session's `last_turn_at`, is in the key) and
+ * again when the agent map opens (`refetch`); never polled. Anything but a list (a sleeping sandbox's `409
+ * sandbox_not_running`, a shim from before the route, a failure) reads as nothing listening: no error to show.
+ */
+export const useListeningPorts = (sessionId: string, enabled: boolean, after: string | null) =>
+  useQuery({
+    queryKey: codingSessionKeys.ports(sessionId, after),
+    queryFn: ({ signal }) =>
+      apiData<ListeningPorts>(`${sessionPath(sessionId)}/ports`, {
+        signal,
+        schema: listeningPortsSchema,
+      })
+        .then((listed) => listed.ports.map((p) => p.port))
+        .catch((): number[] => []),
+    enabled,
+    retry: false,
+    staleTime: Infinity,
+    refetchOnWindowFocus: false,
+    meta: { path: '/api/sessions/:id/ports' },
   })
 
 export type { CodingSession, Harness, SubagentTranscript, Woken }

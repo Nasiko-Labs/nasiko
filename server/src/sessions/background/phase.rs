@@ -216,6 +216,9 @@ struct Phase {
     /// The tool calls the turn left open: their updates are the turn's calls going on, never a
     /// cycle of the agent's own, and the saved call is given its final status.
     turn_calls: HashSet<String>,
+    /// Whether each of `turn_calls` stands for a background task its end ends
+    /// (`BackgroundEntry::tasks_from_calls`).
+    tasks_from_calls: bool,
     cycles: Cycles,
     /// The harness process the phase runs in, recorded with how it ended.
     process: Option<HarnessProcess>,
@@ -312,6 +315,7 @@ impl BackgroundPhase {
             terminals,
             watch,
             turn_calls,
+            tasks_from_calls: entry.tasks_from_calls,
             process: entry.process,
             approvals: entry.approvals,
             turn_cancel: entry.turn_cancel,
@@ -624,18 +628,41 @@ impl Phase {
     }
 
     /// A tool call the turn left open ended, as `update` says: its saved call gets the status.
+    /// A call an earlier turn left open, which a carried task stands for, ended too: that task's
+    /// end goes to its reply. Either task's end is streamed.
     fn note_call_end(&mut self, update: &SessionUpdate) {
         let SessionUpdate::ToolCallUpdate(change) = update else {
             return;
         };
+        if !self.turn_calls.contains(change.tool_call_id.0.as_ref()) {
+            if let Some(ended) = self.carried.as_mut().and_then(|c| c.call_ended(update)) {
+                self.snapshot.changed();
+                self.send_task_end(ended);
+            }
+            return;
+        }
         let status = match change.fields.status {
             Some(ToolCallStatus::Completed) => CodingAgentToolCallStatus::Succeeded,
             Some(ToolCallStatus::Failed) => CodingAgentToolCallStatus::Failed,
             _ => return,
         };
-        if self.turn_calls.contains(change.tool_call_id.0.as_ref()) {
-            self.snapshot.call_ended(&change.tool_call_id.0, status);
+        self.snapshot.call_ended(&change.tool_call_id.0, status);
+        if let Some(ended) =
+            crate::coding::tasks::call_end(change).filter(|_| self.tasks_from_calls)
+        {
+            if self.subagents.observe_task(None, &ended) {
+                self.snapshot.changed();
+            }
+            self.send_task_end(ended);
         }
+    }
+
+    /// Stream the end of a task a call stood for.
+    fn send_task_end(&self, ended: nasiko_acp_client::AsyncTaskUpdate) {
+        let _ = self.out_tx.send(CodingTurnEvent::Task {
+            parent: None,
+            update: ended,
+        });
     }
 
     /// Whether `update` is of a tool call the turn left open.

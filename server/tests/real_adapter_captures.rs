@@ -2074,6 +2074,7 @@ async fn record_background(scenario: BackgroundScenario) {
         wire: tee.wire(),
         model: &model,
         sent,
+        seen_ms: Vec::new(),
     });
 }
 
@@ -2090,6 +2091,9 @@ struct PastTurnRecord<'a> {
     wire: Wire,
     model: &'a ModelLog,
     sent: Vec<(usize, Value)>,
+    /// When the recorder first saw each line of the wire, in ms after the prompt was answered, by
+    /// the line's index (`None` for a line already there); empty for a run that did not time them.
+    seen_ms: Vec<Option<u64>>,
 }
 
 /// Print what a run past the turn recorded, check that its prompt was answered, and with
@@ -2121,7 +2125,17 @@ fn record_past_turn(record: PastTurnRecord<'_>) {
         "setup": record.setup,
         "root_session_id": record.root,
         "tool_schemas": schemas,
-        "frames": frames.iter().map(|(_, frame)| frame.clone()).collect::<Vec<_>>(),
+        "frames": frames
+            .iter()
+            .map(|(line, frame)| match record.seen_ms.get(*line) {
+                Some(Some(ms)) => {
+                    let mut frame = frame.clone();
+                    frame["ms_after_reply"] = json!(ms);
+                    frame
+                }
+                _ => frame.clone(),
+            })
+            .collect::<Vec<_>>(),
         "model_requests": requests,
         "client_sent": record.sent
             .into_iter()
@@ -2381,6 +2395,7 @@ async fn codex_spawn_agent_past_turn() {
         wire: tee.wire(),
         model: &model,
         sent,
+        seen_ms: Vec::new(),
     });
 }
 
@@ -3439,6 +3454,9 @@ struct AsyncWatch {
     stop_after: Duration,
     /// Stop it as soon as the build's task has ended and the wire has been quiet for 5 s.
     early: bool,
+    /// Whether to stop it at all; without, the recorder reads on for `stop_after` and then until
+    /// the wire is quiet.
+    stop: bool,
 }
 
 impl Wire {
@@ -3483,9 +3501,16 @@ impl Wire {
 
 /// Read the wire once the prompt is answered; when `watch` says it is due, send
 /// `_session/async_task/stop` for the quiet task, then read on until its answer has come and the
-/// wire has been quiet for [`QUIET`], or for at most [`AFTER_TURN_LIMIT`].
-async fn read_async_tasks(tee: &Tee, root: &str, watch: &AsyncWatch) -> Vec<(usize, Value)> {
+/// wire has been quiet for [`QUIET`], or for at most [`AFTER_TURN_LIMIT`]. Returns what it sent,
+/// and when it first saw each line of the wire (see [`PastTurnRecord::seen_ms`]; to the 250 ms it
+/// reads at).
+async fn read_async_tasks(
+    tee: &Tee,
+    root: &str,
+    watch: &AsyncWatch,
+) -> (Vec<(usize, Value)>, Vec<Option<u64>>) {
     let start = tokio::time::Instant::now();
+    let mut seen: Vec<Option<u64>> = vec![None; tee.wire().0.len()];
     let (mut lines, mut changed) = (0, start);
     let mut sent = Vec::new();
     while start.elapsed() < AFTER_TURN_LIMIT {
@@ -3495,11 +3520,14 @@ async fn read_async_tasks(tee: &Tee, root: &str, watch: &AsyncWatch) -> Vec<(usi
             lines = wire.0.len();
             changed = tokio::time::Instant::now();
         }
+        let now_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+        seen.resize(seen.len().max(lines), Some(now_ms));
         let due = start.elapsed() >= watch.stop_after
             || (watch.early
                 && wire.async_task_ended(watch.build)
                 && changed.elapsed() >= Duration::from_secs(5));
-        if sent.is_empty()
+        if watch.stop
+            && sent.is_empty()
             && due
             && let Some(task) = wire.async_task_of(watch.quiet)
         {
@@ -3518,7 +3546,7 @@ async fn read_async_tasks(tee: &Tee, root: &str, watch: &AsyncWatch) -> Vec<(usi
             break;
         }
     }
-    sent
+    (sent, seen)
 }
 
 /// Open a session on `launch`, run the prompt to its end, follow the tasks it leaves as `watch`
@@ -3535,7 +3563,7 @@ async fn record_async_tasks(
     let (conn, root) = open_session(&tee, &launch.command, launch.cwd, launch.config).await;
     prompt_to_end(&conn, root.clone()).await;
     let root = root.0.to_string();
-    let sent = read_async_tasks(&tee, &root, &watch).await;
+    let (sent, seen_ms) = read_async_tasks(&tee, &root, &watch).await;
     stop_adapter(conn, launch.stop).await;
     record_past_turn(PastTurnRecord {
         provenance,
@@ -3546,6 +3574,7 @@ async fn record_async_tasks(
         wire: tee.wire(),
         model: &model,
         sent,
+        seen_ms,
     });
 }
 
@@ -3663,6 +3692,7 @@ async fn claude_image_async_tasks() {
         quiet: ("toolu_quiet", 1),
         stop_after: Duration::from_secs(45),
         early: true,
+        stop: true,
     };
     let setup = json!({
         "subagents_offered": true,
@@ -3744,9 +3774,10 @@ async fn codex_async_responses(State(model): State<ModelLog>, Json(body): Json<V
     }))
 }
 
-#[tokio::test]
-#[ignore = "needs Docker and the Codex harness image (NASIKO_CODEX_IMAGE)"]
-async fn codex_async_tasks() {
+/// Record Codex's async-task scenario into `codex/async_tasks/<name>`: with `asyncTasks` declared,
+/// the quiet command stopped through `_session/async_task/stop` after 60 s; without, nothing to
+/// stop it with, so the recorder only reads on.
+async fn record_codex_async_tasks(declared: bool, name: &str, test: &str) {
     let tee = Tee::with_inbox();
     let model = ModelLog::new(&tee);
     let port = serve(
@@ -3759,7 +3790,7 @@ async fn codex_async_tasks() {
     // As Nasiko's turn driver offers them to Codex, and the capability under test.
     launch.config.subagents = true;
     launch.config.client_offer.terminal_output_meta = true;
-    launch.config.async_tasks = true;
+    launch.config.async_tasks = declared;
     let provenance = Provenance {
         adapter: "codex",
         adapter_package: CODEX_PACKAGE,
@@ -3768,7 +3799,7 @@ async fn codex_async_tasks() {
         rerecord: format!(
             "NASIKO_RECORD_FIXTURES=tests/fixtures/adapter_captures NASIKO_CODEX_IMAGE={} \
              cargo test -p nasiko-server --test real_adapter_captures -- --ignored \
-             --test-threads=1 --exact codex_async_tasks",
+             --test-threads=1 --exact {test}",
             codex_image()
         ),
     };
@@ -3777,37 +3808,57 @@ async fn codex_async_tasks() {
         quiet: ("call_quiet", 1),
         stop_after: Duration::from_secs(60),
         early: false,
+        stop: declared,
     };
-    let setup = json!({
-        "subagents_offered": true,
-        "terminal_output_meta": true,
-        "async_tasks_declared": { "jetbrains": { "air": {
-            "version": 1, "capabilities": ["asyncTasks"] } } },
-        "turn": format!(
-            "exec_command `{CODEX_ASYNC_BUILD}`, then exec_command `{ASYNC_QUIET}`, each with \
-             yield_time_ms 1000, then the reply `done`"
-        ),
-        "permissions": "every request approved once through Nasiko's ask gate",
-        "after_turn": format!(
+    let after_turn = if declared {
+        format!(
             "read on for {} s with no turn running, then sent _session/async_task/stop (id \
              {ASYNC_STOP_ID}) for the quiet task; then read on until the wire was quiet for {} s, \
              at most {} s",
             watch.stop_after.as_secs(),
             QUIET.as_secs(),
             AFTER_TURN_LIMIT.as_secs()
+        )
+    } else {
+        format!(
+            "read on for {} s with no turn running, then until the wire was quiet for {} s, at \
+             most {} s; nothing sent",
+            watch.stop_after.as_secs(),
+            QUIET.as_secs(),
+            AFTER_TURN_LIMIT.as_secs()
+        )
+    };
+    let setup = json!({
+        "subagents_offered": true,
+        "terminal_output_meta": true,
+        "async_tasks_declared": declared.then(|| json!({ "jetbrains": { "air": {
+            "version": 1, "capabilities": ["asyncTasks"] } } })),
+        "turn": format!(
+            "exec_command `{CODEX_ASYNC_BUILD}`, then exec_command `{ASYNC_QUIET}`, each with \
+             yield_time_ms 1000, then the reply `done`"
         ),
+        "permissions": "every request approved once through Nasiko's ask gate",
+        "after_turn": after_turn,
     });
-    record_async_tasks(
-        tee,
-        model,
-        launch,
-        watch,
-        provenance,
-        "background_terminals",
-        setup,
+    record_async_tasks(tee, model, launch, watch, provenance, name, setup).await;
+    let _ = std::fs::remove_dir_all(home);
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image (NASIKO_CODEX_IMAGE)"]
+async fn codex_async_tasks() {
+    record_codex_async_tasks(true, "background_terminals", "codex_async_tasks").await;
+}
+
+#[tokio::test]
+#[ignore = "needs Docker and the Codex harness image (NASIKO_CODEX_IMAGE)"]
+async fn codex_async_tasks_undeclared() {
+    record_codex_async_tasks(
+        false,
+        "background_terminals_undeclared",
+        "codex_async_tasks_undeclared",
     )
     .await;
-    let _ = std::fs::remove_dir_all(home);
 }
 
 // Claude Code loading one of its bundled skills, with an AIR capability declared (`asyncTasks`, as
@@ -3920,5 +3971,6 @@ async fn claude_image_skill_call() {
         wire: tee.wire(),
         model: &model,
         sent: Vec::new(),
+        seen_ms: Vec::new(),
     });
 }

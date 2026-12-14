@@ -831,6 +831,14 @@ impl EventStream {
         Some(self.event(EventBody::Task(Box::new(task))))
     }
 
+    /// A background task the server knows whole (one a call left open stands for), when it is
+    /// news to the stream.
+    pub fn task_known(&mut self, task: super::tasks::KeptTask) -> Option<Event> {
+        self.tasks
+            .know(task.clone())
+            .then(|| self.event(EventBody::Task(Box::new(task))))
+    }
+
     /// A person's message the agent took into the turn.
     pub fn steered(&mut self, message_id: Uuid, text: String) -> Event {
         self.event(EventBody::Steered { message_id, text })

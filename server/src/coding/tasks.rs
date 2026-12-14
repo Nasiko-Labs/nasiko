@@ -10,7 +10,13 @@
 //! cycle, not work of its own, and is never kept. A running task keeps a background phase listening
 //! (`sessions::background`), so what the agent says when it ends reaches the page; it is never
 //! stopped from here.
+//!
+//! A harness not asked for its tasks (Codex: `client_methods::reports_async_tasks`) reports a
+//! command it leaves running only as its call, open at the answer, and ended by the call's last
+//! update (`codex/async_tasks/background_terminals_undeclared.json`): each such call stands for a
+//! task of the same id ([`of_open_call`], [`call_end`]).
 
+use agent_client_protocol::v1::schema::{ToolCallStatus, ToolCallUpdate};
 use chrono::{DateTime, Utc};
 use nasiko_acp_client::AsyncTaskUpdate;
 use serde::{Deserialize, Serialize};
@@ -160,6 +166,25 @@ impl TaskLog {
         }
     }
 
+    /// Know `task` as it is given, in place of what was known of it: what a stream that did not see
+    /// it start is told. Whether that changed anything.
+    pub(crate) fn know(&mut self, task: KeptTask) -> bool {
+        let room = self.tasks.len() < MAX_TASKS;
+        match self.tasks.iter_mut().find(|known| known.id == task.id) {
+            Some(known) => changed(known, task).is_some(),
+            None if room => {
+                self.tasks.push(task);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The task `id`, as known.
+    pub(crate) fn get(&self, id: &str) -> Option<&KeptTask> {
+        self.tasks.iter().find(|task| task.id == id)
+    }
+
     /// Whether it knows the task `id`.
     pub(crate) fn knows(&self, id: &str) -> bool {
         self.tasks.iter().any(|task| task.id == id)
@@ -188,6 +213,40 @@ fn changed(known: &mut KeptTask, now: KeptTask) -> Option<KeptTask> {
     }
     *known = now.clone();
     Some(now)
+}
+
+/// The task a call `id` left open at its turn's answer stands for, titled `title` (a Codex call's
+/// title is its command).
+pub(crate) fn of_open_call(id: &str, title: Option<&str>) -> AsyncTaskUpdate {
+    AsyncTaskUpdate::Spawned {
+        id: id.to_owned(),
+        kind: "shell".to_owned(),
+        name: title.unwrap_or(id).to_owned(),
+        description: None,
+        tool_call_id: Some(id.to_owned()),
+    }
+}
+
+/// How the task a call stands for ended, when `change` ends the call: `failed` for a failed call
+/// or a command that exited non-zero (`_meta.terminal_exit.exit_code`), else `completed`.
+pub(crate) fn call_end(change: &ToolCallUpdate) -> Option<AsyncTaskUpdate> {
+    let exit_code = change
+        .meta
+        .as_ref()
+        .and_then(|meta| meta.get("terminal_exit"))
+        .and_then(|exit| exit.get("exit_code"))
+        .and_then(Value::as_i64);
+    let state = match change.fields.status? {
+        ToolCallStatus::Failed => "failed",
+        ToolCallStatus::Completed if exit_code.is_some_and(|code| code != 0) => "failed",
+        ToolCallStatus::Completed => "completed",
+        _ => return None,
+    };
+    Some(AsyncTaskUpdate::State {
+        id: change.tool_call_id.0.to_string(),
+        state: state.to_owned(),
+        tool_call_id: Some(change.tool_call_id.0.to_string()),
+    })
 }
 
 /// A reply's stored `coding_agent.tasks`, as kept; one this build cannot read is left out.

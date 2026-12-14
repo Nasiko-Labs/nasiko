@@ -110,6 +110,9 @@ export const MOCK_COMMANDS = [
 export type TurnOutcome = 'completed' | 'failed' | 'canceled'
 
 /** `GIT_CLONE_ALLOWED_HOSTS`' default (oss/config). */
+/** The port an OpenCode session's mock sandbox listens on (`GET /api/sessions/{id}/ports`). */
+export const MOCK_OPENCODE_PORT = 5173
+
 const ALLOWED_HOSTS = ['github.com', 'gitlab.com', 'bitbucket.org']
 /** routes.rs `MAX_REPO_LEN`. */
 const MAX_REPO_LEN = 2048
@@ -729,6 +732,26 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
       return steered
         ? HttpResponse.json({ data: steered }, { status: 202 })
         : refusal(409, 'turn_not_running', 'no turn is running in this session')
+    }),
+    // `GET …/ports` (sessions/routes/preview.rs `list_ports`): never wakes the sandbox. An OpenCode session's dev server
+    // listens on MOCK_OPENCODE_PORT (started with `&`, which nothing else reports); the other harnesses' sandboxes on none.
+    http.get('/api/sessions/:id/ports', ({ params }) => {
+      if (!ctx.loggedIn()) return ctx.unauthorized()
+      ctx.ensureSeed?.()
+      const s = owned(params.id)
+      if (!s) return notFound()
+      if (s.view.runtime_state !== 'running')
+        return HttpResponse.json(
+          {
+            error: "the session's sandbox is not running; wake it to preview its apps",
+            code: 'sandbox_not_running',
+            runtime_state: s.view.runtime_state,
+          },
+          { status: 409 },
+        )
+      const ports =
+        s.view.harness === 'opencode' ? [{ port: MOCK_OPENCODE_PORT, address: '0.0.0.0' }] : []
+      return HttpResponse.json({ data: { ports, preview_enabled: false } })
     }),
     // `GET …/subagents/{id}/transcript` (sessions/routes/transcript.rs): never wakes the sandbox.
     http.get('/api/sessions/:id/subagents/:subagentId/transcript', ({ params }) => {

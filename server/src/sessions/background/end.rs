@@ -19,10 +19,11 @@
 //!   word for it, and the far longer [`CYCLE_SAFETY_NET`] for Claude Code, whose word is awaited
 //!   and only a cycle it never starts or never closes falls back to silence.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use agent_client_protocol::v1::schema::{SessionUpdate, ToolCallStatus};
+use chrono::{DateTime, Utc};
 use tokio::time::Instant;
 
 use crate::coding::proxy::CodingAgentKind;
@@ -110,21 +111,44 @@ fn meta_text<'a>(
     value.as_str()
 }
 
-/// A session's own tool calls reported and not yet completed or failed, kept from its updates.
+/// A session's own tool calls reported and not yet completed or failed, kept from its updates,
+/// with what each was called and when it was first reported.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct OpenCalls(HashSet<String>);
+pub(crate) struct OpenCalls(HashMap<String, OpenCall>);
+
+/// One open call as it was reported.
+#[derive(Debug, Clone)]
+pub(crate) struct OpenCall {
+    /// Its title (a Codex command's is the command), once one was said.
+    pub title: Option<String>,
+    /// When it was first reported open.
+    pub started_at: DateTime<Utc>,
+}
 
 impl OpenCalls {
-    /// The calls `ids`, open.
+    /// The calls `ids`, open, known by nothing else.
     pub(crate) fn of(ids: impl IntoIterator<Item = String>) -> Self {
-        Self(ids.into_iter().collect())
+        let now = Utc::now();
+        let open = OpenCall {
+            title: None,
+            started_at: now,
+        };
+        Self(ids.into_iter().map(|id| (id, open.clone())).collect())
     }
 
     /// Keep them current from `update`.
     pub(crate) fn track(&mut self, update: &SessionUpdate) {
-        let (id, status) = match update {
-            SessionUpdate::ToolCall(call) => (&call.tool_call_id.0, Some(call.status)),
-            SessionUpdate::ToolCallUpdate(change) => (&change.tool_call_id.0, change.fields.status),
+        let (id, status, title) = match update {
+            SessionUpdate::ToolCall(call) => (
+                &call.tool_call_id.0,
+                Some(call.status),
+                Some(call.title.as_str()),
+            ),
+            SessionUpdate::ToolCallUpdate(change) => (
+                &change.tool_call_id.0,
+                change.fields.status,
+                change.fields.title.as_deref(),
+            ),
             _ => return,
         };
         match status {
@@ -132,7 +156,13 @@ impl OpenCalls {
                 self.0.remove(id.as_ref());
             }
             Some(_) => {
-                self.0.insert(id.to_string());
+                let open = self.0.entry(id.to_string()).or_insert_with(|| OpenCall {
+                    title: None,
+                    started_at: Utc::now(),
+                });
+                if let Some(title) = title.filter(|title| !title.trim().is_empty()) {
+                    open.title = Some(title.to_owned());
+                }
             }
             None => {}
         }
@@ -145,7 +175,12 @@ impl OpenCalls {
 
     /// The ids of those open.
     pub(crate) fn ids(&self) -> impl Iterator<Item = &str> {
-        self.0.iter().map(String::as_str)
+        self.0.keys().map(String::as_str)
+    }
+
+    /// Those open, by id.
+    pub(crate) fn calls(&self) -> impl Iterator<Item = (&str, &OpenCall)> {
+        self.0.iter().map(|(id, open)| (id.as_str(), open))
     }
 }
 
@@ -213,7 +248,7 @@ impl RootWatch {
 
     /// Stop waiting for the root calls `ids`: the phase no longer follows them.
     pub(crate) fn forget_calls(&mut self, ids: &HashSet<String>) {
-        self.open_calls.0.retain(|id| !ids.contains(id));
+        self.open_calls.0.retain(|id, _| !ids.contains(id));
     }
 
     /// Whether any subagent (or background task, which counts as one here) is at work, as of `now`.

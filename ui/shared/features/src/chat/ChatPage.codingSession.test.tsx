@@ -5,7 +5,7 @@
  * fails after saying part of its reply, and the composer's rules. The seed is `?mock=coding-session`
  * (mocks/codingSessions.ts `seedCodingSession`).
  */
-import { screen, waitFor, within } from '@testing-library/react'
+import { cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -13,9 +13,11 @@ import { CODING_PARTIAL_REPLY } from '@nasiko/mocks/chat'
 import { chatMockCodingTasks, chatMockMessages, configureChatMock } from '@nasiko/mocks/chatStore'
 import {
   CODING_TURN_ERROR,
+  codingSessionHandle,
   codingSessionsMockState,
   FAILED_TURN_TEXT,
   LOST_TURN_TEXT,
+  MOCK_OPENCODE_PORT,
   SEEDED_CODING_SESSION,
   SEEDED_CODING_TURN,
 } from '@nasiko/mocks/codingSessions'
@@ -434,5 +436,35 @@ describe('saved tool calls', () => {
     expect(screen.getAllByTestId('turn-timer')).toHaveLength(2)
     await userEvent.click(ran())
     expect(screen.getByText('Read src/date.ts')).toBeInTheDocument()
+  })
+})
+
+describe("an OpenCode session's background commands", () => {
+  it('lists the ports its sandbox listens on, which a Codex session never reads', async () => {
+    const rec = recordRequestBodies()
+    await openSeeded()
+    expect(screen.queryByText(/Listening on :/)).toBeNull()
+    cleanup()
+    const res = await fetch(new URL('/api/sessions', globalThis.location.origin), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ harness: 'opencode' }),
+    })
+    const opened = ((await res.json()) as { data: { session_id: string } }).data
+    codingSessionHandle(opened.session_id)!.setRuntimeState('running')
+    renderApp(`/code/${opened.session_id}`)
+    // The dev server OpenCode started with `&`: a background command in the chip and the map, from no turn.
+    const chip = await screen.findByTestId('agent-map-chip')
+    expect(chip).toHaveTextContent('1 command · 1 running')
+    await userEvent.click(chip)
+    const commands = await screen.findByTestId('agent-map-commands')
+    expect(within(commands).getByText(`Listening on :${MOCK_OPENCODE_PORT}`)).toBeInTheDocument()
+    expect(within(commands).queryByText(/^From /)).toBeNull()
+    await rec.flush()
+    // Read once as the page opened and again as the map did; never for the Codex session.
+    const reads = rec.requests.filter((r) => r.url.pathname.endsWith('/ports'))
+    expect(reads.map((r) => r.url.pathname)).toEqual(
+      Array(2).fill(`/api/sessions/${opened.session_id}/ports`),
+    )
   })
 })

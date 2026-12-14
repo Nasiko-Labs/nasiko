@@ -99,6 +99,9 @@ pub enum CodingTurnEvent {
     /// turn's call going on (`metadata`-free: its `tool` event is marked `turn_call`), never work of
     /// the agent's own cycle. Non-terminal.
     TurnCall(Box<agent_client_protocol::v1::schema::ToolCallUpdate>),
+    /// A background task the server knows whole: one a call the turn left open stands for
+    /// (`coding::tasks::of_open_call`). Non-terminal.
+    TaskKnown(Box<super::tasks::KeptTask>),
     /// A background task update (`coding::tasks`), sent on the session of the subagent `parent`
     /// (`None`: the turn's own). Non-terminal.
     Task {
@@ -850,6 +853,14 @@ impl DriveTurn {
                         }
                     }
                     Some((SessionEvent::Root(event), Arrival::Live)) => {
+                        // A call an earlier turn left open, which a carried task stands for, ended.
+                        let carried_end = match (&event, background.as_mut()) {
+                            (TurnEvent::Update(update), Some(entry)) => entry.carried_call_end(update),
+                            _ => None,
+                        };
+                        if let Some(update) = carried_end {
+                            let _ = out_tx.send(CodingTurnEvent::Task { parent: None, update });
+                        }
                         let event = record.fold_root(event, &at, background.as_mut()).await;
                         let terminal = event.is_terminal();
                         let out = record.settle(event, cancelling);
@@ -881,6 +892,13 @@ impl DriveTurn {
                                     )
                                     .await,
                                 );
+                                // Commands a harness not asked for its tasks left running, open
+                                // calls at its answer: each a task of the phase's now.
+                                for task in entry
+                                    .tasks_of_open_calls(&mut record.subagents, &record.open_calls)
+                                {
+                                    let _ = out_tx.send(CodingTurnEvent::TaskKnown(Box::new(task)));
+                                }
                                 let seed = entry.stream_seed(&record.subagents, &questions);
                                 let _ = out_tx.send(CodingTurnEvent::Background {
                                     task_id: task_id.clone(),

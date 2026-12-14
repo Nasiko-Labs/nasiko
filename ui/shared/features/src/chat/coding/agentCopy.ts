@@ -20,6 +20,8 @@ export const agentCopy = {
     command: 'Background command',
     /** A background command the agent paused: neither running nor ended. */
     paused: 'Paused',
+    /** A port listening in an OpenCode session's sandbox, shown as a background command. */
+    listeningOn: (port: number) => `Listening on :${port}`,
     running: (n: number) => `${n} running`,
     asking: (n: number) => `${n} ${n === 1 ? 'needs' : 'need'} approval`,
     /** The chip's name: what it says, and what it opens. */

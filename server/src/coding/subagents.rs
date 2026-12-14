@@ -888,6 +888,19 @@ impl SubagentRecorder {
         self.tasks.observe(parent, update, Utc::now()).is_some()
     }
 
+    /// The task its turn's own call `id` left open stands for (`coding::tasks::of_open_call`),
+    /// started `at`, recorded and as recorded; `None` past the reply's task limit.
+    pub(crate) fn task_of_open_call(
+        &mut self,
+        id: &str,
+        title: Option<&str>,
+        at: chrono::DateTime<Utc>,
+    ) -> Option<super::tasks::KeptTask> {
+        let spawned = super::tasks::of_open_call(id, title);
+        self.tasks.observe(None, &spawned, at);
+        self.tasks.get(id).cloned()
+    }
+
     /// Whether one of its background tasks still runs.
     pub(crate) fn tasks_running(&self) -> bool {
         self.tasks.any_running()

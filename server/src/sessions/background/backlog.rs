@@ -160,7 +160,20 @@ pub(crate) async fn drain_backlog(backlog: Backlog<'_>) {
         if let SessionUpdate::SubagentUpdate(announced) = update.as_ref() {
             directory.learn(announced);
         }
-        if let Some(carried) = carried
+        // A call an earlier turn left open, which a carried task stands for, ended meanwhile: the
+        // task's end, never the agent's own work.
+        let call_end = match (transcript, carried.as_deref_mut()) {
+            (None, Some(carried)) => carried.call_ended(&update),
+            _ => None,
+        };
+        if let Some(ended) = call_end {
+            if let Some(out_tx) = out_tx {
+                let _ = out_tx.send(CodingTurnEvent::Task {
+                    parent: None,
+                    update: ended,
+                });
+            }
+        } else if let Some(carried) = carried
             .as_deref_mut()
             .filter(|carried| carried.is_news(transcript, &update))
         {

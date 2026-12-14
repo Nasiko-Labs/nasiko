@@ -233,6 +233,25 @@ impl CarriedSubagents {
             .is_some()
     }
 
+    /// When `update` ends a call one of their tasks stands for (`coding::tasks::of_open_call`: a
+    /// task alive, of the call's id and started by it), that task's end, folded.
+    pub(crate) fn call_ended(&mut self, update: &SessionUpdate) -> Option<AsyncTaskUpdate> {
+        let SessionUpdate::ToolCallUpdate(change) = update else {
+            return None;
+        };
+        let id = change.tool_call_id.0.as_ref();
+        let stands_for_one = self
+            .tasks
+            .get(id)
+            .is_some_and(|task| task.is_alive() && task.tool_call_id.as_deref() == Some(id));
+        if !stands_for_one {
+            return None;
+        }
+        let ended = tasks::call_end(change)?;
+        self.observe_task(&ended);
+        Some(ended)
+    }
+
     /// Whether one of their tasks still runs.
     pub(crate) fn tasks_running(&self) -> bool {
         self.tasks.any_running()

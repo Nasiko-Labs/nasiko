@@ -64,6 +64,8 @@ export interface AgentMapProps {
   stoppingAll?: boolean
   /** Why the session's background phase ended, once it has. */
   ended?: string | null
+  /** Each time the map opens: what it lists may be read again then (an OpenCode session's ports). */
+  onOpen?: () => void
   /** The map's heading, which takes focus when it opens (set by the map; the panel draws it). */
   headingRef?: RefObject<HTMLHeadingElement | null>
   /** What ends each view's header: the anchored panel's close, and the overlay's full-screen and close. */
@@ -102,6 +104,10 @@ export function AgentMap(props: AgentMapProps) {
       )
   }, [shown])
   if (!shown) return null
+  const openMap = () => {
+    setOpen(true)
+    props.onOpen?.()
+  }
   const close = () => {
     setOpen(false)
     setView(LIST)
@@ -159,7 +165,7 @@ export function AgentMap(props: AgentMapProps) {
             moved; a click outside or Esc closes it. */}
         <Popover
           open={open && view.kind === 'list'}
-          onOpenChange={(next) => (next ? setOpen(true) : close())}
+          onOpenChange={(next) => (next ? openMap() : close())}
           modal
         >
           <PopoverTrigger render={chip}>{face}</PopoverTrigger>
@@ -263,7 +269,7 @@ export function AgentMap(props: AgentMapProps) {
     )
   }
   return (
-    <Sheet open={open} onOpenChange={(next) => (next ? setOpen(true) : close())}>
+    <Sheet open={open} onOpenChange={(next) => (next ? openMap() : close())}>
       <SheetTrigger render={chip}>{face}</SheetTrigger>
       <SheetContent
         side="right"

@@ -3,8 +3,9 @@
  * (`shownCoding.ts` `turnCoding`), so the map and the inline rows always agree. Each entry is a subagent (or OpenCode's
  * call that delegates to another agent, which streams nothing of its own) with its card, the turn that launched it,
  * and what can be done about it; and each command an agent left running in the background (ACP `asyncTasks`: Claude
- * Code's background shells, Codex's background terminals), with the call that started it when the turn has it. Pure: no
- * DOM, no fetch, no clock.
+ * Code's background shells, Codex's background terminals), with the call that started it when the turn has it. An
+ * OpenCode session's are the ports its sandbox listens on (`portEntries`): what it starts with `&` nothing reports. Pure:
+ * no DOM, no fetch, no clock.
  */
 import {
   codingTools,
@@ -248,6 +249,32 @@ export function agentEntries(turns: readonly MapTurn[]): AgentEntry[] {
     .map((x) => x.entry)
 }
 
+/**
+ * The ports listening in an OpenCode session's sandbox, each as a background command ("Listening on :5173"): running,
+ * from no turn (`turnKey` empty), with nothing to open, stop or read. OpenCode starts what runs on (a dev server) with
+ * `&`, which no adapter reports; a port is what the sandbox can tell of it.
+ */
+export function portEntries(ports: readonly number[]): AgentEntry[] {
+  return ports.map((port) => {
+    const task: CodingTask = {
+      id: `port:${port}`,
+      kind: 'port',
+      name: agentCopy.agentMap.listeningOn(port),
+      state: 'running',
+    }
+    return {
+      kind: 'task' as const,
+      key: `port:${port}`,
+      task,
+      phase: 'running' as const,
+      card: taskCard(task, true),
+      turnKey: '',
+      turnText: '',
+      startedAt: null,
+    }
+  })
+}
+
 export interface AgentCounts {
   /** The agents (subagents, and calls that delegate to one). */
   total: number
@@ -281,9 +308,9 @@ export function chipText(counts: AgentCounts): string {
     .join(' · ')
 }
 
-/** Whether entries come from more than one turn: then each says which. */
+/** Whether entries come from more than one turn: then each says which. One from no turn (a port) is not counted. */
 export const severalTurns = (entries: readonly AgentEntry[]) =>
-  new Set(entries.map((e) => e.turnKey)).size > 1
+  new Set(entries.filter((e) => e.turnKey).map((e) => e.turnKey)).size > 1
 
 /** A turn's label: the start of its message, on one line. */
 export function turnLabel(text: string): string {

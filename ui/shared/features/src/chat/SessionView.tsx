@@ -27,7 +27,7 @@ import {
   useResolveRequest,
 } from './api'
 import { useDeleteCodingSession, useSuspendCodingSession } from './coding/actions'
-import { useCodingSession, useHarnesses, useSteerTurn } from './coding/api'
+import { useCodingSession, useHarnesses, useListeningPorts, useSteerTurn } from './coding/api'
 import { agentTuning } from './coding/agentTuning'
 import { sessionState } from './coding/session'
 import { sessionCommands } from './coding/types'
@@ -88,6 +88,7 @@ import {
 import { DebugFrames, RoutedMetricLine } from './components/DebugPanels'
 import { SessionHeader } from './components/SessionHeader'
 import { useReconcile } from './useReconcile'
+import { portEntries } from './agentMap'
 import { subagentAsked, useAgentMap, useSessionBackground } from './useBackground'
 
 /** A new turn the session refused as busy: its last turn still held it (a2a_dispatch.rs `SessionBusy`, `session_busy`). */
@@ -413,7 +414,17 @@ function SessionView({
     turns,
     historyUpdatedAt: history.dataUpdatedAt,
   })
-  const agentEntries = useAgentMap(turns, background.news, codingChat)
+  const turnEntries = useAgentMap(turns, background.news, codingChat)
+  // OpenCode starts what runs on (a dev server) with `&`, which nothing reports: the ports its sandbox listens on stand in
+  // for it in the map, read after each turn and when the map opens, while the sandbox runs.
+  const portsShown =
+    codingChat && harnessId === 'opencode' && codingSession.data?.runtime_state === 'running'
+  const ports = useListeningPorts(sessionId, portsShown, codingSession.data?.last_turn_at ?? null)
+  const listening = portsShown ? ports.data : undefined
+  const agentEntries = useMemo(
+    () => (listening?.length ? [...turnEntries, ...portEntries(listening)] : turnEntries),
+    [turnEntries, listening],
+  )
   // A mode picked while a turn runs in another one: said under the composer, where the whole sentence fits.
   const modeNote = useNextTurnNote(
     sessionId,
@@ -1011,6 +1022,7 @@ function SessionView({
                   onStopAll={background.stopAll}
                   stoppingAll={background.stoppingAll}
                   ended={background.ended}
+                  onOpen={portsShown ? () => void ports.refetch() : undefined}
                 />
               ) : null}
             </>

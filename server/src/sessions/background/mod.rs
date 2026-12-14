@@ -205,6 +205,10 @@ pub(crate) struct BackgroundEntry {
     /// command it leaves running as a background task only after the prompt is answered, its call
     /// open until the command exits (`codex/async_tasks/background_terminals.json`).
     follows_open_calls: bool,
+    /// Whether each call it follows stands for a background task: its harness was not asked for
+    /// its tasks (`client_methods::reports_async_tasks`), so a command left running shows only as
+    /// its open call (`coding::tasks::of_open_call`).
+    tasks_from_calls: bool,
 }
 
 impl BackgroundEntry {
@@ -227,7 +231,48 @@ impl BackgroundEntry {
                 crate::coding::proxy::CodingAgentKind::from_harness_id(harness_id),
                 Ok(crate::coding::proxy::CodingAgentKind::Codex)
             ),
+            tasks_from_calls: false,
         }
+        .asked_for_tasks(crate::coding::client_methods::reports_async_tasks(
+            harness_id,
+        ))
+    }
+
+    /// This entry for a connection that did (`asked`) or did not ask its agent for its tasks: one
+    /// that did is told of them, and no call it follows stands for one.
+    pub(crate) fn asked_for_tasks(mut self, asked: bool) -> Self {
+        self.tasks_from_calls = self.follows_open_calls && !asked;
+        self
+    }
+
+    /// At the answer of a turn handed to a phase: record, in `subagents`, the task each of its own
+    /// calls still `open` stands for, when they stand for tasks (oldest first); the tasks as
+    /// recorded.
+    pub(crate) fn tasks_of_open_calls(
+        &self,
+        subagents: &mut SubagentRecorder,
+        open: &OpenCalls,
+    ) -> Vec<crate::coding::tasks::KeptTask> {
+        if !self.tasks_from_calls {
+            return Vec::new();
+        }
+        let mut calls: Vec<_> = open.calls().collect();
+        calls.sort_by(|(a_id, a), (b_id, b)| (a.started_at, a_id).cmp(&(b.started_at, b_id)));
+        calls
+            .into_iter()
+            .filter_map(|(id, call)| {
+                subagents.task_of_open_call(id, call.title.as_deref(), call.started_at)
+            })
+            .collect()
+    }
+
+    /// When `update` ends a call a carried task stands for, that task's end, folded into its
+    /// reply.
+    pub(crate) fn carried_call_end(
+        &mut self,
+        update: &SessionUpdate,
+    ) -> Option<nasiko_acp_client::AsyncTaskUpdate> {
+        self.carried.as_mut()?.call_ended(update)
     }
 
     /// Keep a root update the turn's stream held from before the turn: the agent's own work, never

@@ -189,6 +189,11 @@ pub fn frames_seeded(
                         yield event_sse(&task_id, &context_id, &e, None);
                     }
                 }
+                CodingTurnEvent::TaskKnown(task) => {
+                    if let Some(e) = stream.task_known(*task) {
+                        yield event_sse(&task_id, &context_id, &e, None);
+                    }
+                }
                 // A background task the agent left running, or its end: the task as it stands.
                 CodingTurnEvent::Task { parent, update } => {
                     if let Some(e) = stream.task(parent.as_deref(), &update) {

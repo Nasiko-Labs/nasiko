@@ -188,6 +188,12 @@ export const wokenSchema = z.looseObject({
 })
 export type Woken = z.infer<typeof wokenSchema>
 
+/** `GET /api/sessions/{id}/ports` (`sessions/routes/preview.rs`): the ports listening in the session's sandbox. */
+export const listeningPortsSchema = z.looseObject({
+  ports: z.array(z.looseObject({ port: z.number(), address: z.string() })),
+})
+export type ListeningPorts = z.infer<typeof listeningPortsSchema>
+
 const NO_COMMANDS: readonly AvailableCommand[] = []
 
 /** The session's slash commands: none while the harness hasn't listed them, or from a server that sends none. */

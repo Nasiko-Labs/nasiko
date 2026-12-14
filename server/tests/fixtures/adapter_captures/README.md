@@ -186,6 +186,16 @@ Things a reader of these files should know:
     `terminal_exit`. The stop is `state: "stopped"`, the answer, and the call's `failed` update
     (exit 137). Codex starts no turn on its own; its one later model request is a prompt-suggestion
     side request that writes nothing to the wire.
+  - Codex with nothing declared (`background_terminals_undeclared`, recorded 2026-12-14,
+    `codex_async_tasks_undeclared`; nothing to stop the quiet call with, so the recorder only read
+    on for 60 s; each frame after the reply carries `ms_after_reply`, when the recorder first saw it,
+    to the 250 ms it reads at): no `async_task_*` frames and no `backgrounded` updates. Both calls
+    are still open at `turn_end`, each with only its `tool_call` (`in_progress`,
+    `_meta.terminal_info`). The build's end comes with no turn running, as with `asyncTasks`: its
+    output in `_meta.terminal_output`, then the call's own `completed` update with its
+    `terminal_exit`. The quiet call gets nothing more; it is still `in_progress` when the run ends.
+    The permission requests' `toolCall` also carries `kind` and `status: "pending"`, which it does
+    not with `asyncTasks` declared.
 - The model is a scripted server on the recording machine; no real model ran.
 - Paths are `/tmp/...` inside the container (OpenCode, Codex) or `/tmp/capture-ws/...` on the
   machine (Claude Code). Ids (`toolCallId` is the script's, `sessionId`, `turn_id`) are random.

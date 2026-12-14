@@ -61,12 +61,16 @@ pub fn offer_for(harness_id: &str) -> ClientOffer {
     }
 }
 
-/// Whether the adapter of the harness `harness_id` reports the work its agent leaves running past
-/// a reply as background tasks (`coding::tasks`), when asked: Claude Code's and Codex's do
-/// (`tests/fixtures/adapter_captures/{claude-code,codex}/async_tasks/`); OpenCode's has no such
-/// thing.
+/// Whether to ask the adapter of the harness `harness_id` for the work its agent leaves running
+/// past a reply, as background tasks (`coding::tasks`). Asking declares an AIR capability, and an
+/// AIR client gets each adapter's AIR form of subagents. Claude Code's still announces them with
+/// `subagent_update`, which the client reads; Codex's announces them with `subagent_spawned` and
+/// `subagent_state_update`, which it does not, so asking Codex would hide its subagents. Codex is
+/// therefore not asked: a command it leaves running is still followed through its open call. Codex
+/// reports tasks when asked (`tests/fixtures/adapter_captures/codex/async_tasks/`); OpenCode's
+/// adapter has no such thing.
 pub fn reports_async_tasks(harness_id: &str) -> bool {
-    matches!(harness_id, "claude-code" | "codex")
+    harness_id == "claude-code"
 }
 
 /// The mode's answer to one write or command, and what to show for it.

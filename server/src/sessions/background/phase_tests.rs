@@ -42,6 +42,9 @@ const CLAUDE_TASKS: &str = include_str!(
 const CODEX_TASKS: &str = include_str!(
     "../../../tests/fixtures/adapter_captures/codex/async_tasks/background_terminals.json"
 );
+const CODEX_UNDECLARED: &str = include_str!(
+    "../../../tests/fixtures/adapter_captures/codex/async_tasks/background_terminals_undeclared.json"
+);
 
 /// Longer than anything here should take, on the paused clock.
 const TEST_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
@@ -187,6 +190,8 @@ async fn a_codex_turn_answered_with_its_calls_open_follows_them_as_its_own_not_a
     script.remove(24);
     let run = Turn {
         root: recorded.root.clone(),
+        // Recorded with tasks asked for; the server no longer asks Codex (`reports_async_tasks`).
+        async_tasks: Some(true),
         ..Turn::of("codex")
     }
     .run(script)
@@ -246,6 +251,8 @@ async fn a_stop_ends_at_once_a_phase_held_only_by_an_open_call_and_a_task() {
     let run = Turn {
         session: "ses_background_stop_tasks".to_owned(),
         end_requests: vec![(Duration::from_secs(10), EndRequest::Stop)],
+        // Its frames are Codex's with tasks asked for, which the server no longer asks for.
+        async_tasks: Some(true),
         ..Turn::of("codex")
     }
     .run(script)
@@ -312,6 +319,75 @@ async fn a_stop_lets_the_cycle_under_way_close_before_the_phase_ends() {
         run.outlet.last(),
         Some(CodingTurnEvent::BackgroundEnded {
             reason: crate::coding::turn::BackgroundEnd::Stopped
+        })
+    ));
+}
+
+#[tokio::test(start_paused = true)]
+async fn codexs_commands_left_running_are_tasks_of_their_open_calls() {
+    // Codex not asked for its tasks, as the server runs it: two commands open at the answer, then
+    // the build's call ends (exit 0); `sleep 600` runs on until the phase's cap.
+    let recorded = Recording::of(CODEX_UNDECLARED);
+    let run = Turn {
+        root: recorded.root.clone(),
+        limits: HarnessRunLimits {
+            background_max_secs: 600,
+            ..roomy_limits()
+        },
+        ..Turn::of("codex")
+    }
+    .run(recorded.script())
+    .await;
+
+    // Announced at the answer, whole, and in what the launching reply keeps (the phase's seed is
+    // the reply's record).
+    let announced: Vec<(String, String, String)> = run
+        .turn
+        .iter()
+        .filter_map(|event| match event {
+            CodingTurnEvent::TaskKnown(task) => {
+                Some((task.id.clone(), task.name.clone(), task.state.clone()))
+            }
+            _ => None,
+        })
+        .collect();
+    let running = |id: &str, name: &str| (id.to_owned(), name.to_owned(), "running".to_owned());
+    assert_eq!(
+        announced,
+        [
+            running("call_build", "sleep 10; echo BUILD-OK"),
+            running("call_quiet", "sleep 600")
+        ]
+    );
+    let kept: Vec<String> = run
+        .outlet
+        .iter()
+        .find_map(|event| match event {
+            CodingTurnEvent::Background { seed, .. } => {
+                Some(seed.tasks.iter().map(|task| task.id.clone()).collect())
+            }
+            _ => None,
+        })
+        .expect("a phase follows");
+    assert_eq!(kept, ["call_build", "call_quiet"]);
+
+    // The build's call ended: its task completed; the other still runs when the cap ends the phase.
+    let ended: Vec<String> = run
+        .outlet
+        .iter()
+        .filter_map(|event| match event {
+            CodingTurnEvent::Task {
+                update: nasiko_acp_client::AsyncTaskUpdate::State { id, state, .. },
+                ..
+            } => Some(format!("{id} {state}")),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ended, ["call_build completed"]);
+    assert!(matches!(
+        run.outlet.last(),
+        Some(CodingTurnEvent::BackgroundEnded {
+            reason: crate::coding::turn::BackgroundEnd::TimedOut
         })
     ));
 }
@@ -1148,6 +1224,9 @@ struct Turn {
     end_requests: Vec<(Duration, EndRequest)>,
     /// When the replica stops (`ShutdownSignal`), this long after the run began.
     stops_after: Option<Duration>,
+    /// Whether the connection asks for background tasks: the server's choice for the harness,
+    /// unless a recording made with them asked for is replayed as it was made.
+    async_tasks: Option<bool>,
 }
 
 impl Turn {
@@ -1166,6 +1245,7 @@ impl Turn {
             turn_cancelled: false,
             end_requests: Vec::new(),
             stops_after: None,
+            async_tasks: None,
         }
     }
 
@@ -1213,6 +1293,9 @@ impl Turn {
         let questions = TurnQuestions::default();
         let permission_policy = self.policy(&out_tx, &directory, &questions);
         let (transport, peer) = Channel::duplex();
+        let asks_for_tasks = self
+            .async_tasks
+            .unwrap_or_else(|| crate::coding::client_methods::reports_async_tasks(&self.harness));
         let heard = Arc::new(Mutex::new(Vec::new()));
         let agent = tokio::spawn(fake_agent(
             peer,
@@ -1228,7 +1311,7 @@ impl Turn {
             AcpConnectConfig {
                 permission_policy,
                 subagents: true,
-                async_tasks: crate::coding::client_methods::reports_async_tasks(&self.harness),
+                async_tasks: asks_for_tasks,
                 ..Default::default()
             },
         )
@@ -1317,6 +1400,7 @@ impl Turn {
                 }),
                 shutdown: Some(shutdown),
                 ..BackgroundEntry::for_harness(&self.limits, &self.harness)
+                    .asked_for_tasks(asks_for_tasks)
             }),
             requests: None,
         };
