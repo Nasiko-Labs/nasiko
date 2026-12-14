@@ -174,6 +174,8 @@ async fn pair(
     let body = poll.json::<Value>().await.unwrap();
     assert_eq!(body["status"], "confirmed");
     assert_eq!(body["user"]["sub"], user.to_string());
+    // The test server sets no APP_BASE_URL: the phone links to the server it paired with.
+    assert!(body["dashboard_origin"].is_null(), "{body}");
     let device_id: Uuid = body["device_id"].as_str().unwrap().parse().unwrap();
     let token = body["token"].as_str().unwrap().to_owned();
 
@@ -1072,6 +1074,118 @@ async fn a_signing_rule_refuses_every_unsigned_decision_until_removed() {
     .await
     .unwrap();
     assert_eq!(shown["signature_required"], false);
+
+    server.cleanup().await;
+}
+
+/// A phone may replace the API key of a provider its person added, and only with a signature from
+/// its own key over this provider and this key. A key the provider refuses is not stored. The web
+/// session has no such path (it edits the provider with PATCH).
+#[tokio::test]
+#[serial]
+async fn a_phone_replaces_a_provider_key_only_signed_and_only_when_it_works() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-key-owner").await;
+    let key = phone_key(41);
+    let (device_id, token) = pair(&server, user, "mobile-key-owner", &key).await;
+    let label = format!("cp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    // A closed local port: the member's public-only client refuses it, so the key never works.
+    let provider: Uuid = sqlx::query_scalar(
+        "INSERT INTO custom_providers (label, display_name, base_url, encrypted_api_key, created_by) \
+         VALUES ($1, 'Bedrock Test', 'http://127.0.0.1:9/v1', 'old-ciphertext', $2) RETURNING id",
+    )
+    .bind(&label)
+    .bind(user)
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let url = server.url(&format!("/api/custom-providers/{provider}/key"));
+    let body = |signer: &SigningKey, api_key: &str, signed_key: &str| {
+        let payload = json!({
+            "v": "1",
+            "purpose": "provider.key",
+            "provider_id": provider,
+            "key_hash": nasiko_hitl::attest::key_hash(signed_key),
+            "user_id": user,
+            "device_id": device_id,
+            "signed_at": now_rfc3339(),
+        });
+        let signature = sign_b64(signer, &canonical(&payload));
+        json!({ "api_key": api_key, "payload": payload, "signature": signature })
+    };
+    let stored = || async {
+        sqlx::query_scalar::<_, String>(
+            "SELECT encrypted_api_key FROM custom_providers WHERE id = $1",
+        )
+        .bind(provider)
+        .fetch_one(&server.db)
+        .await
+        .unwrap()
+    };
+
+    // Signed by another key, or signed for another key: refused before anything is tried.
+    for b in [
+        body(&phone_key(42), "sk-new", "sk-new"),
+        body(&key, "sk-new", "sk-other"),
+    ] {
+        let res = server
+            .client
+            .post(&url)
+            .bearer_auth(&token)
+            .json(&b)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), 400);
+        assert_eq!(
+            res.json::<Value>().await.unwrap()["error"],
+            "signature_rejected"
+        );
+    }
+
+    // A web session cannot use this path at all.
+    let res = common::as_member(
+        server.client.post(&url),
+        &user.to_string(),
+        "mobile-key-owner",
+    )
+    .json(&body(&key, "sk-new", "sk-new"))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 400);
+
+    // Correctly signed, but the provider does not answer with it: nothing is stored.
+    let res = server
+        .client
+        .post(&url)
+        .bearer_auth(&token)
+        .json(&body(&key, "sk-new", "sk-new"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 422);
+    assert_eq!(res.json::<Value>().await.unwrap()["error"], "key_rejected");
+    assert_eq!(stored().await, "old-ciphertext");
+
+    // Someone else's phone may not touch it.
+    let other = seed_user(&server, "mobile-key-other").await;
+    let other_key = phone_key(43);
+    let (_, other_token) = pair(&server, other, "mobile-key-other", &other_key).await;
+    let res = server
+        .client
+        .post(&url)
+        .bearer_auth(&other_token)
+        .json(&body(&other_key, "sk-new", "sk-new"))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        matches!(res.status().as_u16(), 403 | 404),
+        "{}",
+        res.status()
+    );
+    assert_eq!(stored().await, "old-ciphertext");
 
     server.cleanup().await;
 }

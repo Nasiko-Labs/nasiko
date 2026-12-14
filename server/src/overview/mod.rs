@@ -234,8 +234,9 @@ impl Scope {
 
 /// Marks each of `problems` the caller may decide for everyone who sees it (`may_decide`): a
 /// superuser may decide any; anyone else only one about an agent, harness, workflow or MCP server
-/// they own, or about their own sign-in (which no one else sees). Problems about a model or a
-/// provider are the whole workspace's, so only a superuser decides those. One query for them all.
+/// they own, about a custom provider they added (a member's provider is private to them), or about
+/// their own sign-in (which no one else sees). Problems about a model, or a provider only a
+/// superuser manages, are the whole workspace's, so only a superuser decides those. One query each.
 async fn mark_decidable(
     db: &PgPool,
     scope: &Scope,
@@ -265,20 +266,52 @@ async fn mark_decidable(
         .into_iter()
         .collect()
     };
+    let labels: Vec<String> = problems
+        .iter()
+        .filter_map(|p| {
+            p.entities
+                .first()?
+                .strip_prefix("provider:")
+                .map(str::to_owned)
+        })
+        .collect();
+    let my_providers: HashSet<String> = if labels.is_empty() {
+        HashSet::new()
+    } else {
+        // The same rule as `custom_providers::managed`: its creator manages it (and may sync it).
+        sqlx::query_scalar::<_, String>(
+            "SELECT label FROM custom_providers \
+              WHERE label = ANY($1) AND created_by = $2 AND deleted_at IS NULL",
+        )
+        .bind(&labels)
+        .bind(scope.me)
+        .fetch_all(db)
+        .await?
+        .into_iter()
+        .collect()
+    };
     for problem in problems {
-        problem.may_decide = may_decide(scope.me, problem, &owned);
+        problem.may_decide = may_decide(scope.me, problem, &owned, &my_providers);
     }
     Ok(())
 }
 
 /// Whether `me`, not a superuser, may decide `problem`, given the subjects among the problems'
-/// that `me` owns.
-fn may_decide(me: Uuid, problem: &Problem, owned: &HashSet<Uuid>) -> bool {
+/// that `me` owns and the labels of the custom providers `me` added.
+fn may_decide(
+    me: Uuid,
+    problem: &Problem,
+    owned: &HashSet<Uuid>,
+    my_providers: &HashSet<String>,
+) -> bool {
     let Some(subject) = problem.entities.first() else {
         return false;
     };
     problem.id == format!("tool-signin:{subject}:{me}")
         || Uuid::parse_str(subject).is_ok_and(|subject| owned.contains(&subject))
+        || subject
+            .strip_prefix("provider:")
+            .is_some_and(|label| my_providers.contains(label))
 }
 
 /// OV-2's body: exactly one change. `null` clears an owner or a snooze; `handled: false` reopens.

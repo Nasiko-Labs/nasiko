@@ -470,6 +470,39 @@ async fn a_patch_is_refused_for_an_unknown_problem_person_or_shape() {
     server.cleanup().await;
 }
 
+/// A member's custom provider is private to them, so a problem about it is theirs to decide: the
+/// member who added a provider that stopped syncing may take, snooze or close it, like an agent
+/// they own. The rule matches who may sync the provider (`custom_providers::managed`).
+#[tokio::test]
+#[serial]
+async fn the_member_who_added_a_failing_provider_decides_its_problem() {
+    let server = common::TestServer::start().await;
+    let member = seed_user(&server, "ov-prov-member").await;
+    let label = format!("cp-{}", &Uuid::new_v4().simple().to_string()[..8]);
+    sqlx::query(
+        "INSERT INTO custom_providers \
+           (label, display_name, base_url, encrypted_api_key, created_by, \
+            last_sync_status, last_sync_error) \
+         VALUES ($1, 'Bedrock Test', 'https://llm.example.com/v1', 'x', $2, 'failed', 'refused')",
+    )
+    .bind(&label)
+    .bind(member)
+    .execute(&server.db)
+    .await
+    .unwrap();
+    let id = format!("provider-sync:{label}");
+
+    let bearer = token(member, "ov-prov-member", false);
+    let (_, e) = estate(&server, &bearer, "7d").await;
+    assert_eq!(may_decide(&e, &id), Some(true), "{e}");
+    let (status, text) = patch(&server, &bearer, &id, json!({"owner_id": member})).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = patch(&server, &bearer, &id, json!({"handled": true})).await;
+    assert_eq!(status, 200, "{text}");
+
+    server.cleanup().await;
+}
+
 /// A decision on a problem is everyone's view of it, so on a shared agent only its owner (or a
 /// superuser) makes one, and a new owner must be someone the caller can see: anyone else could
 /// hide the problem from the owner, or probe whether a guessed id is a user.

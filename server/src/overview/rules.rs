@@ -1396,7 +1396,7 @@ fn provider_sync(f: &Facts, p: &super::load::ProviderFailure) -> Problem {
         id: format!("provider-sync:{}", p.label),
         kind: Kind::Errors,
         tier: Tier::Worse,
-        title: format!("Open Runtime can't reach {}", p.display_name),
+        title: format!("Nasiko can't reach {}", p.display_name),
         why: "Its model list stopped refreshing; calls routed to it may fail the same way.".into(),
         metric: Metric::higher("Reachable", 0.0, 1.0, "", 1.0),
         trend: vec![0.0; TREND_DAYS],

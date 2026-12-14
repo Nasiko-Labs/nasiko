@@ -77,6 +77,7 @@ pub fn router() -> Router<AppState> {
         )
         .route("/custom-providers/{id}/models", get(list_models))
         .route("/custom-providers/{id}/sync", post(sync_now))
+        .route("/custom-providers/{id}/key", post(replace_key_from_device))
 }
 
 /// A provider row as returned to clients — never carries the api key.
@@ -870,6 +871,155 @@ pub(crate) async fn delete_provider(
         .execute(&state.db)
         .await;
     ApiResponse::ok(json!({ "id": id }), "Custom provider deleted").into_response()
+}
+
+/// A new API key from a paired phone, signed by the phone's key (ADR-0002: the phone may
+/// replace a key, never a provider's address, kind or region).
+#[derive(Deserialize)]
+pub(crate) struct DeviceKeyRequest {
+    api_key: String,
+    payload: nasiko_hitl::attest::ProviderKeyPayload,
+    /// Base64 DER ECDSA-SHA256 over `payload`'s canonical bytes.
+    signature: String,
+}
+
+/// Replace a provider's API key from a paired phone (its creator or a superuser).
+///
+/// Only a device-bound session may call it, and the body must be signed by that device's
+/// registered key over this provider, a digest of this key, this person and this device.
+/// The key is tried against the provider's default model first; one that doesn't work is
+/// refused with the provider's answer and nothing is stored. A working key is stored
+/// encrypted, then the model list is synced, so the "can't reach" problem clears.
+pub(crate) async fn replace_key_from_device(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<Uuid>,
+    Json(body): Json<DeviceKeyRequest>,
+) -> Response {
+    let Some(device_id) = claims.device_id else {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "a key from a phone must come from a paired device; the web app edits the provider",
+        );
+    };
+    let user_id = match claims.user_uuid() {
+        Ok(u) => u,
+        Err((status, msg)) => return err(status, msg),
+    };
+    let api_key = body.api_key.trim();
+    if api_key.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "api_key is required");
+    }
+    let label = match managed(&state, &claims, id).await {
+        Ok((label, _)) => label,
+        Err(r) => return r,
+    };
+    let spki: Option<Vec<u8>> = match sqlx::query_scalar(
+        "SELECT pubkey_spki FROM user_devices \
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(k) => k,
+        Err(e) => return internal("device key lookup", e),
+    };
+    let Some(spki) = spki else {
+        return err(StatusCode::UNAUTHORIZED, "device revoked");
+    };
+    let skew = chrono::Duration::seconds(state.config.device_signature_skew_secs);
+    if let Err(e) = nasiko_hitl::attest::verify_provider_key(
+        &body.payload,
+        &body.signature,
+        id,
+        api_key,
+        user_id,
+        device_id,
+        &spki,
+        chrono::Utc::now(),
+        skew,
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "error": "signature_rejected", "reason": e.to_string() })),
+        )
+            .into_response();
+    }
+
+    // Try the key before storing it: the address, kind and model are the stored ones.
+    let row: Option<(String, String, Option<String>, Option<String>)> = match sqlx::query_as(
+        "SELECT base_url, kind, api_version, default_model FROM custom_providers \
+          WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .fetch_optional(&state.db)
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return internal("provider lookup", e),
+    };
+    let Some((base_url, kind, api_version, default_model)) = row else {
+        return err(StatusCode::NOT_FOUND, "no such custom provider");
+    };
+    let dialect = ProviderDialect::from_kind(&kind, api_version.as_deref());
+    let http = if claims.is_superuser {
+        state.http_client.clone()
+    } else {
+        nasiko_llm_router::public_only_client()
+    };
+    let tried = match default_model.as_deref() {
+        Some(model) => probe_chat(&http, &dialect, &base_url, api_key, model).await,
+        // No default model to call: a key that lists none is treated as one that doesn't work.
+        None if fetch_model_list(&http, &dialect, &base_url, api_key)
+            .await
+            .is_empty() =>
+        {
+            Err("the provider listed no models with this key".to_owned())
+        }
+        None => Ok(()),
+    };
+    if let Err(reason) = tried {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "error": "key_rejected", "reason": reason })),
+        )
+            .into_response();
+    }
+
+    let encrypted = SecretsCrypto::for_platform_settings().encrypt(api_key);
+    if let Err(e) = sqlx::query(
+        "UPDATE custom_providers SET encrypted_api_key = $2 \
+          WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(id)
+    .bind(&encrypted)
+    .execute(&state.db)
+    .await
+    {
+        return internal("replace key", e);
+    }
+    tracing::info!(
+        provider_id = %id,
+        user_id = %user_id,
+        device_id = %device_id,
+        "custom provider key replaced from a paired device"
+    );
+    match nasiko_llm_router::routing::catalog::sync_one(&state.db, &state.http_client, &label).await
+    {
+        Ok(n) => ApiResponse::ok(
+            json!({ "discovered_models": n, "key_replaced": true }),
+            "Key replaced",
+        )
+        .into_response(),
+        // The key works (the probe answered); a sync that still fails is reported, the key stays.
+        Err(e) => ApiResponse::ok(
+            json!({ "discovered_models": 0, "key_replaced": true, "sync_error": e.to_string() }),
+            "Key replaced; the model sync failed",
+        )
+        .into_response(),
+    }
 }
 
 /// Refresh one provider's model list on demand (its creator or a superuser).

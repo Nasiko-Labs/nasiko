@@ -285,8 +285,22 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
         "user": { "sub": identity.user_id, "username": identity.username },
         "token": token,
         "expires_in": ttl_secs,
+        "dashboard_origin": dashboard_origin(&state.config.app_base_url),
     }))
     .into_response()
+}
+
+/// Where a person opens the web app, for the phone's "open on desktop" links: the origin of
+/// `APP_BASE_URL` when it is set. On a cloud workspace that is the dashboard (the BFF), not the
+/// workspace API the phone talks to; a self-hosted server leaves it unset and the phone links to
+/// the server it paired with.
+fn dashboard_origin(app_base_url: &str) -> Option<String> {
+    let (scheme, rest) = app_base_url.trim().split_once("://")?;
+    if scheme != "https" && scheme != "http" {
+        return None;
+    }
+    let host = rest.split(['/', '?', '#']).next()?.trim();
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
 #[derive(Deserialize)]
@@ -711,6 +725,22 @@ fn internal_error(context: &'static str, error: impl std::fmt::Display) -> Respo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_dashboard_origin_is_app_base_urls_origin_or_nothing() {
+        assert_eq!(
+            dashboard_origin("https://beta.nasiko.com/app?x=1"),
+            Some("https://beta.nasiko.com".to_owned())
+        );
+        assert_eq!(
+            dashboard_origin("http://localhost:5173"),
+            Some("http://localhost:5173".to_owned())
+        );
+        assert_eq!(dashboard_origin(""), None);
+        assert_eq!(dashboard_origin("beta.nasiko.com"), None);
+        assert_eq!(dashboard_origin("javascript://x"), None);
+        assert_eq!(dashboard_origin("https:///app"), None);
+    }
 
     #[test]
     fn pairing_codes_use_only_the_unambiguous_alphabet() {

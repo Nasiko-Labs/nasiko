@@ -30,6 +30,8 @@ pub const ATTEST_VERSION: &str = "1";
 pub const PURPOSE_RESOLVE: &str = "hitl.resolve";
 /// `purpose` of the proof a device sends to renew its token.
 pub const PURPOSE_REFRESH: &str = "device.refresh";
+/// `purpose` of a phone's signed replacement of a custom provider's API key.
+pub const PURPOSE_PROVIDER_KEY: &str = "provider.key";
 
 /// RFC 3339 with microseconds and a literal `Z` — the one timestamp spelling
 /// every hashed document uses, so a reader does not depend on serde's
@@ -253,6 +255,73 @@ fn check_fresh(
     Ok(())
 }
 
+/// What a phone signs to replace a custom provider's API key: which provider,
+/// a digest of the new key (the key itself is never in the signed document,
+/// so a stored or logged payload does not carry the secret), who and which
+/// device. Replaying it within the freshness window can only set the same key
+/// again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProviderKeyPayload {
+    pub v: String,
+    pub purpose: String,
+    pub provider_id: Uuid,
+    /// [`key_hash`] of the new key.
+    pub key_hash: String,
+    pub user_id: Uuid,
+    pub device_id: Uuid,
+    pub signed_at: String,
+}
+
+impl ProviderKeyPayload {
+    pub fn canonical_bytes(&self) -> Vec<u8> {
+        let value = serde_json::to_value(self).expect("a string-valued struct always serializes");
+        canonical_json(&value).into_bytes()
+    }
+}
+
+/// `sha256_b64url` of the key as it will be stored (surrounding whitespace
+/// trimmed, as the provider endpoints trim it).
+pub fn key_hash(api_key: &str) -> String {
+    sha256_b64url(api_key.trim().as_bytes())
+}
+
+/// Verifies a signed key replacement: the payload names this provider, this
+/// key, this person and this device, `signed_at` is fresh, and the signature
+/// verifies against the device's registered key.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_provider_key(
+    payload: &ProviderKeyPayload,
+    signature_b64: &str,
+    provider_id: Uuid,
+    api_key: &str,
+    user_id: Uuid,
+    device_id: Uuid,
+    pubkey_spki_der: &[u8],
+    now: DateTime<Utc>,
+    max_skew: chrono::Duration,
+) -> Result<(), AttestError> {
+    if payload.v != ATTEST_VERSION {
+        return Err(AttestError::PayloadMismatch("v"));
+    }
+    if payload.purpose != PURPOSE_PROVIDER_KEY {
+        return Err(AttestError::PayloadMismatch("purpose"));
+    }
+    if payload.provider_id != provider_id {
+        return Err(AttestError::PayloadMismatch("provider_id"));
+    }
+    if payload.key_hash != key_hash(api_key) {
+        return Err(AttestError::PayloadMismatch("key_hash"));
+    }
+    if payload.user_id != user_id {
+        return Err(AttestError::PayloadMismatch("user_id"));
+    }
+    if payload.device_id != device_id {
+        return Err(AttestError::PayloadMismatch("device_id"));
+    }
+    check_fresh(&payload.signed_at, now, max_skew)?;
+    verify_signature(pubkey_spki_der, &payload.canonical_bytes(), signature_b64)
+}
+
 /// ECDSA-SHA256 over `message` with a DER signature, against a P-256
 /// SubjectPublicKeyInfo.
 pub fn verify_signature(
@@ -314,6 +383,102 @@ pub(crate) mod test_keys {
         use base64::prelude::*;
         let sig: Signature = key.sign(message);
         BASE64_STANDARD.encode(sig.to_der())
+    }
+}
+
+#[cfg(test)]
+mod provider_key_tests {
+    use super::test_keys::*;
+    use super::*;
+    use chrono::TimeZone;
+
+    fn ids() -> (Uuid, Uuid, Uuid) {
+        (
+            Uuid::parse_str("44444444-4444-4444-8444-444444444444").unwrap(),
+            Uuid::parse_str("33333333-3333-4333-8333-333333333333").unwrap(),
+            Uuid::parse_str("55555555-5555-4555-8555-555555555555").unwrap(),
+        )
+    }
+
+    fn payload(key: &str) -> ProviderKeyPayload {
+        let (provider, user, device) = ids();
+        ProviderKeyPayload {
+            v: ATTEST_VERSION.into(),
+            purpose: PURPOSE_PROVIDER_KEY.into(),
+            provider_id: provider,
+            key_hash: key_hash(key),
+            user_id: user,
+            device_id: device,
+            signed_at: "2026-12-14T10:00:00Z".into(),
+        }
+    }
+
+    fn check(p: &ProviderKeyPayload, sig: &str, key: &str) -> Result<(), AttestError> {
+        let (provider, user, device) = ids();
+        let now = Utc.with_ymd_and_hms(2026, 12, 14, 10, 1, 0).unwrap();
+        verify_provider_key(
+            p,
+            sig,
+            provider,
+            key,
+            user,
+            device,
+            &spki_der(&signing_key()),
+            now,
+            chrono::Duration::minutes(5),
+        )
+    }
+
+    #[test]
+    fn the_signed_document_names_the_key_by_its_hash_only() {
+        let p = payload("sk-new");
+        let doc = String::from_utf8(p.canonical_bytes()).unwrap();
+        assert!(!doc.contains("sk-new"), "{doc}");
+        assert!(doc.starts_with(r#"{"device_id":"#), "keys sorted: {doc}");
+        assert_eq!(
+            key_hash("  sk-new\n"),
+            key_hash("sk-new"),
+            "trimmed like the endpoints"
+        );
+        // Pinned in ui/ee/mobile/app/src/platform/canonical.test.ts too.
+        assert_eq!(
+            key_hash("sk-new"),
+            "jamn7-5RzoYV_kD4kbsz7Q2hcq-rIkrkw_Q03tvfz-M"
+        );
+        assert_eq!(
+            doc,
+            concat!(
+                r#"{"device_id":"55555555-5555-4555-8555-555555555555","#,
+                r#""key_hash":"jamn7-5RzoYV_kD4kbsz7Q2hcq-rIkrkw_Q03tvfz-M","#,
+                r#""provider_id":"44444444-4444-4444-8444-444444444444","purpose":"provider.key","#,
+                r#""signed_at":"2026-12-14T10:00:00Z","user_id":"33333333-3333-4333-8333-333333333333","v":"1"}"#
+            )
+        );
+    }
+
+    #[test]
+    fn a_key_signed_by_the_device_verifies_and_anything_else_is_refused() {
+        let p = payload("sk-new");
+        let sig = sign_b64(&signing_key(), &p.canonical_bytes());
+        assert_eq!(check(&p, &sig, "sk-new"), Ok(()));
+        assert_eq!(
+            check(&p, &sig, "sk-other"),
+            Err(AttestError::PayloadMismatch("key_hash")),
+            "a signature for one key does not carry another"
+        );
+        let other = sign_b64(&other_signing_key(), &p.canonical_bytes());
+        assert_eq!(check(&p, &other, "sk-new"), Err(AttestError::BadSignature));
+        let mut hitl = p.clone();
+        hitl.purpose = PURPOSE_RESOLVE.into();
+        let sig = sign_b64(&signing_key(), &hitl.canonical_bytes());
+        assert_eq!(
+            check(&hitl, &sig, "sk-new"),
+            Err(AttestError::PayloadMismatch("purpose"))
+        );
+        let mut old = p.clone();
+        old.signed_at = "2026-12-14T09:00:00Z".into();
+        let sig = sign_b64(&signing_key(), &old.canonical_bytes());
+        assert_eq!(check(&old, &sig, "sk-new"), Err(AttestError::Stale));
     }
 }
 
