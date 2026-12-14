@@ -70,6 +70,9 @@ pub enum RateLimitStore {
     Local,
 }
 
+/// A limiter's in-process counts: when each key's window opened, and what it has been charged.
+type Buckets = Arc<DashMap<String, (Instant, u32)>>;
+
 #[derive(Clone)]
 pub struct RateLimiter {
     store: RateLimitStore,
@@ -78,7 +81,7 @@ pub struct RateLimiter {
     group: &'static str,
     /// The in-process counts: the whole count under [`RateLimitStore::Local`], the fallback
     /// while Redis cannot answer under [`RateLimitStore::Redis`].
-    buckets: Arc<DashMap<String, (Instant, u32)>>,
+    buckets: Buckets,
     limit: u32,
     window: Duration,
 }
@@ -182,7 +185,9 @@ impl RateLimiter {
             *entry = (now, cost);
             Ok(())
         } else if entry.1.saturating_add(cost) <= limit {
-            entry.1 += cost;
+            // Saturating, so a charge against `u32::MAX` (a count kept without a limit) cannot
+            // overflow.
+            entry.1 = entry.1.saturating_add(cost);
             Ok(())
         } else {
             Err(self.window.saturating_sub(elapsed))
@@ -197,6 +202,37 @@ impl RateLimiter {
         self.buckets
             .retain(|_, (started, _)| now.duration_since(*started) <= self.window);
     }
+}
+
+/// The in-process counts of [`charge_with_limit`], one set per group. That function builds no
+/// limiter of its own to keep them in, so they live here, for the life of the process, under
+/// [`RateLimitStore::Local`] and as the fallback while Redis cannot answer. Keyed by callers'
+/// ids, so bounded by how many callers there are.
+static GROUP_BUCKETS: LazyLock<DashMap<&'static str, Buckets>> = LazyLock::new(DashMap::new);
+
+/// Charges `cost` units to `key` in `group`'s `window` against `limit`, for a caller whose limit
+/// differs per key (a [`RateLimiter`] has one). All or nothing, counted as every limiter is:
+/// in Redis, and in this process while Redis cannot answer. A `cost` of `0` charges nothing and
+/// asks whether the window is already over `limit`. On refusal, the error is how long until the
+/// window closes. `group` must be unique among the server's limiters, as for [`RateLimiter::new`].
+pub async fn charge_with_limit(
+    store: &RateLimitStore,
+    group: &'static str,
+    key: &str,
+    cost: u32,
+    limit: u32,
+    window: Duration,
+) -> Result<(), Duration> {
+    let buckets = GROUP_BUCKETS.entry(group).or_default().clone();
+    RateLimiter {
+        store: store.clone(),
+        group,
+        buckets,
+        limit,
+        window,
+    }
+    .charge(key, cost, limit)
+    .await
 }
 
 /// Logs that checks are being counted per replica, at most once per
