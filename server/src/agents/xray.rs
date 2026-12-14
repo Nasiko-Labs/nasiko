@@ -360,9 +360,18 @@ pub(crate) async fn deploy_context(
 ) -> AnalysisContext {
     let mut names: BTreeSet<String> = state.agent_env(agent_id).await.into_keys().collect();
     names.extend(caller_env_names);
-    names.extend(super::deploy_env::platform_env_names(state));
-    names.extend(crate::runtime::injected_env_names(&state.config));
+    names.extend(platform_env_names(state));
     AnalysisContext::for_deploy(names, ports)
+}
+
+/// The env var names the platform sets on every agent it deploys: its own keys
+/// (`deploy_env::platform_env_names`) and the runtime's injectors. Names only.
+fn platform_env_names(state: &AppState) -> BTreeSet<String> {
+    let mut names: BTreeSet<String> = super::deploy_env::platform_env_names(state)
+        .into_iter()
+        .collect();
+    names.extend(crate::runtime::injected_env_names(&state.config));
+    names
 }
 
 /// What a check produced: a report, or why there is none.
@@ -800,6 +809,7 @@ pub fn api_router() -> Router<AppState> {
     Router::new()
         .route("/rules", get(get_rules))
         .route("/metrics", get(super::xray_metrics::get_metrics))
+        .route("/context", get(get_context))
         .merge(super::doctor::router())
 }
 
@@ -825,6 +835,26 @@ async fn get_agent_xray(
             internal_error()
         }
     }
+}
+
+/// What a check outside the server (`nasiko validate`) needs to judge an agent as the server will:
+/// the env var names every deploy sets, and the port an agent is routed on unless it declares one.
+#[derive(Serialize)]
+struct CheckContext {
+    env_names: BTreeSet<String>,
+    default_port: u16,
+}
+
+/// `GET /api/xray/context`, for any signed-in user: names only, never a value, and the same for
+/// every agent (an agent's own secrets are not included).
+async fn get_context(State(state): State<AppState>, _claims: Claims) -> Response {
+    data(
+        StatusCode::OK,
+        CheckContext {
+            env_names: platform_env_names(&state),
+            default_port: nasiko_xray::context::PLATFORM_DEFAULT_PORT,
+        },
+    )
 }
 
 /// Every rule X-ray checks, as the report names them: so the upload page, the build page and the

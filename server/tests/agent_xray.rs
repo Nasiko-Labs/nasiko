@@ -1010,3 +1010,31 @@ async fn the_metrics_count_false_alarms_and_time_to_running() {
     .unwrap();
     assert_eq!(res.status(), 403);
 }
+
+/// `nasiko validate` asks which env vars every deploy sets, so a variable the platform provides
+/// is not reported on a developer's machine. Signed in only.
+#[tokio::test]
+#[serial]
+async fn the_check_context_names_the_env_every_deploy_sets() {
+    let server = common::TestServer::start().await;
+    let uid = init_admin(&server).await;
+
+    let (status, body) = get_json(&server, &uid, "/api/xray/context").await;
+    assert_eq!(status, 200, "{body}");
+    let names: Vec<&str> = body["data"]["env_names"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(names.contains(&"MCP_GATEWAY_TOKEN"), "{names:?}");
+    assert_eq!(body["data"]["default_port"], 8000);
+
+    let anonymous = server
+        .client
+        .get(server.url("/api/xray/context"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(anonymous.status(), 401);
+}
