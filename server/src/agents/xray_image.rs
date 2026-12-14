@@ -135,7 +135,7 @@ pub(crate) fn spawn_deploy_check(
 
 /// Reads and checks the image, and stores the outcome. `None` when there is nothing to store (an
 /// image X-ray may not read) or it could not be stored.
-async fn check_image(state: &AppState, check: ImageCheck) -> Option<Uuid> {
+pub(crate) async fn check_image(state: &AppState, check: ImageCheck) -> Option<Uuid> {
     let read = match &check.image {
         ImageAt::Platform(image) => read_platform_image(state, image).await,
         ImageAt::Remote {

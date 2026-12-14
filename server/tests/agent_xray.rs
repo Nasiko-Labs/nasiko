@@ -1038,3 +1038,63 @@ async fn the_check_context_names_the_env_every_deploy_sets() {
         .unwrap();
     assert_eq!(anonymous.status(), 401);
 }
+
+/// A server with new rules re-checks each deployed agent from its image once: an agent whose
+/// latest report is under older rules gets a `recheck` report under the current ones; nothing
+/// else about it changes, and a second pass finds nothing to do.
+#[tokio::test]
+#[serial]
+async fn new_rules_recheck_each_deployed_agent_once() {
+    let server = common::TestServer::start().await;
+    let uid = init_admin(&server).await;
+    let image = push_image(
+        &server,
+        "nasiko/xray-recheck",
+        "amd64",
+        &[(
+            "main.py",
+            b"import uvicorn\nuvicorn.run(app, host=\"0.0.0.0\", port=5000)\n",
+        )],
+    )
+    .await;
+    let res = common::as_superuser(server.client.post(server.url("/api/agents")), &uid, "admin")
+        .json(&json!({"name": "xray-recheck", "image": image}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    reports_of(&server, "xray-recheck", 1).await;
+    // As if it was deployed and checked by an older server.
+    sqlx::query("UPDATE agents SET status = 'parked' WHERE name = 'xray-recheck'")
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE agent_xray_reports SET rule_version = '2000.1.1' \
+         WHERE agent_id = (SELECT id FROM agents WHERE name = 'xray-recheck')",
+    )
+    .execute(&server.db)
+    .await
+    .unwrap();
+
+    let checked = nasiko_server::agents::xray_recheck::recheck_due(&server.state)
+        .await
+        .unwrap();
+    assert_eq!(checked, 1);
+    let reports = reports_of(&server, "xray-recheck", 2).await;
+    let (way_in, report) = &reports[1];
+    assert_eq!(way_in, "recheck");
+    assert_eq!(report["rule_version"], nasiko_xray::rules::RULE_VERSION);
+    assert_eq!(report["verdict"], "cannot_run", "{report}");
+    let status: String =
+        sqlx::query_scalar("SELECT status FROM agents WHERE name = 'xray-recheck'")
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(status, "parked", "a re-check never wakes or stops an agent");
+
+    let again = nasiko_server::agents::xray_recheck::recheck_due(&server.state)
+        .await
+        .unwrap();
+    assert_eq!(again, 0);
+}

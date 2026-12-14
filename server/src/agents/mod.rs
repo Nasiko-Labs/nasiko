@@ -21,6 +21,7 @@ pub mod versions;
 pub mod xray;
 pub mod xray_image;
 pub mod xray_metrics;
+pub mod xray_recheck;
 
 use std::collections::HashMap;
 use std::sync::Arc;

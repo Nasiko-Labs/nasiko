@@ -71,6 +71,8 @@ pub enum WayIn {
     Deploy,
     /// An agent that runs elsewhere: only what the platform saw at its address.
     External,
+    /// A deployed agent's image, checked again because the rules changed (`xray_recheck`).
+    Recheck,
 }
 
 impl WayIn {
@@ -85,6 +87,7 @@ impl WayIn {
             WayIn::Seed => "seed",
             WayIn::Deploy => "deploy",
             WayIn::External => "external",
+            WayIn::Recheck => "recheck",
         }
     }
 }

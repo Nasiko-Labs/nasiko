@@ -772,6 +772,9 @@ impl AppState {
             tokio::spawn(crate::agents::doctor::run_sweeper(state.clone()));
         }
 
+        // Agent X-ray: a new rules version re-checks every deployed agent from its image.
+        tokio::spawn(crate::agents::xray_recheck::run_at_startup(state.clone()));
+
         // Trace-usage materializer: reads recent traces from Tempo, extracts
         // FinOps metrics, and upserts into trace_usage so dashboard queries
         // hit Postgres instead of Tempo. 0 disables.
