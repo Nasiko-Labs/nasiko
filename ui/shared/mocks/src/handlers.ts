@@ -467,8 +467,11 @@ export interface SessionUser {
   /** The workspace role (`users.role`); `admin` manages users. Absent: the superuser flag alone. */
   role?: string
 }
-/** Whether the seed admin, when not a superuser, is still an admin (`configureMocks({ orgAdmin })`); else a member. */
+/** Whether the seed admin, when not a superuser, is still an admin (`configureMocks({ orgAdmin })`, the browser
+ * `?superuser=0&role=admin`); else a member. */
 let fixedOrgAdmin = false
+const orgAdmin = () =>
+  fixedOrgAdmin || new URLSearchParams(globalThis.location?.search ?? '').get('role') === 'admin'
 /** An edition's mocks may keep their own session (`configureMocks({ session })`); null: the viewer. */
 let editionSession: (() => SessionUser) | null = null
 function sessionUser(): SessionUser {
@@ -480,7 +483,7 @@ function sessionUser(): SessionUser {
     id: v.id,
     username: v.username,
     is_superuser: su,
-    role: v.id === ADMIN_ID && !su ? (fixedOrgAdmin ? 'admin' : 'member') : v.role,
+    role: v.id === ADMIN_ID && !su ? (orgAdmin() ? 'admin' : 'member') : v.role,
   }
 }
 /** `AuthService::can_manage_users`: superuser or an admin role. */
