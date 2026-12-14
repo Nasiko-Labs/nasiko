@@ -14,8 +14,6 @@ const reasonList = (reasons: readonly { reason: string; count: number }[]) =>
 export const copy = {
   title: 'Coding harnesses',
   subtitle: 'Coding harnesses connected to Open Runtime',
-  /** The header's way into Code, while it lists a harness: run one in a sandbox on this server. */
-  startCodingSession: 'Start a coding session',
   loading: 'Loading harness usage',
   registered: 'Registered',
   registeredTip:
@@ -212,7 +210,8 @@ export const copy = {
     configPlaceholder: 'Pick an LLM config',
     configOption: (name: string, provider: string, model: string | null, isDefault: boolean) =>
       `${name}${isDefault ? ' (your default)' : ''} · ${provider}${model ? `/${model}` : ''}`,
-    noConfigs: 'Add an LLM config on the LLM router page before routing a harness.',
+    noConfigs:
+      'With no LLM config of your own, a harness connects only if your organization provides a key. Otherwise add a config on the LLM router page.',
     openRouter: 'Open LLM router',
     configsFailed: "Couldn't load your LLM configs.",
     retry: 'Retry',

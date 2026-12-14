@@ -136,8 +136,10 @@ export function connectAction(
   harness: RoutedHarness,
   choice: string | null,
   routing: AgentRouting | undefined,
+  /** The person has no config of their own: a key their organization provides can still cover the connect. */
+  withoutConfigs = false,
 ): 'connect' | 'apply' | 'take-over' | null {
-  if (!harness.detected || !choice) return null
+  if (!harness.detected || (!choice && !withoutConfigs)) return null
   if (harness.connected_by === null) return 'connect'
   if (harness.connected_by === 'cli') return 'take-over'
   // Connected here: only a different config (or settings changed since) is worth a reconnect.

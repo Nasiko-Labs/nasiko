@@ -188,6 +188,10 @@ export interface Summary {
   defaultConfig: RoutingConfig | null
 }
 
+/** A row on a key grant has source 'none' but is not "not set up": its key is provided. */
+export const isNotSetUp = (r: RowRead) =>
+  r.state === 'ok' && r.routing.source === 'none' && !r.routing.granted
+
 export function summarize(rows: readonly RowRead[]): Summary {
   const unknown = rows.some((r) => r.state !== 'ok')
   const count = (source: AgentRouting['source']) => ({
@@ -199,7 +203,7 @@ export function summarize(rows: readonly RowRead[]): Summary {
     total: rows.length,
     attached: count('attached'),
     onDefault: count('owner-default'),
-    none: count('none'),
+    none: { n: rows.filter(isNotSetUp).length, atLeast: unknown },
     defaultConfig: def && def.state === 'ok' ? def.routing.llm_config : null,
   }
 }

@@ -60,19 +60,22 @@ export function RoutingCard() {
           <Problem text={copy.configsFailed} onRetry={() => void configs.refetch()} />
         ) : !harnesses.data || !configs.data ? (
           <Skeleton className="h-24 w-full" />
-        ) : !configs.data.length ? (
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="text-muted-foreground">{copy.noConfigs}</span>
-            <Link to="/router" {...asButton({ variant: 'outline', size: 'sm' })}>
-              {copy.openRouter}
-            </Link>
-          </div>
         ) : (
-          <ul aria-label={copy.listLabel} className="flex flex-col divide-y divide-border">
-            {harnesses.data.map((h) => (
-              <HarnessRow key={h.id} harness={h} configs={configs.data} />
-            ))}
-          </ul>
+          <>
+            {!configs.data.length ? (
+              <div className="flex flex-wrap items-center gap-2 text-sm">
+                <span className="text-muted-foreground">{copy.noConfigs}</span>
+                <Link to="/router" {...asButton({ variant: 'outline', size: 'sm' })}>
+                  {copy.openRouter}
+                </Link>
+              </div>
+            ) : null}
+            <ul aria-label={copy.listLabel} className="flex flex-col divide-y divide-border">
+              {harnesses.data.map((h) => (
+                <HarnessRow key={h.id} harness={h} configs={configs.data} />
+              ))}
+            </ul>
+          </>
         )}
       </Card>
     </Announcer>
@@ -99,7 +102,7 @@ function HarnessRow({ harness, configs }: { harness: RoutedHarness; configs: Llm
   const [picked, setPicked] = useState<string | null>(null)
   const [notes, setNotes] = useState<string[]>([])
   const choice = picked ?? initialChoice(routing.data, configs)
-  const action = connectAction(harness, choice, routing.data)
+  const action = connectAction(harness, choice, routing.data, !configs.length)
   const busy = change.isPending
   const connected = harness.connected_by !== null
 
@@ -135,7 +138,7 @@ function HarnessRow({ harness, configs }: { harness: RoutedHarness; configs: Llm
           <Select
             value={choice ?? undefined}
             onValueChange={setPicked}
-            disabled={!harness.detected || busy}
+            disabled={!harness.detected || busy || !configs.length}
           >
             <SelectTrigger
               size="sm"
