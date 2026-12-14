@@ -889,7 +889,9 @@ pub(crate) struct DeviceKeyRequest {
 /// registered key over this provider, a digest of this key, this person and this device.
 /// The key is tried against the provider's default model first; one that doesn't work is
 /// refused with the provider's answer and nothing is stored. A working key is stored
-/// encrypted, then the model list is synced, so the "can't reach" problem clears.
+/// encrypted, together with an account notice for the phone's person and the provider's
+/// creator ([`crate::account_notices::ProviderKeyReplaced`]), then the model list is synced,
+/// so the "can't reach" problem clears.
 pub(crate) async fn replace_key_from_device(
     State(state): State<AppState>,
     claims: Claims,
@@ -914,8 +916,8 @@ pub(crate) async fn replace_key_from_device(
         Ok((label, _)) => label,
         Err(r) => return r,
     };
-    let spki: Option<Vec<u8>> = match sqlx::query_scalar(
-        "SELECT pubkey_spki FROM user_devices \
+    let device: Option<(Vec<u8>, String, String)> = match sqlx::query_as(
+        "SELECT pubkey_spki, name, platform FROM user_devices \
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
     )
     .bind(device_id)
@@ -926,7 +928,7 @@ pub(crate) async fn replace_key_from_device(
         Ok(k) => k,
         Err(e) => return internal("device key lookup", e),
     };
-    let Some(spki) = spki else {
+    let Some((spki, device_name, platform)) = device else {
         return err(StatusCode::UNAUTHORIZED, "device revoked");
     };
     let skew = chrono::Duration::seconds(state.config.device_signature_skew_secs);
@@ -949,9 +951,11 @@ pub(crate) async fn replace_key_from_device(
     }
 
     // Try the key before storing it: the address, kind and model are the stored ones.
-    let row: Option<(String, String, Option<String>, Option<String>)> = match sqlx::query_as(
-        "SELECT base_url, kind, api_version, default_model FROM custom_providers \
-          WHERE id = $1 AND deleted_at IS NULL",
+    // base_url, kind, api_version, default_model, display_name, created_by
+    type ProviderRow = (String, String, Option<String>, Option<String>, String, Uuid);
+    let row: Option<ProviderRow> = match sqlx::query_as(
+        "SELECT base_url, kind, api_version, default_model, display_name, created_by \
+           FROM custom_providers WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id)
     .fetch_optional(&state.db)
@@ -960,7 +964,8 @@ pub(crate) async fn replace_key_from_device(
         Ok(r) => r,
         Err(e) => return internal("provider lookup", e),
     };
-    let Some((base_url, kind, api_version, default_model)) = row else {
+    let Some((base_url, kind, api_version, default_model, provider_name, provider_owner)) = row
+    else {
         return err(StatusCode::NOT_FOUND, "no such custom provider");
     };
     let dialect = ProviderDialect::from_kind(&kind, api_version.as_deref());
@@ -988,17 +993,45 @@ pub(crate) async fn replace_key_from_device(
             .into_response();
     }
 
+    // The new key and the notice that tells the person commit together: a key is never
+    // replaced from a phone without its notice.
     let encrypted = SecretsCrypto::for_platform_settings().encrypt(api_key);
-    if let Err(e) = sqlx::query(
+    let mut tx = match state.db.begin().await {
+        Ok(tx) => tx,
+        Err(e) => return internal("replace key: begin", e),
+    };
+    match sqlx::query(
         "UPDATE custom_providers SET encrypted_api_key = $2 \
           WHERE id = $1 AND deleted_at IS NULL",
     )
     .bind(id)
     .bind(&encrypted)
-    .execute(&state.db)
+    .execute(&mut *tx)
     .await
     {
-        return internal("replace key", e);
+        Ok(done) if done.rows_affected() == 1 => {}
+        // Deleted between the probe and now.
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no such custom provider"),
+        Err(e) => return internal("replace key", e),
+    }
+    let replaced = crate::account_notices::ProviderKeyReplaced {
+        user_id,
+        device_id,
+        device_name,
+        platform,
+        provider_id: id,
+        provider_name,
+        provider_owner,
+    };
+    if let Err(e) = state
+        .account_notices
+        .provider_key_replaced(&mut tx, &replaced)
+        .await
+    {
+        return internal("replace key: notice", e);
+    }
+    if let Err(e) = tx.commit().await {
+        return internal("replace key: commit", e);
     }
     tracing::info!(
         provider_id = %id,
