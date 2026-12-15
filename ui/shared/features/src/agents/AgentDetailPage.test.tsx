@@ -85,6 +85,24 @@ describe('resolving the URL', () => {
   })
 })
 
+describe('owner names', () => {
+  it.each([
+    ['an admin', true],
+    ['a member', false],
+  ])('reads owner names (GET /api/users) for %s: %s', async (_, orgAdmin) => {
+    configureMocks({ superuser: false, orgAdmin })
+    const reqs = recordRequests()
+    try {
+      renderApp(url(0))
+      await title()
+      await waitFor(() => expect(reqs.urls.some((u) => u.pathname === '/api/users')).toBe(orgAdmin))
+    } finally {
+      reqs.stop()
+      configureMocks({ superuser: null, orgAdmin: false })
+    }
+  })
+})
+
 describe('tabs', () => {
   it('a manager sees all eight tabs', async () => {
     renderApp(url(0))

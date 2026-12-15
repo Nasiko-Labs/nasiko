@@ -55,6 +55,28 @@ describe('page tour', () => {
     expect(prefs().seen).toContain('tokenops')
   })
 
+  it("gives an admin the Settings tour without the creator's MCP toolkits and Optimization tiers steps", async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    try {
+      const user = userEvent.setup()
+      renderApp('/settings')
+      await screen.findByRole('heading', { level: 1, name: 'General' })
+      withLayout()
+      await user.click(await tourButton())
+      const dialog = await tour('Settings')
+      expect(within(dialog).getByText(copy.step(1, 3))).toBeInTheDocument()
+      await user.click(within(dialog).getByRole('button', { name: copy.next }))
+      expect(await tour('Sections')).toBeInTheDocument()
+      await user.click(screen.getByRole('button', { name: copy.next }))
+      const last = await tour('One Save')
+      expect(screen.queryByRole('dialog', { name: 'MCP toolkits' })).toBeNull()
+      await user.click(within(last).getByRole('button', { name: copy.done }))
+      await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    } finally {
+      configureMocks({ superuser: null, orgAdmin: false })
+    }
+  })
+
   it('ends with Done on the last step', async () => {
     const user = userEvent.setup()
     renderApp('/builds')
