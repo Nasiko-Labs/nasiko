@@ -1294,3 +1294,121 @@ async fn a_working_key_from_a_phone_is_stored_and_the_models_sync() {
     listing.assert_async().await;
     server.cleanup().await;
 }
+
+/// Starts a pairing for `key`; returns its id and code.
+async fn start_pairing(server: &common::TestServer, key: &SigningKey) -> (String, String) {
+    let res = server
+        .client
+        .post(server.url("/api/devices/pair/start"))
+        .json(&json!({ "platform": "android", "name": "Test Pixel", "pubkey_spki": spki_b64(key) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 201);
+    let body = res.json::<Value>().await.unwrap();
+    (
+        body["pairing_id"].as_str().unwrap().to_owned(),
+        body["code"].as_str().unwrap().to_owned(),
+    )
+}
+
+/// Moves a pairing's code expiry `secs` into the past, as if the clock had run on.
+async fn expire_pairing(server: &common::TestServer, pairing_id: &str, secs: f64) {
+    sqlx::query(
+        "UPDATE device_pairings SET expires_at = now() - make_interval(secs => $2) WHERE id = $1",
+    )
+    .bind(pairing_id.parse::<Uuid>().unwrap())
+    .bind(secs)
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+/// A confirm in the code's last seconds still pairs the phone: its next poll, a moment after the
+/// code ran out, gets the token (NAS-2068). Long after, or never confirmed, the pairing is gone.
+#[tokio::test]
+#[serial]
+async fn a_pairing_confirmed_in_its_last_seconds_still_reaches_the_phone() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-late-confirm").await;
+    let confirm = |code: String| {
+        common::as_member(
+            server.client.post(server.url("/api/devices/pair/confirm")),
+            &user.to_string(),
+            "mobile-late-confirm",
+        )
+        .json(&json!({ "code": code }))
+        .send()
+    };
+    let poll = |pairing_id: &str| {
+        server
+            .client
+            .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+            .send()
+    };
+
+    // Confirmed in time, polled 5 s after the code ran out: the phone is paired.
+    let (late, code) = start_pairing(&server, &phone_key(51)).await;
+    assert_eq!(confirm(code).await.unwrap().status(), 200);
+    expire_pairing(&server, &late, 5.0).await;
+    let res = poll(&late).await.unwrap();
+    assert_eq!(res.status(), 200);
+    let body = res.json::<Value>().await.unwrap();
+    assert_eq!(body["status"], "confirmed", "{body}");
+    assert!(
+        body["token"].as_str().is_some_and(|t| !t.is_empty()),
+        "{body}"
+    );
+    // Still handed out once.
+    assert_eq!(poll(&late).await.unwrap().status(), 404);
+
+    // Confirmed, but collected ten minutes later: gone.
+    let (stale, code) = start_pairing(&server, &phone_key(52)).await;
+    assert_eq!(confirm(code).await.unwrap().status(), 200);
+    expire_pairing(&server, &stale, 600.0).await;
+    assert_eq!(poll(&stale).await.unwrap().status(), 410);
+
+    // Never confirmed: it ends with its code, as before.
+    let (unconfirmed, _) = start_pairing(&server, &phone_key(53)).await;
+    expire_pairing(&server, &unconfirmed, 5.0).await;
+    assert_eq!(poll(&unconfirmed).await.unwrap().status(), 410);
+
+    server.cleanup().await;
+}
+
+/// The waiting phone learns that its code was found: once a signed-in session has looked it up,
+/// the poll says `previewed`, so the phone can tell the person to confirm on the computer.
+#[tokio::test]
+#[serial]
+async fn the_waiting_phone_learns_that_its_code_was_found() {
+    let server = common::TestServer::start().await;
+    let user = seed_user(&server, "mobile-previewed").await;
+    let (pairing_id, code) = start_pairing(&server, &phone_key(54)).await;
+    let poll = || {
+        server
+            .client
+            .get(server.url(&format!("/api/devices/pair/{pairing_id}")))
+            .send()
+    };
+
+    let before = poll().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(before["status"], "pending");
+    assert_eq!(before["previewed"], false, "{before}");
+
+    let preview = common::as_member(
+        server.client.post(server.url("/api/devices/pair/preview")),
+        &user.to_string(),
+        "mobile-previewed",
+    )
+    .json(&json!({ "code": code }))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(preview.status(), 200, "{}", preview.text().await.unwrap());
+
+    let after = poll().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(after["status"], "pending");
+    assert_eq!(after["previewed"], true, "{after}");
+
+    server.cleanup().await;
+}

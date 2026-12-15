@@ -209,6 +209,17 @@ async fn pair_start(State(state): State<AppState>, Json(req): Json<PairStartRequ
         .into_response()
 }
 
+/// How long after its code runs out a pairing that was confirmed in time can still be collected by
+/// the phone. The phone polls every few seconds, so a confirm in the code's last seconds is only
+/// collected after it. Without this the poll threw the pairing away while the web showed the phone
+/// as paired (NAS-2068). The token is still handed out once.
+const CONFIRMED_PAIRING_GRACE_SECS: i64 = 120;
+
+/// The columns of [`PairingRow`], in one place: every query that reads one selects exactly these.
+/// `sqlx` matches columns to fields only when the query runs, so a field added to the struct but
+/// missing from one `SELECT` fails that query at runtime, not at compile time.
+const PAIRING_COLS: &str = "id, device_draft, confirmed_user, device_id, expires_at, previewed_at";
+
 #[derive(sqlx::FromRow)]
 struct PairingRow {
     id: Uuid,
@@ -216,13 +227,13 @@ struct PairingRow {
     confirmed_user: Option<Uuid>,
     device_id: Option<Uuid>,
     expires_at: DateTime<Utc>,
+    previewed_at: Option<DateTime<Utc>>,
 }
 
 async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) -> Response {
-    let row: Option<PairingRow> = match sqlx::query_as(
-        "SELECT id, device_draft, confirmed_user, device_id, expires_at
-           FROM device_pairings WHERE id = $1",
-    )
+    let row: Option<PairingRow> = match sqlx::query_as(&format!(
+        "SELECT {PAIRING_COLS} FROM device_pairings WHERE id = $1"
+    ))
     .bind(pairing_id)
     .fetch_optional(&state.db)
     .await
@@ -233,7 +244,15 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
     let Some(row) = row else {
         return (StatusCode::NOT_FOUND, "no such pairing").into_response();
     };
-    if row.expires_at < Utc::now() {
+    // Confirmed in time: the phone may still collect it for a short while. Unconfirmed: it ends
+    // with its code, as before.
+    let confirmed = row.confirmed_user.is_some() && row.device_id.is_some();
+    let collect_by = if confirmed {
+        row.expires_at + Duration::seconds(CONFIRMED_PAIRING_GRACE_SECS)
+    } else {
+        row.expires_at
+    };
+    if collect_by < Utc::now() {
         let _ = sqlx::query("DELETE FROM device_pairings WHERE id = $1")
             .bind(row.id)
             .execute(&state.db)
@@ -241,7 +260,10 @@ async fn pair_poll(State(state): State<AppState>, Path(pairing_id): Path<Uuid>) 
         return (StatusCode::GONE, "pairing expired").into_response();
     }
     let (Some(user_id), Some(device_id)) = (row.confirmed_user, row.device_id) else {
-        return Json(json!({ "status": "pending" })).into_response();
+        // `previewed`: a signed-in session has looked the code up, so the phone can say it was
+        // found and is waiting for the confirm there.
+        return Json(json!({ "status": "pending", "previewed": row.previewed_at.is_some() }))
+            .into_response();
     };
 
     let identity = match state.auth.lookup_user(&user_id.to_string()).await {
@@ -353,6 +375,18 @@ async fn pair_preview(
         Ok(d) => d,
         Err(e) => return internal_error("pair_preview: draft", e),
     };
+    // The waiting phone shows that its code was found. The first look is kept; a failure to note
+    // it only costs the phone that line, so the preview still answers.
+    if let Err(e) = sqlx::query(
+        "UPDATE device_pairings SET previewed_at = COALESCE(previewed_at, now()) \
+          WHERE code_hash = $1",
+    )
+    .bind(code_hash(&req.code))
+    .execute(&state.db)
+    .await
+    {
+        tracing::warn!(error = %e, "pair_preview: could not note the preview");
+    }
     // Everything about the phone here is the phone's own claim; `requested_at`
     // is the one fact the server adds, so a person can tell a code they just
     // asked for from one somebody sent them.
@@ -456,10 +490,9 @@ async fn pair_confirm(
         Ok(tx) => tx,
         Err(e) => return internal_error("pair_confirm: begin", e),
     };
-    let row: Option<PairingRow> = match sqlx::query_as(
-        "SELECT id, device_draft, confirmed_user, device_id, expires_at
-           FROM device_pairings WHERE code_hash = $1 FOR UPDATE",
-    )
+    let row: Option<PairingRow> = match sqlx::query_as(&format!(
+        "SELECT {PAIRING_COLS} FROM device_pairings WHERE code_hash = $1 FOR UPDATE"
+    ))
     .bind(code_hash(&req.code))
     .fetch_optional(&mut *tx)
     .await
