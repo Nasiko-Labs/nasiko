@@ -22,8 +22,8 @@ use common::TestServer;
 use mockito::Matcher;
 use nasiko_llm_router::error::GatewayError;
 use nasiko_llm_router::grants::{
-    CallKind, GrantAnswer, GrantOutlook, GrantRefusal, GrantRequest, KeyFailure, KeyGrant,
-    KeyGrantRef, KeyGrants,
+    CallKind, GrantAnswer, GrantOutlook, GrantRefusal, GrantRequest, GrantSummary, KeyFailure,
+    KeyGrant, KeyGrantRef, KeyGrants,
 };
 use serde_json::json;
 use serial_test::serial;
@@ -66,15 +66,35 @@ impl From<&GrantRequest<'_>> for Asked {
 /// because `GrantAnswer` is not `Clone` (a `KeyGrant` must not be copied around freely).
 struct FakeGrants {
     answer: Box<dyn Fn() -> GrantAnswer + Send + Sync>,
+    /// What `outlook_for` says; what the config routes and the harness profile ask.
+    outlook: Box<dyn Fn() -> GrantOutlook + Send + Sync>,
     asked: Mutex<Vec<Asked>>,
+    outlooks_asked: Mutex<Vec<(Uuid, Uuid)>>,
 }
 
 impl FakeGrants {
     fn answering(answer: impl Fn() -> GrantAnswer + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             answer: Box::new(answer),
+            outlook: Box::new(|| GrantOutlook::NotGranted),
             asked: Mutex::new(Vec::new()),
+            outlooks_asked: Mutex::new(Vec::new()),
         })
+    }
+
+    /// A host that only has an outlook to give: what the llm-config routes and the harness
+    /// profile ask, never the gateway's per-call question.
+    fn with_outlook(outlook: impl Fn() -> GrantOutlook + Send + Sync + 'static) -> Arc<Self> {
+        Arc::new(Self {
+            answer: Box::new(|| GrantAnswer::NotGranted),
+            outlook: Box::new(outlook),
+            asked: Mutex::new(Vec::new()),
+            outlooks_asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn outlooks_asked(&self) -> Vec<(Uuid, Uuid)> {
+        self.outlooks_asked.lock().unwrap().clone()
     }
 
     fn not_granting() -> Arc<Self> {
@@ -119,8 +139,9 @@ impl KeyGrants for FakeGrants {
         Ok((self.answer)())
     }
 
-    async fn outlook_for(&self, _: Uuid, _: Uuid) -> Result<GrantOutlook, GatewayError> {
-        Ok(GrantOutlook::NotGranted)
+    async fn outlook_for(&self, agent: Uuid, user: Uuid) -> Result<GrantOutlook, GatewayError> {
+        self.outlooks_asked.lock().unwrap().push((agent, user));
+        Ok((self.outlook)())
     }
 
     async fn key_failed(&self, _: KeyGrantRef, _: KeyFailure) {}
@@ -599,6 +620,207 @@ async fn token_count_asks_with_token_count_kind() {
         model_hint: Some(COUNT_MODEL.into()),
     };
     assert_eq!(grants.asked(), vec![counts(owner), counts(session_user)]);
+
+    server.cleanup().await;
+}
+
+// ─── A harness with no config of its own ────────────────────────────────────────
+
+fn summary() -> GrantOutlook {
+    GrantOutlook::Granted(GrantSummary {
+        provider: "openai".into(),
+        model: GRANT_MODEL.into(),
+    })
+}
+
+fn refusal() -> GrantOutlook {
+    GrantOutlook::Refused(GrantRefusal {
+        code: "key_paused",
+        on: "caller",
+        message: "the key is paused".into(),
+    })
+}
+
+async fn seed_config(server: &TestServer, owner: Uuid, model: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO llm_configs (created_by, name, provider, model, is_default) \
+         VALUES ($1, $2, 'anthropic', $3, true) RETURNING id",
+    )
+    .bind(owner)
+    .bind(format!("cfg-{}", Uuid::new_v4()))
+    .bind(model)
+    .fetch_one(&server.db)
+    .await
+    .expect("seed llm config")
+}
+
+async fn get_llm_config(server: &TestServer, owner: Uuid, agent: Uuid) -> (u16, serde_json::Value) {
+    let res = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/api/agents/{agent}/llm-config"))),
+        &owner.to_string(),
+        "u",
+    )
+    .send()
+    .await
+    .expect("get llm-config");
+    let status = res.status().as_u16();
+    (status, res.json().await.unwrap_or_default())
+}
+
+#[tokio::test]
+#[serial]
+async fn a_grant_is_reported_before_a_config() {
+    let grants = FakeGrants::with_outlook(summary);
+    let server = TestServer::start_with_key_grants(grants.clone()).await;
+    let owner = seed_user(&server, "kg-harness-granted").await;
+    let agent = seed_coding_agent(&server, owner, "kg-harness-granted-agent", "claude").await;
+    // The person has a default config too: the grant still wins and the config is not in use.
+    seed_config(&server, owner, "claude-sonnet-4-5").await;
+
+    let (status, body) = get_llm_config(&server, owner, agent).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["data"]["granted"],
+        json!({"provider": "openai", "model": GRANT_MODEL})
+    );
+    assert!(body["data"]["llm_config"].is_null(), "{body}");
+    assert_eq!(body["data"]["source"], "none");
+    // The billed person of a coding agent is its owner.
+    assert_eq!(grants.outlooks_asked(), vec![(agent, owner)]);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_grant_alone_is_enough_with_no_config() {
+    let server = TestServer::start_with_key_grants(FakeGrants::with_outlook(summary)).await;
+    let owner = seed_user(&server, "kg-harness-no-config").await;
+    let agent = seed_coding_agent(&server, owner, "kg-harness-no-config-agent", "codex").await;
+
+    let (status, body) = get_llm_config(&server, owner, agent).await;
+
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["granted"]["model"], GRANT_MODEL);
+    assert!(body["data"]["llm_config"].is_null());
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_refusing_grant_is_reported_in_the_error_shape() {
+    let server = TestServer::start_with_key_grants(FakeGrants::with_outlook(refusal)).await;
+    let owner = seed_user(&server, "kg-harness-refused").await;
+    let agent = seed_coding_agent(&server, owner, "kg-harness-refused-agent", "claude").await;
+    // A config the gateway will not read must not be shown in its place.
+    seed_config(&server, owner, "claude-sonnet-4-5").await;
+
+    let (status, body) = get_llm_config(&server, owner, agent).await;
+
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(body["code"], "key_paused");
+    assert_eq!(body["on"], "caller");
+    assert_eq!(body["error"], "the key is paused");
+    assert!(body.get("data").is_none(), "no config is shown: {body}");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn no_grant_gives_todays_answer() {
+    let grants = FakeGrants::with_outlook(|| GrantOutlook::NotGranted);
+    let server = TestServer::start_with_key_grants(grants.clone()).await;
+    let owner = seed_user(&server, "kg-harness-none").await;
+    let agent = seed_coding_agent(&server, owner, "kg-harness-none-agent", "claude").await;
+
+    // No config either: today's answer is a null config and no `granted` field at all.
+    let (status, body) = get_llm_config(&server, owner, agent).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(body["data"]["llm_config"].is_null());
+    assert_eq!(body["data"]["source"], "none");
+    assert!(body["data"].get("granted").is_none(), "{body}");
+
+    // With a default config it is reported as the owner's default, as before.
+    seed_config(&server, owner, "claude-sonnet-4-5").await;
+    let (status, body) = get_llm_config(&server, owner, agent).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["data"]["llm_config"]["model"], "claude-sonnet-4-5");
+    assert!(body["data"].get("granted").is_none(), "{body}");
+    assert_eq!(grants.outlooks_asked().len(), 2);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_refusing_grant_leaves_a_config_change_unwritten() {
+    let server = TestServer::start_with_key_grants(FakeGrants::with_outlook(refusal)).await;
+    let owner = seed_user(&server, "kg-harness-patch").await;
+    let agent = seed_coding_agent(&server, owner, "kg-harness-patch-agent", "claude").await;
+    let config = seed_config(&server, owner, "claude-sonnet-4-5").await;
+
+    let res = common::as_member(
+        server
+            .client
+            .patch(server.url(&format!("/api/agents/{agent}/llm-config"))),
+        &owner.to_string(),
+        "u",
+    )
+    .json(&json!({ "llm_config_id": config }))
+    .send()
+    .await
+    .expect("patch llm-config");
+    assert_eq!(res.status(), 403);
+
+    let attached: Option<Uuid> =
+        sqlx::query_scalar("SELECT llm_config_id FROM agents WHERE id = $1")
+            .bind(agent)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(attached, None, "a refused change writes nothing");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_session_profile_uses_the_grants_model() {
+    use nasiko_server::sessions::profile::{ModelSource, model_choice_for_agent};
+
+    let server = TestServer::start_with_key_grants(FakeGrants::not_granting()).await;
+    let owner = seed_user(&server, "kg-profile").await;
+    let agent = seed_coding_agent(&server, owner, "kg-profile-agent", "claude").await;
+    seed_config(&server, owner, "claude-sonnet-4-5").await;
+    let gateway = nasiko_llm_router::GatewayConfig::from_env();
+
+    let choose = |grants: Arc<FakeGrants>| {
+        let db = server.db.clone();
+        let gateway = gateway.clone();
+        async move { model_choice_for_agent(&db, grants.as_ref(), agent, owner, &gateway).await }
+    };
+
+    let granted = choose(FakeGrants::with_outlook(summary)).await;
+    assert_eq!(granted.source, ModelSource::Granted);
+    assert_eq!(
+        (granted.provider.as_str(), granted.model.as_str()),
+        ("openai", GRANT_MODEL)
+    );
+
+    // A refusing grant falls through to the config: the router is what refuses the turn.
+    let refused = choose(FakeGrants::with_outlook(refusal)).await;
+    assert_eq!(refused.source, ModelSource::Configured);
+    assert_eq!(refused.model, "claude-sonnet-4-5");
+
+    // No grant: today's answer.
+    let none = choose(FakeGrants::not_granting()).await;
+    assert_eq!(none.source, ModelSource::Configured);
+    assert_eq!(none.model, "claude-sonnet-4-5");
 
     server.cleanup().await;
 }

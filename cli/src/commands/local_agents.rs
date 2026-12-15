@@ -3444,6 +3444,130 @@ mod tests {
         );
     }
 
+    fn covered() -> Result<bool> {
+        Ok(true)
+    }
+
+    fn not_covered() -> Result<bool> {
+        Ok(false)
+    }
+
+    fn no_configs() -> Result<Vec<Value>> {
+        Ok(Vec::new())
+    }
+
+    #[test]
+    fn a_grant_stands_in_for_a_config_when_there_are_none() {
+        // No confirm and no select is scripted: asking either would fail the test.
+        let chosen = choose_llm_config(
+            &ConnectOptions::default(),
+            &Scripted::new(&[], &[]),
+            &no_configs,
+            &covered,
+            false,
+        )
+        .unwrap()
+        .expect("connect goes ahead");
+        assert_eq!(chosen.reference, None);
+        assert_eq!(chosen.label, None);
+    }
+
+    #[test]
+    fn no_grant_and_no_config_keeps_todays_prompt() {
+        let declined = choose_llm_config(
+            &ConnectOptions::default(),
+            &Scripted::new(&[true], &[]),
+            &no_configs,
+            &not_covered,
+            false,
+        )
+        .unwrap();
+        assert!(
+            declined.is_none(),
+            "continues without routing when asked to"
+        );
+
+        let refused = choose_llm_config(
+            &ConnectOptions::default(),
+            &Scripted::new(&[false], &[]),
+            &no_configs,
+            &not_covered,
+            false,
+        );
+        let Err(error) = refused else {
+            panic!("declining the prompt must stop connect");
+        };
+        assert!(error.to_string().contains("an LLM config is required"));
+    }
+
+    #[test]
+    fn a_grant_is_not_asked_about_when_configs_exist() {
+        let must_not_ask = || -> Result<bool> { bail!("the grant must not be looked up") };
+        let chosen = choose_llm_config(
+            &ConnectOptions::default(),
+            &Scripted::new(&[], &[0]),
+            &configs,
+            &must_not_ask,
+            false,
+        )
+        .unwrap()
+        .expect("a config was picked");
+        assert_eq!(chosen.reference.as_deref(), Some("c1"));
+    }
+
+    #[test]
+    fn a_failed_grant_lookup_stops_connect() {
+        let broken = || -> Result<bool> { bail!("server unreachable") };
+        let result = choose_llm_config(
+            &ConnectOptions::default(),
+            &Scripted::new(&[], &[]),
+            &no_configs,
+            &broken,
+            false,
+        );
+        assert!(result.is_err(), "never read as 'no grant'");
+    }
+
+    #[test]
+    fn connect_asks_the_grant_for_every_agent_it_routes() {
+        let asked = RefCell::new(Vec::new());
+        let lookup = |id: &str, _: Option<&str>| -> Result<bool> {
+            asked.borrow_mut().push(id.to_string());
+            Ok(id == "claude")
+        };
+        // route? yes - nothing to choose, one agent is not covered - continue without routing
+        // would be asked, so scripting it proves the plan did not treat both as covered.
+        let plan = build_plan(
+            vec![view("claude", false, false), view("opencode", false, false)],
+            &ConnectOptions::default(),
+            Some(&here()),
+            &Scripted::new(&[true, true, false, false, false], &[]),
+            &no_configs,
+            &lookup,
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), vec!["claude", "opencode"]);
+        assert_eq!(plan.choices.llm_config, None);
+    }
+
+    #[test]
+    fn connect_with_a_grant_and_no_config_routes_every_agent() {
+        // route? yes - MCP? no - report? yes - content? no
+        let plan = build_plan(
+            vec![view("claude", false, false), view("opencode", false, false)],
+            &ConnectOptions::default(),
+            Some(&here()),
+            &Scripted::new(&[true, false, true, false], &[]),
+            &no_configs,
+            &|_: &str, _: Option<&str>| covered(),
+        )
+        .unwrap();
+        assert_eq!(plan.choices.llm_config, None);
+        for agent in &plan.agents {
+            assert_eq!(agent.routing, RoutingStep::Connect { reconnect: false });
+        }
+    }
+
     #[test]
     fn interactive_answers_apply_to_every_selected_agent() {
         // route? yes · config: "fast" · MCP? no · report? yes · content? no
