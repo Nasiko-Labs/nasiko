@@ -38,6 +38,7 @@ mod compress;
 pub mod config;
 pub mod error;
 mod eval_tag;
+pub mod guardrail;
 pub mod handlers;
 pub mod inbound;
 pub mod inject;
@@ -122,6 +123,11 @@ pub struct LlmRouterCtx {
     /// Where a discovered A2A agent's calls go as conversation turns. [`turns::NoTurnRecorder`]
     /// by default; the server swaps in one that keeps them as a chat session.
     pub turn_recorder: Arc<dyn turns::TurnRecorder>,
+    /// Inspects and redacts/rejects request and response content for PII and secrets. The
+    /// trait and its data types live in `nasiko-content-guardrail`, reusable outside this
+    /// router; [`guardrail`] adapts it to the chat IR. [`guardrail::NoGuardrail`] by default
+    /// (inert); the host may supply a real one.
+    pub content_guardrail: Arc<dyn guardrail::ContentGuardrail>,
 }
 
 impl LlmRouterCtx {
@@ -205,6 +211,7 @@ impl LlmRouterCtx {
             ledger: Arc::new(NoUsageLedger),
             payer: Arc::new(payer::CallerPays),
             turn_recorder: Arc::new(turns::NoTurnRecorder),
+            content_guardrail: Arc::new(guardrail::NoGuardrail),
         }
     }
 
