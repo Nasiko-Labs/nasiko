@@ -16,7 +16,17 @@ function run(...args: string[]) {
     cwd: process.cwd(),
   })
   // Statements are separated by a blank line; none contains one.
-  return { status: r.status, stderr: r.stderr, statements: r.stdout.trim().split('\n\n') }
+  const statements = r.stdout.trim().split('\n\n').map(unguard)
+  return { status: r.status, stderr: r.stderr, statements }
+}
+
+/** Unwraps the `token_usage` existence guard (server migration 0079 retired the table). */
+function unguard(s: string): string {
+  const m =
+    /^DO \$\$ BEGIN\n {2}IF to_regclass\('public\.token_usage'\) IS NOT NULL THEN\n {4}([\s\S]*)\n {2}END IF;\nEND \$\$;$/.exec(
+      s,
+    )
+  return m ? m[1] : s
 }
 
 const SEED_AGENT = "agent_id::text LIKE '5eed0000-0001-%'"
