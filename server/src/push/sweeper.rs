@@ -34,7 +34,7 @@ pub fn spawn(db: PgPool, sender: Arc<dyn PushSender>, content: PushContent) {
     tokio::spawn(async move {
         tracing::info!("push sweeper started");
         nasiko_leader::every(db.clone(), LOCK, TICK, || async {
-            if let Err(error) = tick(&db, sender.as_ref(), content).await {
+            if let Err(error) = sweep(&db, sender.as_ref(), content).await {
                 tracing::warn!(%error, "push sweeper tick failed");
             }
         })
@@ -57,7 +57,9 @@ struct Settled {
     owner_user_id: Uuid,
 }
 
-async fn tick(
+/// One pass: announce what is new, then take down what was answered. The sweeper runs it every
+/// tick; tests run it directly.
+pub async fn sweep(
     db: &PgPool,
     sender: &dyn PushSender,
     content: PushContent,

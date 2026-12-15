@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-pub use sweeper::spawn;
+pub use sweeper::{spawn, sweep};
 pub use text::{MAX_BODY_CHARS, notification_text};
 
 /// What one push announces.
