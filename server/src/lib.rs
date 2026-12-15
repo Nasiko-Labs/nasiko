@@ -928,6 +928,36 @@ async fn ready(
     }
 }
 
-async fn me(claims: Claims) -> Json<Claims> {
-    Json(claims)
+/// `GET /api/me`: the caller's claims plus their workspace `role`, with `is_superuser` read
+/// from the database so a demotion shows at once. A failed lookup answers the claims alone.
+#[derive(Serialize)]
+struct MeResponse {
+    #[serde(flatten)]
+    claims: Claims,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<String>,
+}
+
+async fn me(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    mut claims: Claims,
+) -> Json<MeResponse> {
+    let mut role = None;
+    if let Ok(user_id) = claims.user_uuid() {
+        let row: Result<Option<(String, bool)>, _> = sqlx::query_as(
+            "SELECT role::text, is_superuser FROM users WHERE id = $1 AND deleted_at IS NULL",
+        )
+        .bind(user_id)
+        .fetch_optional(&state.db)
+        .await;
+        match row {
+            Ok(Some((r, is_superuser))) => {
+                role = Some(r);
+                claims.is_superuser = is_superuser;
+            }
+            Ok(None) => {}
+            Err(e) => tracing::warn!(%e, "me: role lookup failed"),
+        }
+    }
+    Json(MeResponse { claims, role })
 }

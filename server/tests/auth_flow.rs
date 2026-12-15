@@ -442,6 +442,45 @@ async fn test_me_returns_correct_identity() {
     assert_eq!(body["sub"], user_id);
     assert_eq!(body["username"], "admin");
     assert_eq!(body["is_superuser"], true);
+    assert_eq!(body["role"], "admin");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn test_me_reports_live_role_and_superuser() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let admin_id = admin["user_id"].as_str().unwrap();
+    let alice = create_alice(&server, admin_id).await;
+    let alice_id = alice["id"].as_str().unwrap();
+
+    let me = |server: &common::TestServer| {
+        as_member(server.client.get(server.url("/api/me")), alice_id, "alice").send()
+    };
+    let body: Value = me(&server).await.unwrap().json().await.unwrap();
+    assert_eq!(body["is_superuser"], false);
+    assert_eq!(body["role"], "member");
+
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1::uuid")
+        .bind(alice_id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let body: Value = me(&server).await.unwrap().json().await.unwrap();
+    assert_eq!(body["is_superuser"], false);
+    assert_eq!(body["role"], "admin", "role is read from the database");
+
+    let res = as_superuser(server.client.get(server.url("/api/me")), alice_id, "alice")
+        .send()
+        .await
+        .unwrap();
+    let body: Value = res.json().await.unwrap();
+    assert_eq!(
+        body["is_superuser"], false,
+        "is_superuser is read from the database, not the token"
+    );
 
     server.cleanup().await;
 }
