@@ -9,7 +9,7 @@
       "content": [
         {
           "type": "input_text",
-          "text": "You are a coding agent running in the Codex CLI, a terminal-...[cut, 16979 characters]"
+          "text": "<text>"
         }
       ]
     },
@@ -20,11 +20,11 @@
       "content": [
         {
           "type": "input_text",
-          "text": "<skills_instructions>\n## Skills\nA skill is a set of local in...[cut, 2039 characters]"
+          "text": "<text>"
         },
         {
           "type": "input_text",
-          "text": "<permissions instructions>\nFilesystem sandboxing defines whi...[cut, 341 characters]"
+          "text": "<text>"
         }
       ]
     },
@@ -35,7 +35,7 @@
       "content": [
         {
           "type": "input_text",
-          "text": "<environment_context>\n  <cwd>/work/project</cwd>\n  <shell>zs...[cut, 404 characters]"
+          "text": "<text>"
         }
       ]
     },
@@ -55,37 +55,37 @@
     {
       "type": "function",
       "name": "exec_command",
-      "description": "Runs a command in a PTY, returning output or a session ID for ongoing interaction.",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
         "properties": {
           "cmd": {
             "type": "string",
-            "description": "Shell command to execute."
+            "description": "<description>"
           },
           "justification": {
             "type": "string",
-            "description": "User-facing approval question for `require_escalated`; omit otherwise."
+            "description": "<description>"
           },
           "login": {
             "type": "boolean",
-            "description": "True runs the shell with -l/-i semantics; false disables them. Defaults to true."
+            "description": "<description>"
           },
           "max_output_tokens": {
             "type": "number",
-            "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+            "description": "<description>"
           },
           "prefix_rule": {
             "type": "array",
-            "description": "Reusable approval prefix for `cmd`, only with `sandbox_permissions: \"require_escalated\"`; for example [\"git\", \"pull\"].",
+            "description": "<description>",
             "items": {
               "type": "string"
             }
           },
           "sandbox_permissions": {
             "type": "string",
-            "description": "Per-command sandbox override. Defaults to `use_default`; use `require_escalated` for unsandboxed execution.",
+            "description": "<description>",
             "enum": [
               "use_default",
               "require_escalated"
@@ -93,19 +93,19 @@
           },
           "shell": {
             "type": "string",
-            "description": "Shell binary to launch. Defaults to the user's default shell."
+            "description": "<description>"
           },
           "tty": {
             "type": "boolean",
-            "description": "True allocates a PTY for the command; false or omitted uses plain pipes."
+            "description": "<description>"
           },
           "workdir": {
             "type": "string",
-            "description": "Working directory for the command. Defaults to the turn cwd."
+            "description": "<description>"
           },
           "yield_time_ms": {
             "type": "number",
-            "description": "Wait before yielding output. Defaults to 10000 ms; effective range is 250-30000 ms."
+            "description": "<description>"
           }
         },
         "required": [
@@ -117,26 +117,26 @@
     {
       "type": "function",
       "name": "write_stdin",
-      "description": "Writes characters to an existing unified exec session and returns recent output.",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
         "properties": {
           "chars": {
             "type": "string",
-            "description": "Bytes to write to stdin. Defaults to empty, which polls without writing."
+            "description": "<description>"
           },
           "max_output_tokens": {
             "type": "number",
-            "description": "Output token budget. Defaults to 10000 tokens; larger requests may be capped by policy."
+            "description": "<description>"
           },
           "session_id": {
             "type": "number",
-            "description": "Identifier of the running unified exec session."
+            "description": "<description>"
           },
           "yield_time_ms": {
             "type": "number",
-            "description": "Wait before yielding output. Non-empty writes default to 250 ms and cap at 30000 ms; empty polls wait 5000-300000 ms by default."
+            "description": "<description>"
           }
         },
         "required": [
@@ -148,38 +148,38 @@
     {
       "type": "function",
       "name": "request_user_input",
-      "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
         "properties": {
           "questions": {
             "type": "array",
-            "description": "Questions to show the user. Prefer 1 and do not exceed 3",
+            "description": "<description>",
             "items": {
               "type": "object",
               "properties": {
                 "header": {
                   "type": "string",
-                  "description": "Short header label shown in the UI (12 or fewer chars)."
+                  "description": "<description>"
                 },
                 "id": {
                   "type": "string",
-                  "description": "Stable identifier for mapping answers (snake_case)."
+                  "description": "<description>"
                 },
                 "options": {
                   "type": "array",
-                  "description": "Provide 2-3 mutually exclusive choices. Put the recommended ...[cut, 224 characters]",
+                  "description": "<description>",
                   "items": {
                     "type": "object",
                     "properties": {
                       "description": {
                         "type": "string",
-                        "description": "One short sentence explaining impact/tradeoff if selected."
+                        "description": "<description>"
                       },
                       "label": {
                         "type": "string",
-                        "description": "User-facing label (1-5 words)."
+                        "description": "<description>"
                       }
                     },
                     "required": [
@@ -191,7 +191,7 @@
                 },
                 "question": {
                   "type": "string",
-                  "description": "Single-sentence prompt shown to the user."
+                  "description": "<description>"
                 }
               },
               "required": [
@@ -213,14 +213,14 @@
     {
       "type": "function",
       "name": "view_image",
-      "description": "View a local image file from the filesystem when visual inspection is needed. Use this for images already available on disk.",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
         "properties": {
           "path": {
             "type": "string",
-            "description": "Local filesystem path to an image file."
+            "description": "<description>"
           }
         },
         "required": [
@@ -232,19 +232,19 @@
     {
       "type": "namespace",
       "name": "multi_agent_v1",
-      "description": "Tools for spawning and managing sub-agents.",
+      "description": "<description>",
       "tools": [
         {
           "type": "function",
           "name": "close_agent",
-          "description": "Close an agent and any open descendants when they are no lon...[cut, 298 characters]",
+          "description": "<description>",
           "strict": false,
           "parameters": {
             "type": "object",
             "properties": {
               "target": {
                 "type": "string",
-                "description": "Agent id to close (from spawn_agent)."
+                "description": "<description>"
               }
             },
             "required": [
@@ -256,14 +256,14 @@
         {
           "type": "function",
           "name": "resume_agent",
-          "description": "Resume a previously closed agent by id so it can receive send_input and wait_agent calls.",
+          "description": "<description>",
           "strict": false,
           "parameters": {
             "type": "object",
             "properties": {
               "id": {
                 "type": "string",
-                "description": "Agent id to resume."
+                "description": "<description>"
               }
             },
             "required": [
@@ -275,44 +275,44 @@
         {
           "type": "function",
           "name": "send_input",
-          "description": "Send a message to an existing agent. Use interrupt=true to r...[cut, 215 characters]",
+          "description": "<description>",
           "strict": false,
           "parameters": {
             "type": "object",
             "properties": {
               "interrupt": {
                 "type": "boolean",
-                "description": "True interrupts the current task and handles this message immediately; false or omitted queues it."
+                "description": "<description>"
               },
               "items": {
                 "type": "array",
-                "description": "Structured input items. Use this to pass explicit mentions (for example app:// connector paths).",
+                "description": "<description>",
                 "items": {
                   "type": "object",
                   "properties": {
                     "audio_url": {
                       "type": "string",
-                      "description": "Audio data URL when type is audio."
+                      "description": "<description>"
                     },
                     "image_url": {
                       "type": "string",
-                      "description": "Image URL when type is image."
+                      "description": "<description>"
                     },
                     "name": {
                       "type": "string",
-                      "description": "Display name when type is skill or mention."
+                      "description": "<description>"
                     },
                     "path": {
                       "type": "string",
-                      "description": "Path when type is local_image/local_audio/skill, or structur...[cut, 173 characters]"
+                      "description": "<description>"
                     },
                     "text": {
                       "type": "string",
-                      "description": "Text content when type is text."
+                      "description": "<description>"
                     },
                     "type": {
                       "type": "string",
-                      "description": "Input item type: text, image, local_image, audio, local_audio, skill, or mention."
+                      "description": "<description>"
                     }
                   },
                   "additionalProperties": false
@@ -320,11 +320,11 @@
               },
               "message": {
                 "type": "string",
-                "description": "Legacy plain-text message to send to the agent. Use either message or items."
+                "description": "<description>"
               },
               "target": {
                 "type": "string",
-                "description": "Agent id to message (from spawn_agent)."
+                "description": "<description>"
               }
             },
             "required": [
@@ -336,44 +336,44 @@
         {
           "type": "function",
           "name": "spawn_agent",
-          "description": "\n        \n        Available model overrides (optional; inher...[cut, 5033 characters]",
+          "description": "<description>",
           "strict": false,
           "parameters": {
             "type": "object",
             "properties": {
               "fork_context": {
                 "type": "boolean",
-                "description": "True forks the current thread history into the new agent; false or omitted starts with only the initial prompt."
+                "description": "<description>"
               },
               "items": {
                 "type": "array",
-                "description": "Structured input items. Use this to pass explicit mentions (for example app:// connector paths).",
+                "description": "<description>",
                 "items": {
                   "type": "object",
                   "properties": {
                     "audio_url": {
                       "type": "string",
-                      "description": "Audio data URL when type is audio."
+                      "description": "<description>"
                     },
                     "image_url": {
                       "type": "string",
-                      "description": "Image URL when type is image."
+                      "description": "<description>"
                     },
                     "name": {
                       "type": "string",
-                      "description": "Display name when type is skill or mention."
+                      "description": "<description>"
                     },
                     "path": {
                       "type": "string",
-                      "description": "Path when type is local_image/local_audio/skill, or structur...[cut, 173 characters]"
+                      "description": "<description>"
                     },
                     "text": {
                       "type": "string",
-                      "description": "Text content when type is text."
+                      "description": "<description>"
                     },
                     "type": {
                       "type": "string",
-                      "description": "Input item type: text, image, local_image, audio, local_audio, skill, or mention."
+                      "description": "<description>"
                     }
                   },
                   "additionalProperties": false
@@ -381,15 +381,15 @@
               },
               "message": {
                 "type": "string",
-                "description": "Initial plain-text task for the new agent. Use either message or items."
+                "description": "<description>"
               },
               "model": {
                 "type": "string",
-                "description": "Model override for the new agent. Omit unless an explicit override is needed."
+                "description": "<description>"
               },
               "reasoning_effort": {
                 "type": "string",
-                "description": "Reasoning effort override for the new agent. Omit to inherit the parent effort."
+                "description": "<description>"
               }
             },
             "additionalProperties": false
@@ -398,21 +398,21 @@
         {
           "type": "function",
           "name": "wait_agent",
-          "description": "Wait for agents to reach a final status. Completed statuses ...[cut, 252 characters]",
+          "description": "<description>",
           "strict": false,
           "parameters": {
             "type": "object",
             "properties": {
               "targets": {
                 "type": "array",
-                "description": "Agent ids to wait on. Pass multiple ids to wait for whichever finishes first.",
+                "description": "<description>",
                 "items": {
                   "type": "string"
                 }
               },
               "timeout_ms": {
                 "type": "number",
-                "description": "Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000. Prefer longer waits (minutes) to avoid busy polling."
+                "description": "<description>"
               }
             },
             "required": [
@@ -426,7 +426,7 @@
     {
       "type": "function",
       "name": "get_goal",
-      "description": "Get the current goal for this thread, including status, budgets, token and elapsed-time usage, and remaining token budget.",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
@@ -438,18 +438,18 @@
     {
       "type": "function",
       "name": "create_goal",
-      "description": "Create a goal only when explicitly requested by the user or ...[cut, 265 characters]",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
         "properties": {
           "objective": {
             "type": "string",
-            "description": "Required. The concrete objective to start pursuing. This starts a new active goal when no goal exists or replaces the current goal when it is complete."
+            "description": "<description>"
           },
           "token_budget": {
             "type": "integer",
-            "description": "Positive token budget for the new goal. Omit unless explicitly requested."
+            "description": "<description>"
           }
         },
         "required": [
@@ -461,14 +461,14 @@
     {
       "type": "function",
       "name": "update_goal",
-      "description": "Update the existing goal.\nSet status to `paused` only at the...[cut, 1541 characters]",
+      "description": "<description>",
       "strict": false,
       "parameters": {
         "type": "object",
         "properties": {
           "status": {
             "type": "string",
-            "description": "Required. `paused` requires an explicit user request. Set to...[cut, 370 characters]",
+            "description": "<description>",
             "enum": [
               "complete",
               "blocked",

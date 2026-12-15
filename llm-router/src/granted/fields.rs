@@ -100,7 +100,11 @@ fn member_only_on(
     key: &str,
     only: &str,
 ) -> Result<(), String> {
-    let entries = list.and_then(Value::as_array).into_iter().flatten();
+    // `walk` reads a lone object as well as an array of them, so this does too.
+    let entries = list.into_iter().flat_map(|value| match value {
+        Value::Array(items) => items.as_slice(),
+        one => std::slice::from_ref(one),
+    });
     for (i, entry) in entries.enumerate() {
         let present = entry.get(member).is_some_and(|value| !value.is_null());
         if present && entry.get(key).and_then(Value::as_str) != Some(only) {
@@ -166,7 +170,10 @@ fn responses(body: &Value) -> Result<(), String> {
 /// `tools`; it is held to the same kinds, and no other item carries `tools`.
 fn additional_tools(input: Option<&Value>, admits: &dyn Fn(&str) -> bool) -> Result<(), String> {
     member_only_on("input", input, "tools", "type", "additional_tools")?;
-    let items = input.and_then(Value::as_array).into_iter().flatten();
+    let items = input.into_iter().flat_map(|value| match value {
+        Value::Array(items) => items.as_slice(),
+        one => std::slice::from_ref(one),
+    });
     for (i, item) in items.enumerate() {
         if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
             kinds("tools", item.get("tools"), "function", admits)
@@ -1066,6 +1073,17 @@ mod tests {
             json!({"input": [{"type": "additional_tools", "tools": [function], "file_id": "f"}]}),
             "input[0].file_id",
         );
+        // The same when `input` is one object, which the field lists read as they read an array.
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": {"role": "user", "content": "hi", "tools": [function]}}),
+            "input[0].tools",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": {"type": "additional_tools", "tools": [{"type": "code_interpreter"}]}}),
+            "input[0].tools[0] (type \"code_interpreter\")",
+        );
     }
 
     #[test]
@@ -1095,6 +1113,14 @@ mod tests {
             with(
                 messages(),
                 json!({"messages": [{"role": "user", "content": "hi", "output_config": {}}]}),
+            ),
+            "messages[0].output_config",
+        );
+        assert_refused(
+            WireFormat::Messages,
+            with(
+                messages(),
+                json!({"messages": {"role": "user", "content": "hi", "output_config": {}}}),
             ),
             "messages[0].output_config",
         );

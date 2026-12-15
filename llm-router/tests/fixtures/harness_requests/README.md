@@ -32,8 +32,9 @@ header was kept.
 
 ## What was changed
 
-Field names, nesting and every short value are as sent. Ids (session, turn, installation, device),
-the working directory and the time zone are replaced with neutral values, and any string over 160
-characters outside `metadata` and `client_metadata` is cut to its first 60 characters and a
-`[cut, N characters]` marker (system prompts, tool descriptions, instructions). The lists look at
-field names and kinds, never at those texts.
+Field names, nesting, types and every short value are as sent. Ids (session, turn, installation, device),
+the working directory and the time zone are replaced with neutral values. The harnesses' own prose is
+not ours to publish, so every `description` and `definition` string (tool and parameter descriptions)
+is replaced with `<description>` or `<definition>`, and every `text` string but the prompt we sent
+(`say hi`), such as system prompts and instructions, with `<text>`. The lists look at field names and
+kinds, never at those texts.
