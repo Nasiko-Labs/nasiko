@@ -1823,13 +1823,13 @@ pub async fn get_session_tool_calls(
     .into_response()
 }
 
-/// Superuser-only: run one locked tiering pass now, through the server's own
-/// config (cold path, storage options). Same code path as the daily loop, so
+/// Workspace admins only: run one locked tiering pass now, through the server's
+/// own config (cold path, storage options). Same code path as the daily loop, so
 /// live tests see exactly what production tiering does. 409 if another
 /// process holds the `tiering_job` lock.
 pub(crate) async fn trigger_tiering(State(state): State<AppState>, claims: Claims) -> Response {
-    if !claims.is_superuser {
-        return (StatusCode::FORBIDDEN, "superuser only").into_response();
+    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+        return (StatusCode::FORBIDDEN, "requires a workspace admin").into_response();
     }
     let store: nasiko_event_store::EventStore = state.event_store();
     // Boxed: the tiering future is deep enough to overflow the layout query depth.

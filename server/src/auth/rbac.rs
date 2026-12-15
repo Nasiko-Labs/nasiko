@@ -47,6 +47,25 @@ pub async fn require_superuser(req: Request, next: Next) -> Response {
     }
 }
 
+/// A workspace admin: a superuser, or a user with role `admin` (read live). The one rule for
+/// workspace-wide settings.
+pub async fn is_workspace_admin(state: &AppState, claims: &Claims) -> bool {
+    state.auth.can_manage_users(&claims.clone().into()).await
+}
+
+/// Route-layer form of [`is_workspace_admin`].
+pub async fn require_workspace_admin(
+    State(state): State<AppState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    match req.extensions().get::<Claims>() {
+        Some(claims) if is_workspace_admin(&state, claims).await => next.run(req).await,
+        Some(_) => (StatusCode::FORBIDDEN, "requires a workspace admin").into_response(),
+        None => (StatusCode::UNAUTHORIZED, "not authenticated").into_response(),
+    }
+}
+
 /// Gates user management routes: admin role or superuser.
 pub async fn require_user_manager(
     State(state): State<AppState>,

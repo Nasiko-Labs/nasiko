@@ -203,7 +203,7 @@ pub fn protected_router(state: AppState) -> Router<AppState> {
         .route("/trace/{trace_id}", get(handler::get_trace_details))
         .route("/span/{trace_id}/{span_id}", get(handler::get_span_details))
         .route("/agent/{agent_id}/stats", get(handler::get_agent_stats))
-        // Superuser-only: one locked tiering run now (local/live lakehouse testing).
+        // Workspace admins only: one locked tiering run now.
         .route("/lakehouse/tier", post(handler::trigger_tiering))
         // Coding-harness usage (H-1). Any signed-in caller, narrowed inside the
         // handler: OSS answers only the caller's own level.
@@ -222,12 +222,12 @@ pub fn protected_router(state: AppState) -> Router<AppState> {
         )
         .route("/agents/{agent_ref}/logs", get(agent_logs))
         .route("/agents/{agent_ref}/logs/stream", get(agent_logs_stream))
-        // Admin-only: exposes deployment shape and host size, not per-user data.
+        // Workspace admins only: exposes deployment shape and host size, not per-user data.
         .route(
             "/resources",
             get(super::resources::get_resources).layer(axum::middleware::from_fn_with_state(
                 state,
-                crate::auth::rbac::require_admin,
+                crate::auth::rbac::require_workspace_admin,
             )),
         )
 }
