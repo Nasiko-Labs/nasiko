@@ -79,6 +79,7 @@ pub mod shutdown;
 /// The SPA serving shared by every binary that embeds a UI bundle.
 pub use nasiko_spa as spa;
 pub mod account_notices;
+pub mod push;
 pub mod spend_gate;
 pub mod state;
 pub mod telemetry;
@@ -229,6 +230,13 @@ where
     F: Handler<T, ()> + Clone + Send + 'static,
     T: 'static,
 {
+    // Push to paired phones: a no-op unless the edition wired a sender that can reach them.
+    crate::push::spawn(
+        state.db.clone(),
+        state.push_sender.clone(),
+        state.config.push_content,
+    );
+
     // Spawn the MAF worker. It needs an OpenAI key for prompt generation, extraction and final
     // output synthesis: the one the execution's owner saved from the UI, else the server's
     // `OPENAI_API_KEY`. With neither, a step that

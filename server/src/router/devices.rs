@@ -17,7 +17,7 @@ use axum::Extension;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, post, put};
 use axum::{Json, Router};
 use base64::prelude::*;
 use chrono::{DateTime, Duration, Utc};
@@ -75,6 +75,7 @@ pub fn router(code_limiter: RateLimiter) -> Router<AppState> {
         .route("/devices", get(list_devices))
         .route("/devices/{device_id}", delete(revoke_device))
         .route("/devices/token/refresh", post(refresh_token))
+        .route("/devices/push", put(set_push_address))
 }
 
 /// Alphabet of a pairing code: Crockford base32 minus the letters that read as
@@ -658,7 +659,9 @@ async fn revoke_device(
 /// needs no token enumeration to be complete.
 async fn revoke(state: &AppState, device_id: Uuid, by: Uuid) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "UPDATE user_devices SET revoked_at = now(), revoked_by = $2
+        "UPDATE user_devices
+            SET revoked_at = now(), revoked_by = $2,
+                push_token = NULL, push_service = NULL, push_token_updated_at = now()
           WHERE id = $1 AND revoked_at IS NULL",
     )
     .bind(device_id)
@@ -788,5 +791,69 @@ mod tests {
     fn code_hash_ignores_case_and_separators() {
         assert_eq!(code_hash("ab-cd ef"), code_hash("ABCDEF"));
         assert_ne!(code_hash("ABCDEF"), code_hash("ABCDEG"));
+    }
+}
+
+/// Longest push address a phone may register. APNs device tokens are 64 hex characters and FCM
+/// registration tokens a few hundred; anything near this is not one.
+const MAX_PUSH_TOKEN_LEN: usize = 4096;
+
+#[derive(Deserialize)]
+struct PushAddress {
+    /// The address the phone's push service gave it; `null` stops pushes to this phone.
+    token: Option<String>,
+    /// `apns` (a TestFlight or App Store build), `apns_sandbox` (an Xcode debug build) or `fcm`.
+    service: Option<String>,
+}
+
+/// `PUT /api/devices/push`: where to push this phone. Only its own device-bound session may set
+/// it, so a browser session cannot point another phone's notifications elsewhere.
+async fn set_push_address(
+    State(state): State<AppState>,
+    claims: Claims,
+    Json(req): Json<PushAddress>,
+) -> Response {
+    let Some(device_id) = claims.device_id else {
+        return (
+            StatusCode::FORBIDDEN,
+            "only a paired phone sets its push address",
+        )
+            .into_response();
+    };
+    let user_id = match claims.user_uuid() {
+        Ok(u) => u,
+        Err(e) => return e.into_response(),
+    };
+    let (token, service) = match (req.token.as_deref().map(str::trim), req.service.as_deref()) {
+        (None, _) | (Some(""), _) => (None, None),
+        (Some(token), Some(service @ ("apns" | "apns_sandbox" | "fcm"))) => {
+            if token.len() > MAX_PUSH_TOKEN_LEN || !token.chars().all(|c| c.is_ascii_graphic()) {
+                return (StatusCode::BAD_REQUEST, "not a push token").into_response();
+            }
+            (Some(token.to_owned()), Some(service))
+        }
+        (Some(_), _) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                "service must be apns, apns_sandbox or fcm",
+            )
+                .into_response();
+        }
+    };
+    match sqlx::query(
+        "UPDATE user_devices
+            SET push_token = $3, push_service = $4, push_token_updated_at = now()
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .bind(token.as_deref())
+    .bind(service)
+    .execute(&state.db)
+    .await
+    {
+        Ok(done) if done.rows_affected() == 1 => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => (StatusCode::UNAUTHORIZED, "device revoked").into_response(),
+        Err(e) => internal_error("push address", e),
     }
 }
