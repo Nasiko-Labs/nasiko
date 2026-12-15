@@ -1,0 +1,1 @@
+Describe what insights_pg_query and insights_lance_query can read: the Postgres views and Lance datasets with every column's type and unit, each dataset's hot_from and cold_max (where Postgres takes over from Lance), the join keys, the limits and example queries. Call it before writing an insights query. Read-only; it returns no user data.

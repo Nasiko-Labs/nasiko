@@ -1,0 +1,37 @@
+//! The bounds every insights query runs under (TECH-2026-050 §8). The query tools enforce these
+//! values and the catalog and tool descriptions print them, so an agent is told exactly what it
+//! will hit.
+
+use schemars::JsonSchema;
+use serde::Serialize;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
+pub struct Limits {
+    /// Postgres `statement_timeout` for one `insights_pg_query` call, in milliseconds.
+    pub pg_timeout_ms: u64,
+    /// Wall-clock budget for one `insights_lance_query` call, in milliseconds.
+    pub lance_timeout_ms: u64,
+    /// Most rows one call returns; a longer result is cut and marked `truncated`.
+    pub max_rows: u64,
+    /// Most rows one Lance query may scan before it is stopped with an error.
+    pub lance_max_scanned_rows: u64,
+    /// Every Lance query must filter on each dataset's time column.
+    pub lance_requires_time_filter: bool,
+    /// `insights_pg_query` calls one workspace runs at once.
+    pub pg_concurrent_calls: u32,
+    /// `insights_lance_query` calls one workspace runs at once.
+    pub lance_concurrent_calls: u32,
+    /// Times an agent should fix a rejected query and try again before reporting the error.
+    pub max_retries: u32,
+}
+
+pub const LIMITS: Limits = Limits {
+    pg_timeout_ms: 5_000,
+    lance_timeout_ms: 10_000,
+    max_rows: 10_000,
+    lance_max_scanned_rows: 5_000_000,
+    lance_requires_time_filter: true,
+    pg_concurrent_calls: 4,
+    lance_concurrent_calls: 2,
+    max_retries: 2,
+};

@@ -75,10 +75,6 @@ const TIER_ORDER: [&str; 8] = [
 /// it; tiering drains it and drops it once empty (at once on a fresh install).
 const LEGACY_USAGE: &str = "token_usage_legacy";
 
-/// Scalar indexes of the cold `token_usage` dataset (user erasure, agent and
-/// session lookups).
-const TOKEN_USAGE_INDEXES: [&str; 3] = ["user_id", "agent_id", "session_id"];
-
 /// Advisory lock key for the tiering job (`hashtext('tiering_job')` is not stable
 /// across PG versions, so a fixed constant).
 const TIERING_LOCK: i64 = 0x0074_6965_7269_6e67; // "tiering"
@@ -1474,7 +1470,7 @@ impl EventStore {
         token_usage::sort_rows(&mut rows);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let batch = token_usage::to_record_batch(&rows, batch_id)?;
-        let version = cold::append(&self.uri(TABLE), batch, &TOKEN_USAGE_INDEXES).await?;
+        let version = cold::append(&self.uri(TABLE), batch, &token_usage::INDEXES).await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
             .bind(batch_id)
             .bind(version as i64)

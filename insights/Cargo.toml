@@ -1,0 +1,20 @@
+[package]
+name = "nasiko-insights"
+edition.workspace = true
+version.workspace = true
+
+# Read-only insights over the lakehouse for agents (TECH-2026-050): the spec of what the
+# insights tools may query, the catalog, and the tools' descriptions.
+
+[dependencies]
+nasiko-event-store = { workspace = true }
+arrow-schema = { workspace = true }
+chrono = { workspace = true }
+schemars = { workspace = true }
+serde = { workspace = true }
+sqlx = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+uuid = { workspace = true }
