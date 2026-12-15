@@ -1,13 +1,14 @@
 /**
  * The MCP catalog (plans/feat-mcp.md §2): custom servers ∪ platform toolkits in one grid, laid out like the Agents
  * catalog. One toolbar row: connection tabs with counts (`?tab=`), then a source select (`?view=`) and search (`?q=`),
- * all replacing history. The page's actions sit in the shell's top bar.
+ * all replacing history; Upload and Register open their dialogs from `?add=`. The page's actions sit in the shell's
+ * top bar.
  * A custom server's name links to its page; its Connect control sits beside the link, never inside it.
  */
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CheckCircle2, Plug, Plus, RotateCw, SearchX, Settings, Upload } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { meQuery } from '@nasiko/data-access/auth'
 import { Badge } from '@nasiko/ui/primitives/badge'
@@ -56,7 +57,8 @@ export function CatalogPage({
   const toolkits = useToolkits()
   const admin = useQuery(meQuery).data?.is_superuser === true
   const openPopup = useOAuthPopup()
-  const [dialog, setDialog] = useState<'register' | 'upload' | null>(null)
+  const dialog = search.add
+  const setDialog = (add: CatalogSearch['add']) => setSearch({ add })
   const inputRef = useRef<HTMLInputElement>(null)
 
   // "/" focuses search unless the user is already typing somewhere (as in Agents).
@@ -116,9 +118,9 @@ export function CatalogPage({
   )
   const dialogs =
     dialog === 'register' ? (
-      <RegisterDialog onClose={() => setDialog(null)} />
+      <RegisterDialog onClose={() => setDialog(undefined)} />
     ) : dialog === 'upload' ? (
-      <UploadDialog onClose={() => setDialog(null)} />
+      <UploadDialog onClose={() => setDialog(undefined)} />
     ) : null
   // Extra space below: the header stands apart from the toolbar it introduces.
   const header = (

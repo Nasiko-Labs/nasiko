@@ -1,5 +1,5 @@
 import { z } from 'zod/mini'
-import { opt } from '@nasiko/ui/lib/search'
+import { opt, text } from '@nasiko/ui/lib/search'
 import { CHAT_PAGE_VARIANT_KEYS, CHAT_SCENARIO_KEYS } from './scenarioKeys'
 
 /**
@@ -16,6 +16,10 @@ export const chatSearchSchema = z.object({
   // Kept raw so an unknown value can be named in the dev banner (DX-7); isChatScenario checks it.
   mock: opt(z.string().check(z.maxLength(200))),
   debug: opt(z.literal('turn')),
+  /** `/chat/<id>?request=<hitl id>`: focus that approval's card, or say it was answered (v1c M4). */
+  request: opt(text),
+  /** `/chat/<id>?turn=<user message id>`: scroll to that turn and mark it (a reply's Copy link). */
+  turn: opt(text),
 })
 export type ChatSearch = z.infer<typeof chatSearchSchema>
 /** The dev aids every chat link carries (DX-A2). */
@@ -23,8 +27,6 @@ export type ChatCarry = Pick<ChatSearch, 'mock' | 'debug'>
 
 declare module '@tanstack/react-router' {
   interface HistoryState {
-    /** The Waiting row's request, carried in history state so the opened chat focuses its card (v1c M4). */
-    waitingRequest?: string
     /** How a Previous/Next step opened this chat: a click focuses the composer, J/K leaves focus alone (keys go on). */
     chatFocus?: 'composer' | 'none'
   }

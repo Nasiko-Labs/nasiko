@@ -16,3 +16,12 @@ export const routerSearchSchema = z.object({
   model: opt(z.string()),
 })
 export type RouterSearch = z.infer<typeof routerSearchSchema>
+
+/**
+ * URL state for Model providers: the custom-provider sheet, `?custom=new` to add one or `?custom=<id>` to edit one the
+ * viewer may manage (anyone else's link opens the page with the sheet closed).
+ */
+export const providersSearchSchema = z.object({
+  custom: opt(z.string().check(z.trim(), z.minLength(1), z.maxLength(200))),
+})
+export type ProvidersSearch = z.infer<typeof providersSearchSchema>

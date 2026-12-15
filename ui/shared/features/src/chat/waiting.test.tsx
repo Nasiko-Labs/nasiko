@@ -240,6 +240,8 @@ describe('the pending poller (test 7)', () => {
 
 const rail = () => screen.getByRole('navigation', { name: 'Chats' })
 const waitingRows = () => within(rail()).queryAllByTestId('waiting-row')
+/** A row's chat, without the `?request=` it opens at. */
+const chatOf = (row: Element) => row.getAttribute('href')?.split('?')[0]
 
 async function openWaiting(label: RegExp | string = /^Waiting/) {
   const r = await screen.findByRole('navigation', { name: 'Chats' })
@@ -252,11 +254,9 @@ describe('the Waiting view (test 14)', () => {
     renderApp('/chat')
     await openWaiting('Waiting (3)')
     await waitFor(() => expect(waitingRows()).toHaveLength(3))
-    expect(waitingRows().map((r) => r.getAttribute('href'))).toEqual([
-      `/chat/${C8}`,
-      `/chat/${C7}`,
-      `/chat/${C6}`,
-    ])
+    expect(waitingRows().map(chatOf)).toEqual([`/chat/${C8}`, `/chat/${C7}`, `/chat/${C6}`])
+    // Each opens its chat at its oldest request, a link that works from anywhere.
+    for (const r of waitingRows()) expect(r.getAttribute('href')).toMatch(/\?request=./)
     expect(waitingRows()[0]).toHaveTextContent('Rotate the API keys')
     expect(waitingRows()[0]).toHaveTextContent('2 requests')
     expect(waitingRows()[2]).toHaveTextContent('Migrate the billing tables first?')
@@ -285,9 +285,7 @@ describe('the Waiting view (test 14)', () => {
         "1 request couldn't be linked to a chat.",
       ),
     )
-    expect(waitingRows().find((r) => r.getAttribute('href') === `/chat/${C7}`)).toHaveTextContent(
-      '2 requests',
-    )
+    expect(waitingRows().find((r) => chatOf(r) === `/chat/${C7}`)).toHaveTextContent('2 requests')
   })
 
   it('a chat not loaded in the rail is "Untitled chat" for a normal user; a superuser drops it', async () => {
@@ -377,9 +375,7 @@ describe('the Waiting view (test 14)', () => {
     configureChatMock({ waiting: true })
     const { router } = renderApp('/chat')
     await openWaiting('Waiting (3)')
-    const row = await waitFor(() =>
-      waitingRows().find((r) => r.getAttribute('href') === `/chat/${C6}`)!,
-    )
+    const row = await waitFor(() => waitingRows().find((r) => chatOf(r) === `/chat/${C6}`)!)
     await userEvent.click(row)
     await waitFor(() => expect(router.state.location.pathname).toBe(`/chat/${C6}`))
     const card = await screen.findByTestId('request-card')
@@ -413,9 +409,7 @@ describe('the Waiting view (test 14)', () => {
     configureChatMock({ waiting: true })
     const { router } = renderApp('/chat')
     await openWaiting('Waiting (3)')
-    const row = await waitFor(() =>
-      waitingRows().find((r) => r.getAttribute('href') === `/chat/${C8}`)!,
-    )
+    const row = await waitFor(() => waitingRows().find((r) => chatOf(r) === `/chat/${C8}`)!)
     // Answered elsewhere; the rail hasn't polled since.
     const pending = (await (await fetch(new URL('/api/hitl/pending', location.origin))).json()) as {
       data: HitlDto[]
@@ -434,6 +428,17 @@ describe('the Waiting view (test 14)', () => {
       search: { debug: 'turn' } as never,
     })
     await waitFor(() => expect(screen.queryByTestId('request-gone')).toBeNull())
+  })
+
+  it('a pasted ?request= link opens the chat at that request, with no Waiting row behind it', async () => {
+    configureChatMock({ waiting: true })
+    const page = (await (
+      await fetch(new URL(`/api/chat/sessions/${C7}/messages?limit=50`, location.origin))
+    ).json()) as { hitl: HitlDto[] }
+    const req = page.hitl.find((h) => h.status === 'pending')!
+    renderApp(`/chat/${C7}?request=${req.id}`)
+    await waitFor(() => expect(document.getElementById(`request-${req.id}`)).toHaveFocus())
+    expect(screen.queryByTestId('request-gone')).toBeNull()
   })
 
   it("Go to request focuses the oldest pending request's card, found by its request id (E5)", async () => {

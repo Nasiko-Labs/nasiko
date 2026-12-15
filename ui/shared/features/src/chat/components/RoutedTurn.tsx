@@ -396,6 +396,7 @@ export function RoutedSavedReply({
   now,
   ctx,
   handlers,
+  link,
 }: {
   m: ChatMessage
   latest: boolean
@@ -403,6 +404,8 @@ export function RoutedSavedReply({
   now?: number
   ctx: RoutedContext
   handlers: RoutedHandlers
+  /** The turn's Copy link (TurnView's, which knows the turn). */
+  link?: React.ReactNode
 }) {
   const ref = useRef<HTMLDivElement>(null)
   const memSteps = handlers.stepsFor?.(m.id, m.trace_id)
@@ -428,6 +431,7 @@ export function RoutedSavedReply({
         )}
       >
         <CopyReply text={text} />
+        {link}
         {usage ? <UsageChip usage={usage} /> : null}
         {traceId ? (
           <Button

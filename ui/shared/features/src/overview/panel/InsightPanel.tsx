@@ -463,7 +463,7 @@ function NodeView(props: PanelProps & { id: string }) {
               key={r.id}
               to="/chat/$sessionId"
               params={{ sessionId: r.sessionId }}
-              state={{ waitingRequest: r.id } as never}
+              search={{ request: r.id }}
               {...asButton({
                 variant: 'ghost',
                 className:

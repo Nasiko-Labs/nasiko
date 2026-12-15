@@ -132,8 +132,7 @@ export function WaitingList({
                   }}
                   to="/chat/$sessionId"
                   params={{ sessionId: r.sessionId }}
-                  search={search}
-                  state={{ waitingRequest: first.id }}
+                  search={{ ...search, request: first.id }}
                   onClick={onNavigate}
                   onFocus={() => {
                     focused.current = { id: r.sessionId, index: i }

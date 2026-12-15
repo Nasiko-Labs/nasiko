@@ -115,7 +115,7 @@ describe('Needs you rows', () => {
     const href = (name: string | RegExp) =>
       within(list).getByRole('link', { name }).getAttribute('href')
     expect(within(list).getByText('Input needed (+1 more)')).toBeInTheDocument()
-    expect(href(copy.needs.reviewLabel('Deploy chat'))).toBe('/chat/s1')
+    expect(href(copy.needs.reviewLabel('Deploy chat'))).toBe('/chat/s1?request=r1')
     expect(href(copy.needs.openWaiting)).toBe('/chat')
     expect(href(copy.needs.openAgentLabel('Crashy'))).toBe('/agents/a1')
     // A stopped agent budget opens the agent's Budget section on its hub (B5).

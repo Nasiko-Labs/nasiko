@@ -178,7 +178,7 @@ describe('Answer the request (F20, O2)', () => {
     )
     renderApp(`/flows/${id}`)
     const links = await screen.findAllByRole('link', { name: copy.answer.request }, T)
-    for (const l of links) expect(l).toHaveAttribute('href', `/chat/${SESSION}`)
+    for (const l of links) expect(l).toHaveAttribute('href', `/chat/${SESSION}?request=req-5eed-1`)
     expect(screen.queryByRole('link', { name: copy.answer.waiting })).toBeNull()
   })
 })

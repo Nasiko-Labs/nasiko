@@ -896,3 +896,48 @@ describe('How routing works', () => {
     expect(how).not.toHaveTextContent(/of your 19 agents use your default/)
   })
 })
+
+describe('the custom-provider sheet from a link (?custom=)', () => {
+  const theirs = {
+    id: '00000000-0000-4000-8000-0000000000bb',
+    label: 'acme',
+    display_name: 'Acme LLM',
+    base_url: 'https://llm.acme.test/v1',
+    default_model: null,
+    catalog_sync_enabled: false,
+    api_key_set: true,
+    last_sync_at: null,
+    last_sync_status: null,
+    created_by: '00000000-0000-4000-8000-00000000beef',
+    created_at: new Date(now()).toISOString(),
+  }
+  const serveTheirs = () =>
+    server.use(
+      http.get('/api/custom-providers', () =>
+        HttpResponse.json({ data: [theirs], status_code: 200, message: 'ok' }),
+      ),
+    )
+
+  it('?custom=new opens Add a provider, and closing it drops the param', async () => {
+    const { router } = renderApp('/providers?custom=new')
+    expect(await screen.findByRole('dialog', { name: copy.cpNew })).toBeInTheDocument()
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(router.state.location.search).not.toHaveProperty('custom')
+  })
+
+  it('?custom=<id> opens that provider for a superuser', async () => {
+    serveTheirs()
+    renderApp(`/providers?custom=${theirs.id}`)
+    expect(await screen.findByRole('dialog', { name: copy.cpEdit('Acme LLM') })).toBeInTheDocument()
+  })
+
+  it("?custom=<id> doesn't open someone else's provider for a member", async () => {
+    configureMocks({ superuser: false })
+    serveTheirs()
+    renderApp(`/providers?custom=${theirs.id}`)
+    await providersReady()
+    expect(await within(providers()).findByText('Acme LLM')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+})

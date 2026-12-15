@@ -24,7 +24,14 @@ import { MessageAttachments } from './Attachments'
 import type { ChatMessage, FilePart, HitlDto } from '../types'
 import { Markdown } from './Markdown'
 import { KnownEmpty, RoutedLive, RoutedSavedReply, type RoutedContext } from './RoutedTurn'
-import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
+import {
+  CopyReply,
+  CopyTurnLink,
+  ErrorNotice,
+  UsageChip,
+  WaitingLine,
+  type NoticeAction,
+} from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
@@ -324,6 +331,7 @@ function TurnViewBody({
   routed,
   recorded = false,
   focusRequestId,
+  linked = false,
 }: {
   turn: DisplayTurn<LiveTurn>
   latest: boolean
@@ -340,6 +348,8 @@ function TurnViewBody({
   recorded?: boolean
   /** A request a Waiting row opened this chat for (v1c E5). */
   focusRequestId?: string
+  /** The turn a `?turn=` link opened this chat at: marked, and the page scrolls to it. */
+  linked?: boolean
 }) {
   const { chatRefusal } = useSlots()
   const live = turn.live
@@ -472,8 +482,19 @@ function TurnViewBody({
     )
   }
 
+  const link = userMessageId ? <CopyTurnLink sessionId={sessionId} turnId={userMessageId} /> : null
   return (
-    <div className="space-y-3" data-testid="turn">
+    <div
+      id={userMessageId ? `turn-${userMessageId}` : undefined}
+      // Focusable only so a `?turn=` link can move focus here; the ring marks the linked turn.
+      tabIndex={linked ? -1 : undefined}
+      className={cn(
+        'scroll-mt-6 space-y-3 outline-none',
+        linked && 'rounded-lg ring-2 ring-primary/40 ring-offset-4 ring-offset-background',
+      )}
+      data-testid="turn"
+      data-linked={linked || undefined}
+    >
       {turn.boundary ? (
         <div className="text-center text-xs text-muted-foreground">{copy.earlierMessages}</div>
       ) : null}
@@ -532,6 +553,7 @@ function TurnViewBody({
               now={now}
               ctx={routed}
               handlers={handlers}
+              link={link}
             />
           )
         const { text, stopped } = splitStopped(m)
@@ -561,6 +583,7 @@ function TurnViewBody({
               )}
             >
               <CopyReply text={text} />
+              {link}
               {usage ? <UsageChip usage={usage} /> : null}
               {traceId ? (
                 <Button

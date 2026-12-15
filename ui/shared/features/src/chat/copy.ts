@@ -463,6 +463,7 @@ export const copy = {
   lastChecked: (ago: string) => `Last checked ${ago}`,
   requestCount: (n: number) => `${n} requests`,
   requestGone: 'That request was already answered or has expired.',
+  turnGone: "Couldn't find that message in this chat. It may have been deleted.",
   // Background-turn signals (v1c §5.8).
   replyReadyIn: 'Reply ready in',
   dismissReplyReady: 'Dismiss',
@@ -520,6 +521,7 @@ export const copy = {
   agentLogs: 'Agent logs',
   copyReply: 'Copy',
   copied: 'Copied',
+  copyLink: 'Copy link',
   download: 'Download',
   copyCode: 'Copy code',
   imageLink: (alt: string) => (alt ? `Image: ${alt}` : 'Image'),

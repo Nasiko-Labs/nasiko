@@ -92,6 +92,7 @@ const savedReply = (text: string | RegExp) =>
 
 afterEach(() => {
   vi.useRealTimers()
+  vi.unstubAllGlobals()
   clearChatRegistry()
   clearDrafts()
 })
@@ -206,6 +207,66 @@ describe('transcript', () => {
     // Absolute, against the API base (the page origin unless an edition set one).
     expect(new URL(chip.getAttribute('href') ?? '').pathname).toBe('/api/chat/files/f%2F1/download')
     expect(chip).toHaveAttribute('download')
+  })
+})
+
+describe('a link to a turn (?turn=)', () => {
+  /** Two history pages: the newer turn first, the older one behind Load older. */
+  const twoPages = (prev: string | null) =>
+    prev
+      ? {
+          data: [
+            message('u1', 'user', 'older question', 4),
+            message('a1', 'assistant', 'older answer', 3.9),
+          ],
+          has_more: false,
+          prev_cursor: 'u1',
+          next_cursor: null,
+          hitl: [],
+        }
+      : {
+          data: [
+            message('u2', 'user', 'newer question', 2),
+            message('a2', 'assistant', 'newer answer', 1.9),
+          ],
+          has_more: true,
+          prev_cursor: 'u2',
+          next_cursor: null,
+          hitl: [],
+        }
+
+  it('loads older pages until the turn is there, then marks it and moves focus to it', async () => {
+    const [agent] = await running()
+    fakeChat([sessionRow({ agent_id: agent!.id, agent_name: agent!.name })], twoPages)
+    renderApp(`/chat/${FAKE}?turn=u1`)
+    await screen.findByText('older answer')
+    const turn = document.getElementById('turn-u1')!
+    expect(turn).toHaveAttribute('data-linked', 'true')
+    await waitFor(() => expect(turn).toHaveFocus())
+    expect(document.getElementById('turn-u2')).not.toHaveAttribute('data-linked')
+    expect(screen.queryByTestId('turn-gone')).toBeNull()
+  })
+
+  it("a turn that isn't in the chat says so", async () => {
+    const [agent] = await running()
+    fakeChat([sessionRow({ agent_id: agent!.id, agent_name: agent!.name })], twoPages)
+    renderApp(`/chat/${FAKE}?turn=nope`)
+    expect(await screen.findByTestId('turn-gone')).toHaveTextContent(
+      "Couldn't find that message in this chat.",
+    )
+    expect(screen.getByText('older answer')).toBeInTheDocument()
+  })
+
+  it("a saved reply's Copy link copies a link to its turn", async () => {
+    const writeText = vi.fn(() => Promise.resolve())
+    vi.stubGlobal('navigator', { ...navigator, clipboard: { writeText } })
+    const [agent] = await running()
+    fakeChat([sessionRow({ agent_id: agent!.id, agent_name: agent!.name })], twoPages)
+    renderApp(`/chat/${FAKE}`)
+    await savedReply('newer answer')
+    const reply = screen.getByText('newer answer').closest('div.space-y-2') as HTMLElement
+    await userEvent.click(within(reply).getByRole('button', { name: 'Copy link' }))
+    expect(writeText).toHaveBeenCalledWith(`${location.origin}/chat/${FAKE}?turn=u2`)
   })
 })
 

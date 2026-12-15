@@ -14,3 +14,12 @@ export const evalSearchSchema = z.object({
   step: opt(z.enum(['models'])),
 })
 export type EvalSearch = z.infer<typeof evalSearchSchema>
+
+/** `/evals`: All evals' sort and filters. Absent is newest first, everything; a value no eval has falls back to all. */
+export const evalsHomeSearchSchema = z.object({
+  sort: opt(z.enum(['new', 'old'])),
+  repo: opt(text),
+  model: opt(text),
+  team: opt(text),
+})
+export type EvalsHomeSearch = z.infer<typeof evalsHomeSearchSchema>

@@ -354,7 +354,7 @@ export function NeedRowView({
           <Link
             to="/chat/$sessionId"
             params={{ sessionId: row.chat.sessionId }}
-            state={{ waitingRequest: row.chat.firstId } as never}
+            search={{ request: row.chat.firstId }}
             aria-label={copy.needs.reviewLabel(row.chat.chatTitle)}
           >
             {copy.needs.review}

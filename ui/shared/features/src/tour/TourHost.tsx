@@ -3,9 +3,11 @@
  * the app tour, the sidebar's, on a page without one, or from the account menu's Tour the sidebar), and on its own only on the Overview, once, for a first-time
  * user (one the onboarding endpoint called first-time in this browser) once the setup guide closes, finished or
  * skipped, and the page has loaded, so its targets are there. A tour belongs to its page: leaving the page closes it.
+ * A link opens one too: `?tour=app` the app tour, any other `?tour=` this page's, once the page has loaded (the param is
+ * then dropped, so a refresh doesn't open it again).
  */
 import { useIsFetching, useQuery } from '@tanstack/react-query'
-import { useRouterState } from '@tanstack/react-router'
+import { useNavigate, useRouterState } from '@tanstack/react-router'
 import { useEffect, useState } from 'react'
 import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { useGuide, useGuideState } from '@nasiko/features/onboarding/api'
@@ -41,6 +43,14 @@ export function TourHost() {
   const busy = useIsFetching() > 0
   const layerTours = useSlots().tours
   const [open, setOpen] = useState<Open | null>(null)
+  const navigate = useNavigate()
+  // Read from the raw search: no route's schema knows `tour`, so it works on every page.
+  const linked = useRouterState({
+    select: (s): string | undefined => {
+      const t = (s.location.search as { tour?: unknown }).tour
+      return t === undefined ? undefined : String(t)
+    },
+  })
 
   // Asked for: this page's tour, or the app tour on a page without one.
   const asks = useTourAsks()
@@ -75,6 +85,25 @@ export function TourHost() {
     if (sub && firstRun && !prefs.auto && !prefs.seen.includes('overview'))
       writePrefs(sub, { ...prefs, auto: true })
   }, [sub, firstRun, prefs])
+
+  // Asked for by a link: after the page settles, as the automatic tour waits, so its targets are there.
+  useEffect(() => {
+    if (linked === undefined || !sub || busy || guideOpen) return
+    const t = setTimeout(() => {
+      setOpen({
+        id: linked === 'app' ? 'app' : (tourFor(pathname, layerTours) ?? 'app'),
+        path: pathname,
+        firstRun: false,
+      })
+      void navigate({
+        to: '.',
+        search: (prev: Record<string, unknown>) => ({ ...prev, tour: undefined }),
+        replace: true,
+        resetScroll: false,
+      } as never)
+    }, SETTLE_MS)
+    return () => clearTimeout(t)
+  }, [linked, sub, busy, guideOpen, pathname, layerTours, navigate])
 
   const dueId = sub && !guide.due && !guideOpen && !open ? dueTour(prefs, pathname) : null
   useEffect(() => {

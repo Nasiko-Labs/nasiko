@@ -21,7 +21,7 @@ export function AnswerRequest({ target, size = 'sm' }: { target: AnswerTarget; s
   const { sessionId, requestId, userId } = target
   return withButtonStyle(
     requestId && sessionId ? (
-      <Link to="/chat/$sessionId" params={{ sessionId }} state={{ waitingRequest: requestId }}>
+      <Link to="/chat/$sessionId" params={{ sessionId }} search={{ request: requestId }}>
         <Hand className="size-3.5" aria-hidden /> {copy.answer.request}
       </Link>
     ) : (

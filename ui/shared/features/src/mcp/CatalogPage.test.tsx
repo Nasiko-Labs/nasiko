@@ -209,6 +209,16 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     ).toBeInTheDocument()
   })
 
+  it('?add= opens Register or Upload from a link, and closing drops the param', async () => {
+    const { router } = renderApp('/mcp?add=register')
+    expect(await screen.findByRole('dialog', { name: copy.registerTitle })).toBeInTheDocument()
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(router.state.location.search).not.toHaveProperty('add')
+    await router.navigate({ to: '/mcp', search: { add: 'upload' } })
+    expect(await screen.findByRole('dialog', { name: copy.uploadTitle })).toBeInTheDocument()
+  })
+
   it('offers both actions on an empty catalog, and not twice', async () => {
     configureMocks({ variant: 'mcp-empty' })
     renderApp('/mcp')

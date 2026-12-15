@@ -17,6 +17,8 @@ export const catalogSearchSchema = z.object({
   q: opt(z.string().check(z.maxLength(200))),
   view: opt(z.enum(VIEWS)),
   tab: opt(z.enum(TABS)),
+  /** The open dialog: `?add=register` (Add a server) or `?add=upload` (Upload a server), so a link can open it. */
+  add: opt(z.enum(['register', 'upload'])),
 })
 export type CatalogSearch = z.infer<typeof catalogSearchSchema>
 

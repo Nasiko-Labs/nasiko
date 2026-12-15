@@ -72,7 +72,7 @@ export function ItemAction({
       <Link
         to="/chat/$sessionId"
         params={{ sessionId: item.request.sessionId }}
-        state={{ waitingRequest: item.request.id } as never}
+        search={{ request: item.request.id }}
         {...asButton({ variant: variant, size: 'sm' })}
       >
         {copy.answer}
