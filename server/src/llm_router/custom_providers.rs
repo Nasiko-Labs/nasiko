@@ -52,6 +52,7 @@ use serde_json::json;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::activity;
 use crate::auth::Claims;
 use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
@@ -1039,6 +1040,13 @@ pub(crate) async fn replace_key_from_device(
         device_id = %device_id,
         "custom provider key replaced from a paired device"
     );
+    // After the commit: the key is in, whatever happens to this record.
+    let entry = activity::Entry {
+        kind: activity::Kind::ProviderKeyReplaced,
+        subject_id: &id.to_string(),
+        subject: &replaced.provider_name,
+    };
+    activity::record(&state.db, &claims, entry).await;
     match nasiko_llm_router::routing::catalog::sync_one(&state.db, &state.http_client, &label).await
     {
         Ok(n) => ApiResponse::ok(
@@ -1068,6 +1076,12 @@ pub(crate) async fn sync_now(
     match nasiko_llm_router::routing::catalog::sync_one(&state.db, &state.http_client, &label).await
     {
         Ok(n) => {
+            let entry = activity::Entry {
+                kind: activity::Kind::ProviderSynced,
+                subject_id: &id.to_string(),
+                subject: &label,
+            };
+            activity::record(&state.db, &claims, entry).await;
             ApiResponse::ok(json!({ "discovered_models": n }), "Sync complete").into_response()
         }
         Err(e) => internal("sync", e),

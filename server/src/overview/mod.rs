@@ -31,6 +31,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+use crate::activity;
 use crate::auth::Claims;
 use crate::catalog::routes::listing_scope;
 use crate::state::AppState;
@@ -112,12 +113,19 @@ async fn apply_patch(
     let me = scope.me;
     let now = Utc::now();
     // Problems are "now" whatever the range: any range finds the same ones.
-    let estate = estate_for(state, &scope, Range::Days30, now).await?;
-    let mut problem = estate
+    let mut estate = estate_for(state, &scope, Range::Days30, now).await?;
+    let at = estate
         .problems
-        .into_iter()
-        .find(|p| p.id == id)
+        .iter()
+        .position(|p| p.id == id)
         .ok_or(OverviewError::NoSuchProblem)?;
+    // What the person's activity calls it: the node it is about, as the phone names it.
+    let subject = estate.problems[at]
+        .entities
+        .first()
+        .and_then(|e| estate.name_of(e))
+        .unwrap_or_else(|| estate.problems[at].title.clone());
+    let mut problem = estate.problems.swap_remove(at);
     if !problem.may_decide {
         return Err(OverviewError::NotYours);
     }
@@ -133,8 +141,28 @@ async fn apply_patch(
         .into_iter()
         .next()
         .unwrap_or_else(|| Decision::new(id));
+    let handled = match &change {
+        rules::Change::Handled(h) => Some(*h),
+        _ => None,
+    };
     let next = current.with(change, now);
     save_decision(&state.db, id, &next, me).await?;
+    // "Handled" is the decision a person counts as done today (NAS-2073); taking it back takes
+    // back the record too. An owner or a snooze is not something done, so neither is recorded.
+    match handled {
+        Some(true) => {
+            let entry = activity::Entry {
+                kind: activity::Kind::ProblemHandled,
+                subject_id: id,
+                subject: &subject,
+            };
+            activity::record(&state.db, claims, entry).await;
+        }
+        Some(false) => {
+            activity::forget_latest(&state.db, claims, activity::Kind::ProblemHandled, id).await;
+        }
+        None => {}
+    }
     rules::apply_decisions(std::slice::from_mut(&mut problem), &[next], now);
     Ok(problem)
 }

@@ -31,6 +31,7 @@ use nasiko_hitl::{
     SignedRecord, authorize_hitl_action, chain,
 };
 
+use crate::activity;
 use crate::auth::Claims;
 use crate::state::AppState;
 
@@ -407,7 +408,62 @@ async fn get_one(State(state): State<AppState>, claims: Claims, Path(id): Path<U
     Json(with_signature_flag(to_response(&row), &rules, &row)).into_response()
 }
 
+/// Decides a request, then puts the decision in the caller's activity (`crate::activity`).
 async fn resolve(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<Uuid>,
+    Json(payload): Json<HitlResolveRequest>,
+) -> Response {
+    let response = resolve_request(
+        State(state.clone()),
+        claims.clone(),
+        Path(id),
+        Json(payload),
+    )
+    .await;
+    if response.status().is_success() {
+        record_decision(&state, &claims, id).await;
+    }
+    response
+}
+
+/// Puts a decision the caller just made, or a dismissal, into their activity. Read back from the
+/// store, so only what this caller did counts: a request someone else decided first
+/// (`already_resolved`), or one still waiting (a sign-in that only started), is not recorded.
+async fn record_decision(state: &AppState, claims: &Claims, id: Uuid) {
+    let Ok(me) = claims.user_uuid() else {
+        return;
+    };
+    let Ok(Some(row)) = state.hitl_store.get(id).await else {
+        return;
+    };
+    if row.resolved_by != Some(me) {
+        return;
+    }
+    let kind = match (row.status, row.kind) {
+        (HitlStatus::Canceled, _) => activity::Kind::RequestDismissed,
+        (HitlStatus::Rejected, _) => activity::Kind::RequestDenied,
+        (HitlStatus::Resolved, HitlKind::ToolApproval) => activity::Kind::RequestApproved,
+        (HitlStatus::Resolved, HitlKind::AuthRequired) => activity::Kind::RequestSignedIn,
+        (HitlStatus::Resolved, HitlKind::InputRequired) => activity::Kind::RequestAnswered,
+        _ => return,
+    };
+    let agent: Option<String> = sqlx::query_scalar("SELECT name FROM agents WHERE id = $1")
+        .bind(row.agent_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+    let entry = activity::Entry {
+        kind,
+        subject_id: &id.to_string(),
+        subject: agent.as_deref().unwrap_or("an agent"),
+    };
+    activity::record(&state.db, claims, entry).await;
+}
+
+async fn resolve_request(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<Uuid>,
@@ -867,9 +923,19 @@ async fn attested_provenance(
     })
 }
 
+/// Superuser, or whoever may manage users (OSS: `role = 'admin'`; EE: ≥ admin): the people who
+/// set workspace policy.
+async fn may_manage_rules(state: &AppState, claims: &Claims) -> bool {
+    if claims.is_superuser {
+        return true;
+    }
+    let identity: nasiko_auth::Identity = claims.clone().into();
+    state.auth.can_manage_users(&identity).await
+}
+
 /// `GET /api/hitl/signing-rules` — every rule, for admins.
 async fn list_signing_rules(State(state): State<AppState>, claims: Claims) -> Response {
-    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+    if !may_manage_rules(&state, &claims).await {
         return (
             StatusCode::FORBIDDEN,
             "not authorized to read signing rules",
@@ -898,7 +964,7 @@ async fn put_signing_rule(
     claims: Claims,
     Json(req): Json<SigningRuleRequest>,
 ) -> Response {
-    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+    if !may_manage_rules(&state, &claims).await {
         return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
     }
     let user_id = match claims.user_uuid() {
@@ -939,7 +1005,7 @@ async fn delete_signing_rule(
     claims: Claims,
     Path(rule_id): Path<Uuid>,
 ) -> Response {
-    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+    if !may_manage_rules(&state, &claims).await {
         return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
     }
     match rules::delete(&state.db, rule_id).await {
@@ -1179,7 +1245,20 @@ async fn auto_resolve_linked_direct_chat_row(
 /// Lets the row's owner withdraw a pending request they no longer want answered — e.g. they
 /// abandoned the task, or the question no longer applies. No resume is triggered; the row simply
 /// stops being `pending` and drops out of `list_pending_for`.
+/// Dismisses a request, then puts the dismissal in the caller's activity (`crate::activity`).
 async fn cancel(State(state): State<AppState>, claims: Claims, Path(id): Path<Uuid>) -> Response {
+    let response = cancel_request(State(state.clone()), claims.clone(), Path(id)).await;
+    if response.status().is_success() {
+        record_decision(&state, &claims, id).await;
+    }
+    response
+}
+
+async fn cancel_request(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(id): Path<Uuid>,
+) -> Response {
     let identity = match identity(&claims) {
         Ok(i) => i,
         Err(e) => return e.into_response(),

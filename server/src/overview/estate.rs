@@ -53,6 +53,26 @@ pub(super) struct Estate {
     allowance: Option<()>,
 }
 
+impl Estate {
+    /// The name a person knows a node by, from the id problems use for it (`Problem::entities`).
+    pub(super) fn name_of(&self, id: &str) -> Option<String> {
+        let uuid = Uuid::parse_str(id).ok();
+        let is = |x: Uuid| uuid == Some(x);
+        self.agents
+            .iter()
+            .find(|a| is(a.id))
+            .map(|a| &a.name)
+            .or_else(|| self.harnesses.iter().find(|h| is(h.id)).map(|h| &h.name))
+            .or_else(|| self.tools.iter().find(|t| is(t.id)).map(|t| &t.name))
+            .or_else(|| self.workflows.iter().find(|w| is(w.id)).map(|w| &w.name))
+            .or_else(|| self.people.iter().find(|p| is(p.id)).map(|p| &p.name))
+            .or_else(|| self.providers.iter().find(|p| p.id == id).map(|p| &p.name))
+            .or_else(|| self.models.iter().find(|m| m.id == id).map(|m| &m.name))
+            .or_else(|| self.routers.iter().find(|r| r.id == id).map(|r| &r.name))
+            .cloned()
+    }
+}
+
 #[derive(Serialize)]
 struct Person {
     id: Uuid,
