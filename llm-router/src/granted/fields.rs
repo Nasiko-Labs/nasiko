@@ -91,6 +91,25 @@ fn kinds(
     Ok(())
 }
 
+/// `member` is read only on the object of `list` whose `key` is `only`; on any other it is refused,
+/// so a member admitted for one shape is not admitted wherever the list allows it.
+fn member_only_on(
+    name: &str,
+    list: Option<&Value>,
+    member: &str,
+    key: &str,
+    only: &str,
+) -> Result<(), String> {
+    let entries = list.and_then(Value::as_array).into_iter().flatten();
+    for (i, entry) in entries.enumerate() {
+        let present = entry.get(member).is_some_and(|value| !value.is_null());
+        if present && entry.get(key).and_then(Value::as_str) != Some(only) {
+            return Err(format!("{name}[{i}].{member}"));
+        }
+    }
+    Ok(())
+}
+
 /// `store: true` keeps the conversation at the provider, where whoever administers the account can
 /// read it. `false`, or no `store`, keeps nothing.
 fn refuse_store(body: &Value) -> Result<(), String> {
@@ -112,7 +131,7 @@ fn chat_completions(body: &Value) -> Result<(), String> {
 fn responses(body: &Value) -> Result<(), String> {
     walk(body, &RESPONSES)?;
     refuse_store(body)?;
-    kinds("tools", body.get("tools"), "function", &|kind| {
+    let tool_kinds = |kind: &str| {
         matches!(
             kind,
             // Tools the caller's agent runs, and the grouping of them.
@@ -120,7 +139,8 @@ fn responses(body: &Value) -> Result<(), String> {
             // Web search is the one tool the provider runs that is admitted.
             | "web_search" | "web_search_preview"
         )
-    })?;
+    };
+    kinds("tools", body.get("tools"), "function", &tool_kinds)?;
     // An `item_reference` reads an item stored at the provider; the rest is the conversation as the
     // caller's agent holds it, tool calls and their outputs included.
     kinds("input", body.get("input"), "message", &|kind| {
@@ -135,9 +155,25 @@ fn responses(body: &Value) -> Result<(), String> {
                 | "local_shell_call_output"
                 | "reasoning"
                 | "web_search_call"
+                | "additional_tools"
         )
     })?;
+    additional_tools(body.get("input"), &tool_kinds)?;
     untyped_items_are_messages(body.get("input"))
+}
+
+/// An `additional_tools` item is the tool list sent as an input item, in place of a top-level
+/// `tools`; it is held to the same kinds, and no other item carries `tools`.
+fn additional_tools(input: Option<&Value>, admits: &dyn Fn(&str) -> bool) -> Result<(), String> {
+    member_only_on("input", input, "tools", "type", "additional_tools")?;
+    let items = input.and_then(Value::as_array).into_iter().flatten();
+    for (i, item) in items.enumerate() {
+        if item.get("type").and_then(Value::as_str) == Some("additional_tools") {
+            kinds("tools", item.get("tools"), "function", admits)
+                .map_err(|inner| format!("input[{i}].{inner}"))?;
+        }
+    }
+    Ok(())
 }
 
 /// An item with no `type` counts as a message, which `kinds` admits. OpenAI also reads an item
@@ -156,6 +192,14 @@ fn untyped_items_are_messages(input: Option<&Value>) -> Result<(), String> {
 
 fn messages(body: &Value) -> Result<(), String> {
     walk(body, &MESSAGES)?;
+    // Claude Code sends the call's `output_config` on a `system` message; no other message has one.
+    member_only_on(
+        "messages",
+        body.get("messages"),
+        "output_config",
+        "role",
+        "system",
+    )?;
     // A tool without a type is one the caller's agent runs, as is `custom`. Web search is the one
     // tool the provider runs that is admitted; its versions differ only by date.
     kinds("tools", body.get("tools"), "custom", &|kind| {
@@ -267,6 +311,7 @@ static RESPONSES_ITEM: Fields = Fields(&[
     ("encrypted_content", None), // earlier reasoning, echoed back to the model
     ("action", None), // what an earlier shell or search call did
     ("phase", None), // which part of an answer an earlier message was
+    ("tools", None), // an `additional_tools` item's tools; their kinds are held apart
 ]);
 
 // `file_id` is left out: it reads a file stored in the provider's account.
@@ -312,6 +357,7 @@ static MESSAGES_METADATA: Fields = Fields(&[
 static MESSAGES_MESSAGE: Fields = Fields(&[
     ("role", None),                     // who is speaking
     ("content", Some(&MESSAGES_BLOCK)), // the message
+    ("output_config", None), // a `system` message's reasoning effort and structured output
 ]);
 
 // `source.file_id` and `container_upload` blocks are left out: they read files stored in the
@@ -988,6 +1034,72 @@ mod tests {
         }
     }
 
+    #[test]
+    fn additional_tools_items_are_held_to_the_kinds_of_top_level_tools() {
+        let function = json!({"type": "function", "name": "ok", "parameters": {"type": "object"}});
+        let item = |tools: Value| json!({"input": [{"type": "additional_tools", "role": "developer", "tools": tools}]});
+        assert_admitted(
+            WireFormat::Responses,
+            item(
+                json!([function, {"type": "web_search"}, {"type": "namespace", "name": "n", "tools": [function]}]),
+            ),
+        );
+        // What a top-level `tools` refuses is refused here, grouped or not.
+        assert_refused(
+            WireFormat::Responses,
+            item(json!([function, {"type": "code_interpreter"}])),
+            "input[0].tools[1] (type \"code_interpreter\")",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            item(json!([{"type": "namespace", "name": "n", "tools": [{"type": "file_search"}]}])),
+            "input[0].tools[0].tools[0] (type \"file_search\")",
+        );
+        // Only an `additional_tools` item carries `tools`, and no other new member comes with it.
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": [{"role": "user", "content": "hi", "tools": [function]}]}),
+            "input[0].tools",
+        );
+        assert_refused(
+            WireFormat::Responses,
+            json!({"input": [{"type": "additional_tools", "tools": [function], "file_id": "f"}]}),
+            "input[0].file_id",
+        );
+    }
+
+    #[test]
+    fn a_system_message_may_carry_output_config_and_nothing_else_new() {
+        let system = |extra: Value| {
+            let message = with(json!({"role": "system", "content": "be brief"}), extra);
+            json!({"max_tokens": 10, "messages": [{"role": "user", "content": "hello"}, message]})
+        };
+        assert_admitted(
+            WireFormat::Messages,
+            system(json!({"output_config": {"effort": "medium"}})),
+        );
+        assert_refused(
+            WireFormat::Messages,
+            system(json!({"service_tier": "x"})),
+            "messages[1].service_tier",
+        );
+        // Its content is held to the blocks of any message.
+        assert_refused(
+            WireFormat::Messages,
+            json!({"max_tokens": 10, "messages": [{"role": "system", "content": [{"type": "text", "file_id": "f"}]}]}),
+            "messages[0].content[0].file_id",
+        );
+        // On any other message it is still a field the list does not know.
+        assert_refused(
+            WireFormat::Messages,
+            with(
+                messages(),
+                json!({"messages": [{"role": "user", "content": "hi", "output_config": {}}]}),
+            ),
+            "messages[0].output_config",
+        );
+    }
+
     // ── what the harnesses send today ────────────────────────────────────────────────────────
 
     /// One request each harness really sent, per wire format and per way of choosing the model:
@@ -1028,12 +1140,7 @@ mod tests {
     /// A harness update that sends a field the lists do not know gives everyone on a shared key a
     /// 400. This replays what the harnesses send today, so the lists are widened with the harness
     /// and not after the first complaint. Re-capture when a harness is bumped.
-    ///
-    /// Ignored until the lists are widened: Claude Code's default model sends `output_config` on a
-    /// `system` message, and Codex's default model sends its tools as an `additional_tools` input
-    /// item. Run it with `--ignored` to see what is refused.
     #[test]
-    #[ignore = "messages[1].output_config, input[0].tools and input[0] (type \"additional_tools\") refused: see report"]
     fn harness_requests_today_are_admitted() {
         let refused: Vec<String> = HARNESS_REQUESTS
             .iter()
