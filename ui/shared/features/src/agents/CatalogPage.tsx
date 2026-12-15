@@ -28,7 +28,7 @@ import { copy as deployCopy } from '@nasiko/features/deploy/copy'
 import { ErrorState, StateCard } from '@nasiko/features/observability/StateCard'
 import { useFleetHealth } from '@nasiko/features/overview/api'
 import { copy as overviewCopy } from '@nasiko/features/overview/copy'
-import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
+import { meQuery } from '@nasiko/data-access/auth'
 import { DRAFT_PREFIX } from '@nasiko/app-core/draftKeys'
 import { useSiblingState } from '@nasiko/app-core/siblings'
 import { useCatalogAgents, useCatalogTabs, useUsers } from './api'
@@ -73,7 +73,7 @@ export function CatalogPage({
   const me = useQuery(meQuery).data
   const q = useCatalogAgents()
   const pinnedTabs = useCatalogTabs().data
-  const names = useUsers(canManageUsers(me)).data
+  const names = useUsers(!!me?.is_superuser).data
   const inputRef = useRef<HTMLInputElement>(null)
   // Ratings are fetched only while the ?health= filter (the home's rating badges link here) is on (eng review R1).
   const [now] = useState(() => new Date())
