@@ -1,0 +1,435 @@
+{
+  "model": "gpt-6.1-sol",
+  "stream": true,
+  "input": [
+    {
+      "type": "additional_tools",
+      "id": "at_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "tools": [
+        {
+          "type": "namespace",
+          "name": "functions",
+          "description": "",
+          "tools": [
+            {
+              "type": "custom",
+              "name": "exec",
+              "description": "Run JavaScript code to orchestrate/compose tool calls\n- Eval...[cut, 14027 characters]",
+              "format": {
+                "type": "grammar",
+                "syntax": "lark",
+                "definition": "\nstart: pragma_source | plain_source\npragma_source: PRAGMA_L...[cut, 177 characters]"
+              }
+            },
+            {
+              "type": "function",
+              "name": "wait",
+              "description": "Waits on a yielded `exec` cell and returns new output or com...[cut, 769 characters]",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "cell_id": {
+                    "type": "string",
+                    "description": "Identifier of the running exec cell."
+                  },
+                  "max_tokens": {
+                    "type": "number",
+                    "description": "Output token budget for this wait call. Defaults to 10000 tokens."
+                  },
+                  "terminate": {
+                    "type": "boolean",
+                    "description": "True stops the running exec cell; false or omitted waits for output."
+                  },
+                  "yield_time_ms": {
+                    "type": "number",
+                    "description": "Wait before yielding more output. Defaults to 10000 ms."
+                  }
+                },
+                "required": [
+                  "cell_id"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "request_user_input",
+              "description": "Request user input for one to three short questions and wait for the response. This tool is only available in Plan mode.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "questions": {
+                    "type": "array",
+                    "description": "Questions to show the user. Prefer 1 and do not exceed 3",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "header": {
+                          "type": "string",
+                          "description": "Short header label shown in the UI (12 or fewer chars)."
+                        },
+                        "id": {
+                          "type": "string",
+                          "description": "Stable identifier for mapping answers (snake_case)."
+                        },
+                        "options": {
+                          "type": "array",
+                          "description": "Provide 2-3 mutually exclusive choices. Put the recommended ...[cut, 224 characters]",
+                          "items": {
+                            "type": "object",
+                            "properties": {
+                              "description": {
+                                "type": "string",
+                                "description": "One short sentence explaining impact/tradeoff if selected."
+                              },
+                              "label": {
+                                "type": "string",
+                                "description": "User-facing label (1-5 words)."
+                              }
+                            },
+                            "required": [
+                              "label",
+                              "description"
+                            ],
+                            "additionalProperties": false
+                          }
+                        },
+                        "question": {
+                          "type": "string",
+                          "description": "Single-sentence prompt shown to the user."
+                        }
+                      },
+                      "required": [
+                        "id",
+                        "header",
+                        "question",
+                        "options"
+                      ],
+                      "additionalProperties": false
+                    }
+                  }
+                },
+                "required": [
+                  "questions"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "request_user_input_async",
+              "description": "Ask the user one or more questions during ongoing work. Use ...[cut, 556 characters]",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "questions": {
+                    "type": "array",
+                    "description": "One or more self-contained questions to present together, in display order.",
+                    "items": {
+                      "type": "object",
+                      "properties": {
+                        "options": {
+                          "type": "array",
+                          "description": "Suggested answers, in display order. Put the recommended ans...[cut, 324 characters]",
+                          "items": {
+                            "type": "string"
+                          },
+                          "minItems": 1
+                        },
+                        "title": {
+                          "type": "string",
+                          "description": "The complete question shown to the user, including any context needed to answer it."
+                        }
+                      },
+                      "required": [
+                        "title"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "minItems": 1
+                  }
+                },
+                "required": [
+                  "questions"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        },
+        {
+          "type": "namespace",
+          "name": "clock",
+          "description": "Tools for reading and waiting on time.",
+          "tools": [
+            {
+              "type": "function",
+              "name": "sleep",
+              "description": "Pause execution for a specified duration. The sleep ends early when new input arrives for the active turn. Returns the elapsed wall-clock time.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "duration_ms": {
+                    "type": "number",
+                    "description": "How long to sleep in milliseconds. Must be between 1 and 43200000."
+                  }
+                },
+                "required": [
+                  "duration_ms"
+                ],
+                "additionalProperties": false
+              }
+            }
+          ]
+        },
+        {
+          "type": "namespace",
+          "name": "collaboration",
+          "description": "Tools for spawning and managing sub-agents.",
+          "tools": [
+            {
+              "type": "function",
+              "name": "followup_task",
+              "description": "Send a follow-up task to an existing non-root target agent a...[cut, 232 characters]",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "type": "string",
+                    "description": "Message text to send to the target agent.",
+                    "encrypted": true
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "Agent id or canonical task name to send a follow-up task to (from spawn_agent)."
+                  }
+                },
+                "required": [
+                  "target",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "interrupt_agent",
+              "description": "Interrupt an agent's current turn, if any, and return its previous status. The agent remains available for messages and follow-up tasks.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "target": {
+                    "type": "string",
+                    "description": "Agent id or canonical task name to interrupt (from spawn_agent)."
+                  }
+                },
+                "required": [
+                  "target"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "list_agents",
+              "description": "List live agents in the current root thread tree. Optionally filter by task-path prefix.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "path_prefix": {
+                    "type": "string",
+                    "description": "Task-path prefix filter without a trailing slash. Omit to list all live agents."
+                  }
+                },
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "send_message",
+              "description": "Send a message to an existing agent. The message will be delivered promptly. Does not trigger a new turn.",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "message": {
+                    "type": "string",
+                    "description": "Message text to queue on the target agent.",
+                    "encrypted": true
+                  },
+                  "target": {
+                    "type": "string",
+                    "description": "Relative or canonical task name to message (from spawn_agent)."
+                  }
+                },
+                "required": [
+                  "target",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "spawn_agent",
+              "description": "\n        Available model overrides (optional; inherited pare...[cut, 1829 characters]",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "fork_turns": {
+                    "type": "string",
+                    "description": "Parent history to inherit. Defaults to `all`; use `none` to start without parent history. Only `all` and `none` are supported."
+                  },
+                  "message": {
+                    "type": "string",
+                    "description": "Initial plain-text task for the new agent.",
+                    "encrypted": true
+                  },
+                  "model": {
+                    "type": "string",
+                    "description": "Model override for the new agent. Omit unless an explicit override is needed."
+                  },
+                  "reasoning_effort": {
+                    "type": "string",
+                    "description": "Reasoning effort override for the new agent. Omit to inherit the parent effort."
+                  },
+                  "task_name": {
+                    "type": "string",
+                    "description": "Task name for the new agent. Use lowercase letters, digits, and underscores."
+                  }
+                },
+                "required": [
+                  "task_name",
+                  "message"
+                ],
+                "additionalProperties": false
+              }
+            },
+            {
+              "type": "function",
+              "name": "wait_agent",
+              "description": "Wait for a mailbox update from any live agent, including que...[cut, 383 characters]",
+              "strict": false,
+              "parameters": {
+                "type": "object",
+                "properties": {
+                  "timeout_ms": {
+                    "type": "number",
+                    "description": "Timeout in milliseconds. Defaults to 30000, min 10000, max 3600000."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "You are Codex, an agent based on GPT-6. You and the user sha...[cut, 21769 characters]"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<skills_instructions>\n## Skills\nA skill is a set of local in...[cut, 2039 characters]"
+        },
+        {
+          "type": "input_text",
+          "text": "<permissions instructions>\nFilesystem sandboxing defines whi...[cut, 341 characters]"
+        },
+        {
+          "type": "input_text",
+          "text": "<collaboration_mode># Collaboration Mode: Default\n\nYou are n...[cut, 920 characters]"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<multi_agent_role>You are `/root`, the primary agent in a te...[cut, 2400 characters]"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "developer",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<multi_agent_mode>Any earlier instruction enabling proactive...[cut, 271 characters]"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "<environment_context>\n  <cwd>/work/project</cwd>\n  <shell>zs...[cut, 404 characters]"
+        }
+      ]
+    },
+    {
+      "type": "message",
+      "id": "msg_00000000-0000-0000-0000-000000000000",
+      "role": "user",
+      "content": [
+        {
+          "type": "input_text",
+          "text": "say hi"
+        }
+      ]
+    }
+  ],
+  "tool_choice": "auto",
+  "parallel_tool_calls": false,
+  "reasoning": {
+    "effort": "low",
+    "context": "all_turns"
+  },
+  "store": false,
+  "include": [
+    "reasoning.encrypted_content"
+  ],
+  "prompt_cache_key": "00000000-0000-0000-0000-000000000000",
+  "text": {
+    "verbosity": "low"
+  },
+  "client_metadata": {
+    "x-codex-installation-id": "00000000-0000-0000-0000-000000000000",
+    "x-codex-window-id": "00000000-0000-0000-0000-000000000000:0",
+    "root_turn_id": "00000000-0000-0000-0000-000000000000",
+    "session_id": "00000000-0000-0000-0000-000000000000",
+    "thread_id": "00000000-0000-0000-0000-000000000000",
+    "x-codex-turn-metadata": "{\"installation_id\":\"00000000-0000-0000-0000-000000000000\",\"session_id\":\"00000000-0000-0000-0000-000000000000\",\"thread_id\":\"00000000-0000-0000-0000-000000000000\",\"agent_name\":\"/root\",\"turn_id\":\"00000000-0000-0000-0000-000000000000\",\"window_id\":\"00000000-0000-0000-0000-000000000000:0\",\"window_number\":0,\"context_window_id\":\"00000000-0000-0000-0000-000000000000\",\"request_kind\":\"turn\",\"history_initialization\":\"new\",\"root_turn_id\":\"00000000-0000-0000-0000-000000000000\",\"thread_source\":\"user\",\"turn_trigger\":\"exec\",\"sandbox\":\"seatbelt\",\"sandbox_mode\":\"read-only\",\"auto_review_enabled\":false,\"node_repl_auto_review_required\":true,\"node_repl_disabled\":false,\"turn_started_at_unix_ms\":1797315494031,\"analytics_enabled\":true,\"model\":\"gpt-6.1-sol\",\"reasoning_effort\":\"low\"}",
+    "turn_id": "00000000-0000-0000-0000-000000000000"
+  }
+}

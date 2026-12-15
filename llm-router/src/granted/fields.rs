@@ -987,4 +987,65 @@ mod tests {
             );
         }
     }
+
+    // ── what the harnesses send today ────────────────────────────────────────────────────────
+
+    /// One request each harness really sent, per wire format and per way of choosing the model:
+    /// the CLI run with an empty home, a dummy key, and its base URL on a local listener that kept
+    /// only the path and the JSON body (`tests/fixtures/harness_requests/README.md`). Field names
+    /// and short values are as sent; ids, paths and long prose are replaced or cut.
+    ///
+    /// OpenCode's fixture is owed: it was not installed where these were captured.
+    const HARNESS_REQUESTS: [(&str, WireFormat, &str); 4] = [
+        (
+            "claude_code_messages_default_model",
+            WireFormat::Messages,
+            include_str!(
+                "../../tests/fixtures/harness_requests/claude_code_messages_default_model.json"
+            ),
+        ),
+        (
+            "claude_code_messages_pinned_model",
+            WireFormat::Messages,
+            include_str!(
+                "../../tests/fixtures/harness_requests/claude_code_messages_pinned_model.json"
+            ),
+        ),
+        (
+            "codex_responses_default_model",
+            WireFormat::Responses,
+            include_str!(
+                "../../tests/fixtures/harness_requests/codex_responses_default_model.json"
+            ),
+        ),
+        (
+            "codex_responses_pinned_model",
+            WireFormat::Responses,
+            include_str!("../../tests/fixtures/harness_requests/codex_responses_pinned_model.json"),
+        ),
+    ];
+
+    /// A harness update that sends a field the lists do not know gives everyone on a shared key a
+    /// 400. This replays what the harnesses send today, so the lists are widened with the harness
+    /// and not after the first complaint. Re-capture when a harness is bumped.
+    ///
+    /// Ignored until the lists are widened: Claude Code's default model sends `output_config` on a
+    /// `system` message, and Codex's default model sends its tools as an `additional_tools` input
+    /// item. Run it with `--ignored` to see what is refused.
+    #[test]
+    #[ignore = "messages[1].output_config, input[0].tools and input[0] (type \"additional_tools\") refused: see report"]
+    fn harness_requests_today_are_admitted() {
+        let refused: Vec<String> = HARNESS_REQUESTS
+            .iter()
+            .filter_map(|(name, format, fixture)| {
+                let body: Value = serde_json::from_str(fixture)
+                    .unwrap_or_else(|error| panic!("fixture {name} is not JSON: {error}"));
+                refusal(*format, body).map(|field| format!("{name}: {field}"))
+            })
+            .collect();
+        assert!(
+            refused.is_empty(),
+            "a granted key refuses what a harness sends today: {refused:#?}"
+        );
+    }
 }
