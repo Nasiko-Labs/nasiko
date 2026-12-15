@@ -19,6 +19,10 @@ use serde_json::Value;
 
 use crate::ir::chat::{ChatRequest, ChatResponse, Message};
 
+/// The usage row's `finish_reason` for a reply the provider answered (and billed) but a
+/// guardrail refused to return.
+pub(crate) const REJECTED_FINISH_REASON: &str = "content_guardrail_rejected";
+
 /// Where one scanned text fragment came from, so [`apply_message_texts`] can write it back to
 /// the exact spot [`collect_message_texts`] read it from.
 enum TextLocation {
