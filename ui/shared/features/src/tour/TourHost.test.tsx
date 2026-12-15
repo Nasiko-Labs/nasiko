@@ -132,6 +132,20 @@ describe('the sidebar tour', () => {
   })
 })
 
+describe('a link to a tour (?tour=)', () => {
+  it("?tour=page opens this page's tour once the page has loaded, then drops the param", async () => {
+    withLayout()
+    const { router } = renderApp('/tokenops?tour=page')
+    expect(await tour('TokenOps')).toBeInTheDocument()
+    await waitFor(() => expect(router.state.location.search).not.toHaveProperty('tour'))
+  })
+
+  it('?tour=app opens the sidebar tour', async () => {
+    renderApp('/tokenops?tour=app')
+    expect(await tour(TOURS.app[0]!.title)).toBeInTheDocument()
+  })
+})
+
 describe('first-time user', () => {
   it("gets the Overview's tour alone once the setup guide is skipped, and No thanks turns it off", async () => {
     configureMocks({ onboarding: { persona: null, completed: false } })
