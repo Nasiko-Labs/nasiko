@@ -25,7 +25,8 @@
  *   `WHERE NOT EXISTS`, so a real harness the developer already registered is skipped, never
  *   an error that rolls back the whole seed.
  * - LLM router (plans/feat-llm-router.md §6): `llm_configs` (ids 5eed0007-*) created by the superuser, routing on
- *   three seed agents, and `token_usage` rows (ids 5eed000a-*) so the router page's spend column has data. `--reset`
+ *   three seed agents, and `token_usage` rows (ids 5eed000a-*) on a server that still has that table (nasiko-cloud-rs
+ *   migration 0079 retired it: spend is `trace_usage`, seeded above). `--reset`
  *   unsets any routing that points at a seed config before deleting the configs.
  * - MCP servers (plans/feat-mcp.md §8): the `live` rows of `shared/mocks/src/seed-mcp.ts` (ids 5eed000e-*, builds
  *   5eed000f-*), owned by the superuser: platform toolkits, registered and uploaded servers with their tools, the
@@ -134,6 +135,10 @@ const SEED_SESSION_IN_USE = `(EXISTS (SELECT 1 FROM coding_agent_telemetry_event
     OR EXISTS (SELECT 1 FROM chat_messages m WHERE m.session_id = chat_sessions.session_id AND m.trace_id IS DISTINCT FROM '${SEED_MESSAGE_TRACE}')
     OR EXISTS (SELECT 1 FROM hitl_requests h WHERE h.chat_session_id = chat_sessions.session_id))`
 const SEED_AGENT_FILTER = "agent_id::text LIKE '5eed0000-0001-%'"
+/** Runs `sql` only where `token_usage` exists: nasiko-cloud-rs migration 0079 renamed it to `token_usage_legacy`. */
+function ifTokenUsage(sql: string): string {
+  return `DO $$ BEGIN\n  IF to_regclass('public.token_usage') IS NOT NULL THEN\n    ${sql}\n  END IF;\nEND $$;`
+}
 // trace_usage.agent_id is ON DELETE SET NULL: a hard-deleted seed agent leaves its traces
 // orphaned with the seed name, and the fixed trace ids would then collide on the next run.
 const DELETE_SEED = [
@@ -149,7 +154,7 @@ const DELETE_SEED = [
   "DELETE FROM agents WHERE id::text LIKE '5eed0000-0001-%';",
   // LLM router (plans/feat-llm-router.md §6): usage rows, then routing on any agent still pointing at a seed config
   // (someone may have attached a real agent to one in the UI; the FK would block the delete), then the configs.
-  "DELETE FROM token_usage WHERE id::text LIKE '5eed000a-%';",
+  ifTokenUsage("DELETE FROM token_usage WHERE id::text LIKE '5eed000a-%';"),
   "UPDATE agents SET llm_config_id = NULL, pinned_model = NULL WHERE llm_config_id::text LIKE '5eed0007-%';",
   "DELETE FROM llm_configs WHERE id::text LIKE '5eed0007-%';",
   // MCP servers (plans/feat-mcp.md §8): tools, grants, connections, agent access and builds cascade with them.
@@ -417,12 +422,14 @@ WHERE a.id = v.agent_id AND a.id::text LIKE '5eed0000-0001-%' AND c.created_by =
       `(${q(`5eed000a-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)}::uuid, ${q(t.agent_id)}::uuid, ${q(t.provider)}, ${q(t.model)}, ${t.input_tokens}, ${t.output_tokens}, ${t.cost_usd}, ${t.latency_ms}, ${q(t.session_id)}, ${q(t.started_at)}::timestamptz)`,
   )
   for (let i = 0; i < rows.length; i += 500) {
-    out.push(`INSERT INTO token_usage (id, user_id, agent_id, operation_type, provider, model, input_tokens, output_tokens, total_tokens, cost_usd, latency_ms, session_id, metadata, created_at)
+    out.push(
+      ifTokenUsage(`INSERT INTO token_usage (id, user_id, agent_id, operation_type, provider, model, input_tokens, output_tokens, total_tokens, cost_usd, latency_ms, session_id, metadata, created_at)
 SELECT v.id, ${SUPERUSER}, a.id, 'direct_llm', v.provider, v.model, v.inp, v.outp, v.inp + v.outp, v.cost, v.lat, v.sid, '{"key_source": "platform", "attribution": null}'::jsonb, v.at
 FROM (VALUES
 ${rows.slice(i, i + 500).join(',\n')}
 ) AS v(id, agent_id, provider, model, inp, outp, cost, lat, sid, at)
-JOIN agents a ON a.id = v.agent_id;`)
+JOIN agents a ON a.id = v.agent_id;`),
+    )
   }
   out.push(
     `-- router: ${configs.length} llm_configs (seed-default skipped if the superuser has a default), routing on ${routing.length} agents, ${usage.length} token_usage rows`,

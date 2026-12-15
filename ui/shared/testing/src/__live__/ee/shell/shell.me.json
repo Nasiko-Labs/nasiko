@@ -1,18 +1,18 @@
 {
   "fixture_version": 1,
   "id": "shell.me",
-  "recorded_at": "2026-09-29T07:44:51.900Z",
+  "recorded_at": "2026-12-14T12:22:53.333Z",
   "window": {
-    "start": "2026-09-29T07:44:51.900Z",
-    "end": "2026-09-29T07:44:51.904Z"
+    "start": "2026-12-14T12:22:53.333Z",
+    "end": "2026-12-14T12:22:53.337Z"
   },
-  "anchor": "2026-09-29T07:44:38.390Z",
+  "anchor": "2026-12-14T12:22:48.525Z",
   "edition": "ee",
   "identity": "admin",
   "server": {
-    "sha": "ea233d201502a205e78339a7cb2688856b9ec2fa",
-    "dirty": false,
-    "openapi_sha256": "71f2d54fd3466adb48d9d26eed66afe028ed153262b6eeb57445c5b03b6bd9f7",
+    "sha": "b6e466679912dfe21f75ffcda51e1d19f274163a",
+    "dirty": true,
+    "openapi_sha256": "6ba423f1cc946ca6e218274714fe853645157fe1f1d76674c46f36052c38f17d",
     "binary_mtime": null
   },
   "request": {
@@ -25,6 +25,7 @@
   "body": {
     "sub": "<admin-id>",
     "username": "admin",
-    "is_superuser": true
+    "is_superuser": true,
+    "role": "admin"
   }
 }
