@@ -285,7 +285,7 @@ export function useSettingsHistory(
 }
 
 /**
- * CX-T1 (proposed) `PUT /api/settings/context-tiers` (superuser): the whole set, applied per request on the server,
+ * CX-T1 (proposed) `PUT /api/settings/context-tiers` (workspace admins): the whole set, applied per request on the server,
  * guarded by the `updated_at` the form loaded (409 when another save landed first; ledger V2).
  */
 export function useSaveTiers() {

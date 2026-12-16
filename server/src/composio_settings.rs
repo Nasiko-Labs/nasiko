@@ -71,11 +71,14 @@ pub struct ComposioSettingsUpdate {
     pub toolkits: Option<Vec<String>>,
 }
 
-fn require_superuser(claims: &Claims) -> Result<(), axum::response::Response> {
-    if claims.is_superuser {
+async fn require_workspace_admin(
+    state: &AppState,
+    claims: &Claims,
+) -> Result<(), axum::response::Response> {
+    if crate::auth::rbac::is_workspace_admin(state, claims).await {
         Ok(())
     } else {
-        Err((StatusCode::FORBIDDEN, "requires superuser").into_response())
+        Err((StatusCode::FORBIDDEN, "requires a workspace admin").into_response())
     }
 }
 
@@ -243,7 +246,7 @@ async fn current(
 }
 
 async fn get_composio(State(state): State<AppState>, claims: Claims) -> impl IntoResponse {
-    if let Err(denied) = require_superuser(&claims) {
+    if let Err(denied) = require_workspace_admin(&state, &claims).await {
         return denied;
     }
     match current(&state, Vec::new()).await {
@@ -365,7 +368,7 @@ async fn update_composio(
     claims: Claims,
     Json(body): Json<ComposioSettingsUpdate>,
 ) -> impl IntoResponse {
-    if let Err(denied) = require_superuser(&claims) {
+    if let Err(denied) = require_workspace_admin(&state, &claims).await {
         return denied;
     }
     let new_key = body

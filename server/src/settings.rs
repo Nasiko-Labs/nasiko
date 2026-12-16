@@ -5,7 +5,7 @@ use crate::auth::Claims;
 use crate::embedding_change::{self, EmbeddingTarget};
 use crate::state::AppState;
 
-pub fn router() -> Router<AppState> {
+pub fn router(state: &AppState) -> Router<AppState> {
     // Write route requires admin role — the middleware is applied here so the
     // state is available when the router is merged into the app.
     let write_settings = Router::new().route("/settings", axum::routing::put(update_settings));
@@ -18,7 +18,7 @@ pub fn router() -> Router<AppState> {
             get(get_context_tiers).put(update_context_tiers),
         )
         .merge(crate::composio_settings::router())
-        .merge(crate::builtin_mcp::router())
+        .merge(crate::builtin_mcp::router(state))
         .merge(write_settings)
 }
 

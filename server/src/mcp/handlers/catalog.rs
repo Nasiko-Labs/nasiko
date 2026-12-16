@@ -6,7 +6,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::super::openapi::McpEnvelope;
-use super::super::{ApiError, ApiResponse, AppJson, AppPath, ensure_admin, parse_user, service};
+use super::super::{
+    ApiError, ApiResponse, AppJson, AppPath, ensure_workspace_admin, parse_user, service,
+};
 use crate::auth::Claims;
 use crate::state::AppState;
 
@@ -77,7 +79,7 @@ fn default_true() -> bool {
     request_body = CreateAuthConfig,
     responses(
         (status = 201, description = "Auth config created — `data` is the connector view", body = McpEnvelope),
-        (status = 403, description = "Admin privileges required", body = McpEnvelope),
+        (status = 403, description = "Workspace admin required", body = McpEnvelope),
     ),
 )]
 pub async fn create_auth_config(
@@ -85,7 +87,7 @@ pub async fn create_auth_config(
     claims: Claims,
     AppJson(body): AppJson<CreateAuthConfig>,
 ) -> Result<ApiResponse, ApiError> {
-    ensure_admin(&claims)?;
+    ensure_workspace_admin(&state, &claims).await?;
     let view = service::catalog::create_composio(
         &state,
         &service::catalog::ComposioReg {
@@ -113,14 +115,14 @@ pub async fn create_auth_config(
     tag = "mcp",
     responses(
         (status = 200, description = "Registered platform Composio connectors", body = McpEnvelope),
-        (status = 403, description = "Admin privileges required", body = McpEnvelope),
+        (status = 403, description = "Workspace admin required", body = McpEnvelope),
     ),
 )]
 pub async fn list_auth_configs(
     State(state): State<AppState>,
     claims: Claims,
 ) -> Result<ApiResponse, ApiError> {
-    ensure_admin(&claims)?;
+    ensure_workspace_admin(&state, &claims).await?;
     Ok(ApiResponse::ok(
         service::catalog::list_composio(&state).await?,
         "Auth configs retrieved successfully",
@@ -143,7 +145,7 @@ pub struct UpdateAuthConfig {
     request_body = UpdateAuthConfig,
     responses(
         (status = 200, description = "Auth config updated", body = McpEnvelope),
-        (status = 403, description = "Admin privileges required", body = McpEnvelope),
+        (status = 403, description = "Workspace admin required", body = McpEnvelope),
         (status = 404, description = "No such connector", body = McpEnvelope),
     ),
 )]
@@ -153,7 +155,7 @@ pub async fn update_auth_config(
     AppPath(connector_id): AppPath<Uuid>,
     AppJson(body): AppJson<UpdateAuthConfig>,
 ) -> Result<ApiResponse, ApiError> {
-    ensure_admin(&claims)?;
+    ensure_workspace_admin(&state, &claims).await?;
     let meta = service::catalog::ComposioMetadata {
         display_name: body.display_name,
         logo_url: body.logo_url,
@@ -173,7 +175,7 @@ pub async fn update_auth_config(
     params(("connector_id" = Uuid, Path, description = "Composio connector id")),
     responses(
         (status = 200, description = "Auth config deleted", body = McpEnvelope),
-        (status = 403, description = "Admin privileges required", body = McpEnvelope),
+        (status = 403, description = "Workspace admin required", body = McpEnvelope),
         (status = 404, description = "No such connector", body = McpEnvelope),
     ),
 )]
@@ -182,7 +184,7 @@ pub async fn delete_auth_config(
     claims: Claims,
     AppPath(connector_id): AppPath<Uuid>,
 ) -> Result<ApiResponse, ApiError> {
-    ensure_admin(&claims)?;
+    ensure_workspace_admin(&state, &claims).await?;
     service::catalog::delete_composio(&state, connector_id).await?;
     Ok(ApiResponse::ok(
         serde_json::Value::Null,

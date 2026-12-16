@@ -10,10 +10,13 @@ use serde_json::json;
 use serial_test::serial;
 use uuid::Uuid;
 
-const GATED: [(&str, &str); 3] = [
+const GATED: [(&str, &str); 6] = [
     ("POST", "/api/admin/tiering/run"),
     ("POST", "/api/observability/lakehouse/tier"),
     ("GET", "/api/observability/resources"),
+    ("GET", "/api/settings/composio"),
+    ("GET", "/api/settings/mcp-catalog"),
+    ("GET", "/api/mcp/auth-configs"),
 ];
 
 async fn seed_user(server: &common::TestServer, username: &str, role: &str) -> Uuid {
@@ -143,6 +146,43 @@ async fn context_tiers_are_written_by_workspace_admins_only() {
         admin != 403 && admin != 401,
         "an admin passes the gate, got {admin}"
     );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn model_registry_is_written_by_workspace_admins_only() {
+    let server = common::TestServer::start().await;
+    let admin_id = seed_user(&server, "ws-admin", "admin").await;
+    let member_id = seed_user(&server, "ws-member", "member").await;
+    let url = server.url("/api/model-registry");
+    let body = json!({"provider": "openai", "tier": 1, "model": "gpt-4o"});
+    let put = |id: Uuid, name: &str| {
+        server
+            .client
+            .put(&url)
+            .bearer_auth(token(id, name, false))
+            .json(&body)
+    };
+
+    let member = put(member_id, "ws-member").send().await.unwrap().status();
+    assert_eq!(member, 403, "a member is refused");
+    let admin = put(admin_id, "ws-admin").send().await.unwrap().status();
+    assert!(
+        admin != 403 && admin != 401,
+        "an admin passes the gate, got {admin}"
+    );
+
+    let read = server
+        .client
+        .get(&url)
+        .bearer_auth(token(member_id, "ws-member", false))
+        .send()
+        .await
+        .unwrap()
+        .status();
+    assert_eq!(read, 200, "the read stays open to members");
 
     server.cleanup().await;
 }

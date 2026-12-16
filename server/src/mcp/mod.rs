@@ -525,9 +525,12 @@ where
     }
 }
 
-/// Require a superuser for platform-wide mutations (registering composio connectors).
-pub(crate) fn ensure_admin(claims: &Claims) -> Result<(), ApiError> {
-    if claims.is_superuser {
+/// Require a workspace admin for platform-wide configuration (Composio connectors).
+pub(crate) async fn ensure_workspace_admin(
+    state: &AppState,
+    claims: &Claims,
+) -> Result<(), ApiError> {
+    if crate::auth::rbac::is_workspace_admin(state, claims).await {
         Ok(())
     } else {
         Err(ApiError(McpError::Forbidden(

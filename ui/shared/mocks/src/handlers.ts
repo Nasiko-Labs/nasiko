@@ -2341,7 +2341,10 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       )
       return HttpResponse.json({ ...settingsRow, ...SETTINGS_RUNNING })
     }),
-    ...composioHandlers({ loggedIn: () => loggedIn, superuser: () => sessionUser().is_superuser }),
+    ...composioHandlers({
+      loggedIn: () => loggedIn,
+      workspaceAdmin: () => managesUsers(sessionUser()),
+    }),
   ],
 }
 

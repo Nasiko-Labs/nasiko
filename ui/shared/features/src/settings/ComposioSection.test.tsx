@@ -9,7 +9,9 @@ import { copy } from './copy'
 import { sameSet } from './logic'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
+afterEach(() =>
+  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
+)
 
 const T = { timeout: 12000 }
 const c = copy.composio
@@ -107,7 +109,14 @@ describe('Settings: MCP toolkits (`?section=mcp`)', () => {
     bodies.stop()
   })
 
-  it('is not offered to anyone but a superuser', async () => {
+  it('is offered to a workspace admin who is not a superuser', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/settings?section=mcp')
+    expect(await keyField()).toHaveValue('')
+    expect(screen.getByText(c.key.status.none)).toBeInTheDocument()
+  })
+
+  it('is not offered to a member', async () => {
     configureMocks({ superuser: false })
     const { router } = renderApp('/settings?section=mcp')
     await waitFor(() => expect(router.state.location.pathname).toBe('/settings/secrets'), T)

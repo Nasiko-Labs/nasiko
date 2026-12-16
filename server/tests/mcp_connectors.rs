@@ -353,8 +353,8 @@ async fn list_and_delete_auth_configs() {
     .unwrap();
     assert_eq!(res.status(), 403, "listing auth-configs must require admin");
 
-    // Admin can list.
-    let res = common::as_superuser(
+    // A workspace admin (`role = 'admin'`, no superuser flag) can list.
+    let res = common::as_member(
         server.client.get(server.url("/api/mcp/auth-configs")),
         uid,
         "admin",

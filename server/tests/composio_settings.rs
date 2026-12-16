@@ -85,14 +85,21 @@ async fn catalog_names(server: &common::TestServer, user: &str) -> Vec<String> {
 
 #[tokio::test]
 #[serial]
-async fn only_a_superuser_can_read_or_change_it() {
+async fn only_a_workspace_admin_can_read_or_change_it() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
+    let member: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (username, email, is_superuser) VALUES ('m', 'm@test.local', false) RETURNING id",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    let member = member.to_string();
 
     let read = common::as_member(
         server.client.get(server.url("/api/settings/composio")),
-        &admin,
-        "admin",
+        &member,
+        "m",
     )
     .send()
     .await
@@ -101,14 +108,25 @@ async fn only_a_superuser_can_read_or_change_it() {
 
     let write = common::as_member(
         server.client.put(server.url("/api/settings/composio")),
-        &admin,
-        "admin",
+        &member,
+        "m",
     )
     .json(&json!({"clear_api_key": true}))
     .send()
     .await
     .unwrap();
     assert_eq!(write.status(), 403);
+
+    // `role = 'admin'` without the superuser flag passes.
+    let read = common::as_member(
+        server.client.get(server.url("/api/settings/composio")),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(read.status(), 200);
 
     server.cleanup().await;
 }

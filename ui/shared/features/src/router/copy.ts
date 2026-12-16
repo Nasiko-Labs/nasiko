@@ -262,7 +262,7 @@ export const copy = {
   priceUnit: { audio_minute: 'audio min', '1m_characters': '1M chars' } as Record<string, string>,
   noModels: 'No models listed yet',
   registryTitle: 'Models used when a config picks by difficulty',
-  registryWayOut: 'Superusers change these with nasiko model-registry set.',
+  registryWayOut: 'Workspace admins change these with nasiko model-registry set.',
   registryEmpty: 'None set',
   tierLabels: ['Hard requests', 'Everyday requests', 'Quick requests'] as const,
   catalogFailed: 'Couldn’t load the model list',

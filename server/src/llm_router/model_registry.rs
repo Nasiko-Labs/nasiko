@@ -19,16 +19,19 @@ use serde_json::json;
 use utoipa::ToSchema;
 
 use crate::auth::Claims;
-use crate::auth::rbac::require_superuser;
+use crate::auth::rbac::require_workspace_admin;
 use crate::llm_router::chat_models;
 use crate::mcp::ApiResponse;
 use crate::state::AppState;
 
-pub fn router() -> Router<AppState> {
-    // Mutations are superuser-only (platform-wide config), matching settings::router().
+pub fn router(state: &AppState) -> Router<AppState> {
+    // Mutations are workspace-admin only (platform-wide config).
     let write = Router::new()
         .route("/model-registry", axum::routing::put(upsert_mapping))
-        .layer(middleware::from_fn(require_superuser));
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            require_workspace_admin,
+        ));
 
     Router::new()
         .route("/model-registry", get(list_mappings))

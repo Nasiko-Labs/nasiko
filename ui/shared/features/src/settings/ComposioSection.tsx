@@ -1,7 +1,7 @@
 /**
  * Settings → Workspace → MCP toolkits (`?section=mcp`): the Composio API key and which toolkits people can connect to.
- * Its own read and Save (`/api/settings/composio`), not part of the workspace form. Superuser-only like the rest of the
- * workspace sections. The key is write-only: the server says whether one is in effect and where it came from, never
+ * Its own read and Save (`/api/settings/composio`), not part of the workspace form. Workspace admins only, like the rest
+ * of the workspace sections. The key is write-only: the server says whether one is in effect and where it came from, never
  * the key.
  */
 import { useId, useMemo, useState } from 'react'
