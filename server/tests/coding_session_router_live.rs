@@ -57,15 +57,9 @@ async fn seed_agent(server: &TestServer, owner_id: Uuid, name: &str) -> Uuid {
 /// Pull the `jti` claim out of a minted token (signature unchecked — we only
 /// need the id the producer records).
 fn jti_of(token: &str) -> String {
-    use jsonwebtoken::{DecodingKey, Validation};
-    let mut v = Validation::new(jsonwebtoken::Algorithm::HS256);
-    v.insecure_disable_signature_validation();
-    v.validate_aud = false;
-    v.validate_exp = false;
-    let data =
-        jsonwebtoken::decode::<serde_json::Value>(token, &DecodingKey::from_secret(b"ignored"), &v)
-            .expect("decode claims");
-    data.claims["jti"].as_str().expect("jti claim").to_owned()
+    let claims = jsonwebtoken::dangerous::insecure_decode_claims::<serde_json::Value>(token)
+        .expect("decode claims");
+    claims["jti"].as_str().expect("jti claim").to_owned()
 }
 
 /// Mint a session token exactly as the coding-agent turn does.

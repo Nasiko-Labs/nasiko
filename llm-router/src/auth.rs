@@ -157,7 +157,8 @@ pub fn verify_agent_token(
     let mut validation = Validation::new(parse_algorithm(&cfg.agent_jwt_algorithm));
     validation.validate_aud = false; // no audience claim in our tokens
 
-    let key = DecodingKey::from_secret(cfg.agent_jwt_secret.as_bytes());
+    let key = DecodingKey::from_secret(cfg.agent_jwt_secret.as_bytes())
+        .map_err(|_| GatewayError::JwtSecretNotConfigured)?;
     let data = decode::<AgentClaims>(token, &key, &validation).map_err(|e| match e.kind() {
         jsonwebtoken::errors::ErrorKind::ExpiredSignature => GatewayError::TokenExpired,
         _ => GatewayError::InvalidToken(e.to_string()),
@@ -242,7 +243,7 @@ pub fn mint_eval_token(
     encode(
         &Header::new(algorithm),
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes())?,
     )
 }
 
@@ -286,7 +287,7 @@ fn mint_with_times(
     encode(
         &Header::new(algorithm),
         &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes())?,
     )
 }
 
@@ -412,7 +413,7 @@ mod tests {
                 iat: now,
                 exp: now + 3600,
             },
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         let err = verify_agent_jwt(Some(&bearer(&token)), &cfg(SECRET)).unwrap_err();

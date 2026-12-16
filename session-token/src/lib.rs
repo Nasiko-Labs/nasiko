@@ -132,12 +132,10 @@ pub fn mint_session_token(
         iat: now,
         exp,
     };
-    let token = encode(
-        &Header::new(algorithm),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| SessionTokenError::Encode(e.to_string()))?;
+    let key = EncodingKey::from_secret(secret.as_bytes())
+        .map_err(|e| SessionTokenError::Encode(e.to_string()))?;
+    let token = encode(&Header::new(algorithm), &claims, &key)
+        .map_err(|e| SessionTokenError::Encode(e.to_string()))?;
     Ok(MintedToken {
         token,
         jti,
@@ -172,7 +170,8 @@ pub fn verify_session_token(
     // `exp` strictly rather than with jsonwebtoken's default 60s leeway.
     validation.leeway = 0;
 
-    let key = DecodingKey::from_secret(secret.as_bytes());
+    let key = DecodingKey::from_secret(secret.as_bytes())
+        .map_err(|_| SessionTokenError::SecretNotConfigured)?;
     let data = decode::<SessionClaims>(raw, &key, &validation).map_err(|e| match e.kind() {
         // A token that carries our audience but has lapsed: reject it.
         jsonwebtoken::errors::ErrorKind::ExpiredSignature => SessionTokenError::Expired,
@@ -282,7 +281,7 @@ mod tests {
         let token = encode(
             &Header::new(Algorithm::HS256),
             &claims,
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         let err = verify_session_token(&token, SECRET, Algorithm::HS256).unwrap_err();
@@ -322,7 +321,7 @@ mod tests {
                 iat: now,
                 exp: now + 300,
             },
-            &EncodingKey::from_secret(SECRET.as_bytes()),
+            &EncodingKey::from_secret(SECRET.as_bytes()).unwrap(),
         )
         .unwrap();
         let err = verify_session_token(&token, SECRET, Algorithm::HS256).unwrap_err();

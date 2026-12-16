@@ -114,7 +114,10 @@ redis = { version = "0.27", features = ["tokio-comp", "aio", "tokio-rustls-comp"
 rust_decimal = { version = "1.36", features = ["serde", "db-postgres"] }
 
 # ─── Auth ───────────────────────────────────────────────────────────────────
-jsonwebtoken = "9"
+# `rust_crypto`, not `aws_lc_rs`: from 10.0 the crate needs a crypto backend, and the pure-Rust one
+# builds for every target the CLIs and servers ship (musl, Windows) with no C toolchain; aws-lc-rs is
+# only in the server's tree (via object_store) and would be new C code in `nasiko-ee` and the registry.
+jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
 bcrypt = "0.15"
 
 # ─── HTTP client ────────────────────────────────────────────────────────────
@@ -183,7 +186,7 @@ aws-config = "1"
 
 # ─── Crypto ─────────────────────────────────────────────────────────────────
 sha2 = "0.10"
-# Already resolved transitively via jsonwebtoken; a direct dep for Ed25519
+# Already resolved transitively via rustls; a direct dep for Ed25519
 # keygen (ring::signature::Ed25519KeyPair).
 ring = "0.17"
 # ECDSA P-256 verification of mobile HITL decisions signed in a phone's secure

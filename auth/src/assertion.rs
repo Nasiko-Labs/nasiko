@@ -423,7 +423,7 @@ mod tests {
         let t = encode(
             &Header::default(),
             &claims(60),
-            &EncodingKey::from_secret(b"s"),
+            &EncodingKey::from_secret(b"s").unwrap(),
         )
         .unwrap();
         assert!(verify_as(&t, "k1", ASSERTION_TOKEN_TYPE).is_err());

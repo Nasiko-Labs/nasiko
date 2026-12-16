@@ -21,6 +21,18 @@ const TOKEN_TYPE_DELEGATED: &str = "delegated";
 /// cookie), see `oss/server/src/auth/middleware.rs`.
 const TOKEN_TYPE_DEVICE: &str = "device";
 
+/// The HMAC key that signs tokens with `secret`. An empty secret is refused
+/// (jsonwebtoken 12) rather than signing with no key at all.
+fn signing_key(secret: &str) -> Result<EncodingKey, AuthError> {
+    EncodingKey::from_secret(secret.as_bytes()).map_err(|e| AuthError::InvalidToken(e.to_string()))
+}
+
+/// The HMAC key that verifies tokens signed with `secret`; empty is refused, as
+/// in [`signing_key`], so no token verifies against a missing secret.
+fn verifying_key(secret: &str) -> Result<DecodingKey, AuthError> {
+    DecodingKey::from_secret(secret.as_bytes()).map_err(|e| AuthError::InvalidToken(e.to_string()))
+}
+
 fn default_user_token_type() -> String {
     TOKEN_TYPE_USER.to_owned()
 }
@@ -131,12 +143,8 @@ fn encode_jwt_inner(
         dev: device_id,
         auth_time,
     };
-    encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| AuthError::InvalidToken(e.to_string()))
+    encode(&Header::default(), &claims, &signing_key(secret)?)
+        .map_err(|e| AuthError::InvalidToken(e.to_string()))
 }
 
 pub fn decode_jwt(secret: &str, token: &str) -> Result<Identity, AuthError> {
@@ -168,15 +176,13 @@ fn decode_session_claims(secret: &str, token: &str) -> Result<JwtClaims, AuthErr
     validation.validate_exp = true;
     validation.leeway = 0; // treat exp literally — no clock-skew tolerance
 
-    let data = decode::<JwtClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|e| match e.kind() {
-        jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
-        _ => AuthError::InvalidToken(e.to_string()),
-    })?;
+    let data =
+        decode::<JwtClaims>(token, &verifying_key(secret)?, &validation).map_err(|e| {
+            match e.kind() {
+                jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
+                _ => AuthError::InvalidToken(e.to_string()),
+            }
+        })?;
 
     let c = data.claims;
     if c.token_type == TOKEN_TYPE_AGENT {
@@ -256,12 +262,8 @@ pub fn encode_delegated_jwt(
         is_superuser: identity.is_superuser,
         token_type: TOKEN_TYPE_DELEGATED.to_owned(),
     };
-    let token = encode(
-        &Header::default(),
-        &claims,
-        &EncodingKey::from_secret(secret.as_bytes()),
-    )
-    .map_err(|e| AuthError::InvalidToken(e.to_string()))?;
+    let token = encode(&Header::default(), &claims, &signing_key(secret)?)
+        .map_err(|e| AuthError::InvalidToken(e.to_string()))?;
     Ok((token, jti))
 }
 
@@ -278,18 +280,15 @@ pub fn decode_delegated_jwt(
     validation.validate_exp = true;
     validation.leeway = 0;
     validation.set_audience(&[expected_aud]);
-    let data = decode::<DelegatedClaims>(
-        token,
-        &DecodingKey::from_secret(secret.as_bytes()),
-        &validation,
-    )
-    .map_err(|e| match e.kind() {
-        jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
-        jsonwebtoken::errors::ErrorKind::InvalidAudience => {
-            AuthError::InvalidToken("delegated token audience mismatch".into())
-        }
-        _ => AuthError::InvalidToken(e.to_string()),
-    })?;
+    let data = decode::<DelegatedClaims>(token, &verifying_key(secret)?, &validation).map_err(
+        |e| match e.kind() {
+            jsonwebtoken::errors::ErrorKind::ExpiredSignature => AuthError::Expired,
+            jsonwebtoken::errors::ErrorKind::InvalidAudience => {
+                AuthError::InvalidToken("delegated token audience mismatch".into())
+            }
+            _ => AuthError::InvalidToken(e.to_string()),
+        },
+    )?;
     let c = data.claims;
     if c.token_type != TOKEN_TYPE_DELEGATED {
         return Err(AuthError::InvalidToken("not a delegated token".into()));

@@ -117,7 +117,7 @@ fn jwt_expired_token_returns_expired_error() {
     let token = jwt_encode(
         &Header::default(),
         &claims,
-        &EncodingKey::from_secret(b"secret"),
+        &EncodingKey::from_secret(b"secret").unwrap(),
     )
     .unwrap();
     let result = decode_jwt("secret", &token);
