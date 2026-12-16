@@ -142,7 +142,7 @@ async fn a_trusted_servers_hints_class_its_tools_and_an_override_wins() {
 
 #[tokio::test]
 #[serial]
-async fn only_a_superuser_sets_trust_or_a_class() {
+async fn only_a_workspace_admin_sets_trust_or_a_class() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
     let cid = connector_with_tools(&server).await;
@@ -171,6 +171,41 @@ async fn only_a_superuser_sets_trust_or_a_class() {
     .await
     .unwrap();
     assert_eq!(refused.status(), 403);
+
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1::uuid")
+        .bind(&member)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let trusted = common::as_member(
+        server
+            .client
+            .put(server.url(&format!("/api/mcp/connectors/{cid}/hints-trust"))),
+        &member,
+        "bob",
+    )
+    .json(&json!({"trusted": true}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(trusted.status(), 200, "a workspace admin sets trust");
+    let class = common::as_member(
+        server
+            .client
+            .put(server.url(&format!("/api/mcp/connectors/{cid}/tools/nope/class"))),
+        &member,
+        "bob",
+    )
+    .json(&json!({"class": "read"}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        class.status(),
+        404,
+        "a workspace admin passes the class gate"
+    );
+
     let unknown_connector = put(
         &server,
         &format!("/api/mcp/connectors/{}/hints-trust", Uuid::new_v4()),

@@ -1216,21 +1216,20 @@ fn coded_error(status: StatusCode, code: &str, message: &str) -> Response {
 /// The `max_session_mode` an update asks for, validated, or the response that refuses it. `None`
 /// (field absent) leaves the stored value alone; `Some(None)` (`null`) clears the cap.
 ///
-/// Only a superuser may change the cap, even to the value already stored, and only a superuser may
-/// clear it: it limits what the agent's own owner can do, so a cap the owner could lift would not
-/// be one.
+/// Only a workspace admin may change the cap, even to the value already stored, or clear it: it
+/// limits what the agent's owner can do, so a member who owns the agent cannot lift it.
 fn requested_session_cap(
-    claims: &Claims,
+    may_set_cap: bool,
     raw: Option<Option<&str>>,
 ) -> Result<Option<Option<&'static str>>, Response> {
     let Some(raw) = raw else {
         return Ok(None);
     };
-    if !claims.is_superuser {
+    if !may_set_cap {
         return Err(coded_error(
             StatusCode::FORBIDDEN,
             "forbidden",
-            "only a superuser can set an agent's session mode cap",
+            "only a workspace admin can set an agent's session mode cap",
         ));
     }
     let Some(raw) = raw else {
@@ -1329,7 +1328,9 @@ pub(crate) async fn update(
     };
 
     let requested_cap = body.max_session_mode.as_ref().map(Option::as_deref);
-    let (cap_given, max_session_mode) = match requested_session_cap(&claims, requested_cap) {
+    let may_set_cap =
+        requested_cap.is_some() && crate::auth::rbac::is_workspace_admin(&state, &claims).await;
+    let (cap_given, max_session_mode) = match requested_session_cap(may_set_cap, requested_cap) {
         Ok(cap) => (cap.is_some(), cap.flatten()),
         Err(refusal) => return refusal,
     };

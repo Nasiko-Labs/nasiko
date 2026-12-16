@@ -9,7 +9,9 @@ import { renderApp } from '@nasiko/testing/renderApp'
 import { copy, STANCE } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
+afterEach(() =>
+  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
+)
 
 const T = { timeout: 8000 }
 const idOf = (name: string) => mcpMockState().connectors.find((c) => c.name === name)!.id
@@ -171,6 +173,23 @@ describe('MCP server page (plans/feat-mcp.md §5)', () => {
     ).toBeGreaterThan(0)
     const header = screen.getByRole('heading', { level: 1 }).closest('header') ?? document.body
     expect(within(header as HTMLElement).getAllByText(copy.publicChip).length).toBeGreaterThan(0)
+  })
+
+  it('lets a workspace admin who is not a superuser make their own server public', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp(`/mcp/${idOf('docs-search')}?tab=access`)
+    await userEvent.click(await screen.findByLabelText(copy.publicToggle, {}, T))
+    await waitFor(() =>
+      expect(mcpMockState().connectors.find((c) => c.name === 'docs-search')!.public).toBe(true),
+    )
+  })
+
+  it('refuses a member who owns the server, and says why', async () => {
+    configureMocks({ superuser: false })
+    renderApp(`/mcp/${idOf('docs-search')}?tab=access`)
+    await userEvent.click(await screen.findByLabelText(copy.publicToggle, {}, T))
+    expect(await screen.findByText(/only an administrator/, {}, T)).toBeInTheDocument()
+    expect(mcpMockState().connectors.find((c) => c.name === 'docs-search')!.public).toBe(false)
   })
 
   it('says in the header when the server is on the private network', async () => {

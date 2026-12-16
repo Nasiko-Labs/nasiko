@@ -868,8 +868,8 @@ ask (one that is not Claude Code, Codex or OpenCode) therefore runs only in a se
 
 **The cap.** An administrator can limit the highest mode a session on an agent may use:
 `PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"`, or `null` to
-clear it (superusers only, both to set and to clear: a cap the agent's owner could lift would not be
-one; an update that leaves the field out keeps it). With no cap, `auto` is off by default
+clear it (workspace admins only, a superuser or `role = 'admin'`, both to set and to clear: a member who owns
+the agent cannot lift it; an update that leaves the field out keeps it). With no cap, `auto` is off by default
 (TECH-2026-019 §3): a session can be picked into at most `auto_edit`, and no higher than its agent's
 own configuration already allows, so `ask` while the agent's HITL flag is on. A harness agent is its
 user's own and so is its HITL flag, which is why the flag alone does not decide: only a superuser's

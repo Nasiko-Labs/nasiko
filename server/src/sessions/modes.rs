@@ -10,7 +10,7 @@
 //! - a pick is held to the agent's ceiling: an administrator's cap, or with none
 //!   [`DEFAULT_PICK_CEILING`] and what the agent's own configuration already allows
 //!   ([`legacy_level`]), whichever is lower. A harness agent is its user's own, and so is its HITL
-//!   flag, so the flag alone cannot keep `auto` off; only a superuser's cap can let it in. An agent
+//!   flag, so the flag alone cannot keep `auto` off; only a workspace admin's cap can let it in. An agent
 //!   that makes a person approve every tool call stays at `ask` until an administrator raises its
 //!   cap;
 //! - a session that never picked a mode (every session opened from the web chat or over A2A, which

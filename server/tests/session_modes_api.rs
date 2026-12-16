@@ -313,7 +313,7 @@ async fn allowing_auto_does_not_put_a_session_that_never_picked_into_it() {
 
 #[tokio::test]
 #[serial]
-async fn the_cap_is_validated_and_only_a_superuser_may_set_it() {
+async fn the_cap_is_validated_and_a_member_may_not_set_it() {
     let (server, admin) = server_with_admin().await;
     let bob = create_member(&server, &admin).await;
     let agent = harness_agent_id(&server, "opencode").await;
@@ -486,6 +486,51 @@ async fn auto_is_off_by_default_on_an_agent_that_asks_a_person() {
         held["effective"], "ask",
         "a stored auto is held to the default"
     );
+    server.cleanup().await;
+}
+
+/// The cap binds the agent's owner: a member who owns the agent cannot set it; a workspace admin can.
+#[tokio::test]
+#[serial]
+async fn a_workspace_admin_sets_the_cap_on_their_own_agent_and_a_member_owner_cannot() {
+    let (server, admin) = server_with_admin().await;
+    let bob = create_member(&server, &admin).await;
+    let bob_id: Uuid = bob.parse().unwrap();
+    let harness = nasiko_server::sessions::HarnessCatalog::new(server.db.clone())
+        .get("opencode")
+        .await
+        .unwrap()
+        .expect("the catalog lists opencode");
+    let agent = nasiko_server::sessions::own_agent::ensure(
+        &server.db,
+        bob_id,
+        &harness,
+        &server.state.config.harness_image_prefix,
+    )
+    .await
+    .unwrap();
+    let url = server.url(&format!("/api/agents/{agent}"));
+    let put_cap = || {
+        common::as_member(server.client.put(&url), &bob, "bob")
+            .json(&json!({ "max_session_mode": "auto" }))
+            .send()
+    };
+
+    assert_eq!(put_cap().await.unwrap().status(), 403, "a member owner");
+
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(bob_id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(put_cap().await.unwrap().status(), 200, "a workspace admin");
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT max_session_mode FROM agents WHERE id = $1")
+            .bind(agent)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(stored.as_deref(), Some("auto"));
     server.cleanup().await;
 }
 

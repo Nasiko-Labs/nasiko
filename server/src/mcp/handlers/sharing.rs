@@ -77,7 +77,7 @@ pub async fn grant_public(
     let view = service::connectors::share(
         &state,
         caller,
-        claims.is_superuser,
+        super::super::share_rights(&state, &claims).await,
         id,
         service::connectors::ShareTarget::Public,
     )
@@ -144,7 +144,7 @@ pub async fn grant_user(
     let view = service::connectors::share(
         &state,
         caller,
-        claims.is_superuser,
+        service::connectors::ShareRights::all(claims.is_superuser),
         id,
         service::connectors::ShareTarget::User(user_id),
     )

@@ -285,6 +285,73 @@ async fn owner_cannot_change_what_an_admin_made_public() {
 
 #[tokio::test]
 #[serial]
+async fn a_workspace_admin_publishes_and_edits_only_their_own_connector() {
+    let server = common::TestServer::start().await;
+    let admin = init_admin(&server).await;
+    let (ws_admin, ws_admin_uuid) = create_user(&server, &admin, "ws-admin").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(ws_admin_uuid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let (member, member_uuid) = create_user(&server, &admin, "ws-member").await;
+    let own = seed_connector(&server, ws_admin_uuid, "admins-own").await;
+    let theirs = seed_connector(&server, member_uuid, "members-own").await;
+    let public = |cid: Uuid| server.url(&format!("/api/mcp/connectors/{cid}/grants/public"));
+    let as_admin = |req| common::as_member(req, &ws_admin, "ws-admin");
+
+    let res = as_admin(server.client.post(public(own)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        201,
+        "an admin makes their own connector public"
+    );
+
+    let res = as_admin(
+        server
+            .client
+            .patch(server.url(&format!("/api/mcp/connectors/{own}")))
+            .json(&json!({"description": "edited while public"})),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(
+        res.status(),
+        200,
+        "an admin edits their own public connector"
+    );
+
+    let res = as_admin(server.client.delete(public(own)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200, "an admin makes it private again");
+
+    let res = as_admin(server.client.post(public(theirs)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        403,
+        "an admin does not publish someone else's"
+    );
+
+    let res = common::as_member(server.client.post(public(theirs)), &member, "ws-member")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 403, "a member does not publish their own");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
 async fn revoke_deletes_grantee_connection() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;

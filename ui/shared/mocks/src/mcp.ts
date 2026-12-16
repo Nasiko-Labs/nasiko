@@ -109,6 +109,8 @@ export interface McpCtx {
   loggedIn(): boolean
   /** The signed-in user (id, superuser flag). */
   me(): { id: string; is_superuser: boolean }
+  /** A superuser or `role = 'admin'`: may make their own connector public. */
+  workspaceAdmin(): boolean
   users(): HUser[]
   agents(): AgentsState
   now(): number
@@ -808,7 +810,8 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
       }),
     ),
 
-    // Sharing (`handlers/sharing.rs`): owner or superuser.
+    // Sharing (`handlers/sharing.rs`): owner or superuser; making one public, a workspace admin too
+    // (`create_share_grant`).
     http.get(`${P}/connectors/:id/grants`, ({ params }) =>
       run(() => {
         const c = owned(String(params.id))
@@ -840,6 +843,8 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
     ),
     http.post(`${P}/connectors/:id/grants/public`, ({ params }) =>
       run(() => {
+        if (!ctx.workspaceAdmin())
+          throw forbidden('only an administrator can make a connector public')
         const c = owned(String(params.id))
         const wasNew = !c.public
         c.public = true

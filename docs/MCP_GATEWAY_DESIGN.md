@@ -675,7 +675,7 @@ A table of well-known remote MCP servers is compiled into the product (`mcp-gate
 Atlassian, Stripe, Supabase, Neon, Tavily, Anakin, GitHub, Firecrawl, DeepWiki, Context7, Exa). At boot the server registers each
 one it has not seen, owned by the first superuser and shared publicly (`server/src/builtin_mcp.rs`), so every user sees it and connects with
 their own sign-in or API key; none carries a credential. Each built-in's connector is recorded in `mcp_builtin_connectors` with the
-superuser's on/off switch (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`); only that row makes a connector a built-in,
+workspace admin's on/off switch (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`); only that row makes a connector a built-in,
 so a connector a superuser made themselves under the same name is never shared, hidden or rewritten (switching the built-in on is then
 `409 name_taken`). Boot keeps the switch: an "off" survives a restart, and an "on" built-in whose public grant is missing is shared again.
 A switched-off built-in is out of reach of every user and agent, whatever grant they hold; users' connections and agents' permissions are
@@ -846,9 +846,9 @@ are held to it here (`mcp-gateway/src/tool_class.rs`). Each tool has a class, `r
 `openWorldHint: true` or missing marks the tool `external` (a network badge). The hints are the tool's
 `annotations` from `tools/list`, kept on its `mcp_connector_tools` row by every catalog sync (and by
 the post-build sync of an uploaded server); a tool with no catalog row is `destructive`. Trust is
-`mcp_connectors.hints_trusted`, separate from the SSRF exemption, set by a superuser with
+`mcp_connectors.hints_trusted`, separate from the SSRF exemption, set by a workspace admin with
 `PUT /api/mcp/connectors/{id}/hints-trust {trusted}`; the override is
-`mcp_connector_tools.class_override`, set by a superuser with
+`mcp_connector_tools.class_override`, set by a workspace admin with
 `PUT /api/mcp/connectors/{id}/tools/{tool}/class {class | null}` (migration `0129_mcp_tool_class.sql`).
 
 A call made with a harness session's sandbox token (the ACP MCP header, the same on every turn of the
@@ -931,7 +931,7 @@ All settings are environment variables read by the single `Config` struct (`conf
 
 | Env var | Purpose | Default when unset |
 |---|---|---|
-| `COMPOSIO_API_KEY` | Enables Composio integration. A key saved by a superuser through `PUT /api/settings/composio` overrides it (clearing that key falls back to this one) | Composio features cleanly disabled, custom MCP servers unaffected |
+| `COMPOSIO_API_KEY` | Enables Composio integration. A key saved by a workspace admin through `PUT /api/settings/composio` overrides it (clearing that key falls back to this one) | Composio features cleanly disabled, custom MCP servers unaffected |
 | `BUILTIN_MCP_CATALOG` | Register and share the built-in remote MCP servers at boot (section 9.4a) | `true` |
 | `COMPOSIO_BASE_URL` | Composio API endpoint | `https://backend.composio.dev` |
 | `COMPOSIO_WEBHOOK_SECRET` | HMAC verification for the expiry webhook | Webhook processing disabled |
@@ -969,7 +969,7 @@ owner or a superuser via `DELETE`.
 
 **Management surface (session-JWT identity, access-controlled):**
 
-Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with whether each is on, its tool count and the agents using it; `PUT /api/settings/mcp-catalog/{slug}` with `{"enabled": bool}` switches one on or off.
+Workspace admins only: `GET /api/settings/mcp-catalog` lists the built-in servers with whether each is on, its tool count and the agents using it; `PUT /api/settings/mcp-catalog/{slug}` with `{"enabled": bool}` switches one on or off.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
@@ -991,7 +991,7 @@ Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with 
 | GET | `/api/mcp/connectors/uploads/{upload_id}` | One upload's durable status (survives the connector's deletion on a failed build) |
 | GET / PATCH / DELETE | `/api/mcp/connectors/{id}` | Read / update / delete an owned connector |
 | GET | `/api/mcp/connectors/{id}/grants` | List an owned connector's grants |
-| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with everyone (admin only: `403` for anyone else) / unshare (owner or admin) |
+| POST / DELETE | `/api/mcp/connectors/{id}/grants/public` | Share with everyone (a superuser, or a workspace admin on a connector they own: `403` for anyone else) / unshare (owner or superuser) |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/users/{user_id}` | Share with / unshare from one user |
 | POST / DELETE | `/api/mcp/connectors/{id}/grants/agents/{agent_id}` | Share with / unshare from one agent |
 | GET | `/api/mcp/share-targets` | Search users to share a connector with (`?q=`) |
@@ -1014,7 +1014,7 @@ Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with 
 | DELETE | `/api/mcp/agents/{agent_id}/permissions` | Reset an agent's overrides back to full default-allow |
 | POST | `/api/mcp/webhooks/composio` | Public, HMAC-verified — Composio token-expiry events |
 | GET | `/oauth/callback` | Public browser redirect target for Composio OAuth completion (root path, not under `/api`) |
-| GET / PUT | `/api/settings/composio` | The Composio API key (write-only; overrides `COMPOSIO_API_KEY`) and which toolkits are offered (superuser) |
+| GET / PUT | `/api/settings/composio` | The Composio API key (write-only; overrides `COMPOSIO_API_KEY`) and which toolkits are offered (workspace admin) |
 
 Public paths (both OAuth callbacks and the Composio webhook) authenticate via signed state or HMAC rather than a session JWT.
 

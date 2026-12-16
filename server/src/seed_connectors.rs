@@ -146,7 +146,7 @@ async fn seed_one(state: &AppState, owner_id: Uuid, spec: SeedConnectorSpec) {
     match connectors::share_connector(
         &state.mcp,
         owner_id,
-        true,
+        connectors::ShareRights::all(true),
         connector_id,
         ShareTarget::Public,
     )

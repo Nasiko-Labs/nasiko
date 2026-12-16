@@ -670,6 +670,25 @@ pub struct UpdateConnectorInput {
     pub oauth_send_resource: Option<Option<bool>>,
 }
 
+/// What a caller may do with connectors beyond owning them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShareRights {
+    /// Act on a connector someone else owns.
+    pub bypass_ownership: bool,
+    /// Share a connector with everyone, and edit the reviewed fields of a public one it owns.
+    pub may_publish: bool,
+}
+
+impl ShareRights {
+    /// Both rights, or neither.
+    pub const fn all(granted: bool) -> Self {
+        Self {
+            bypass_ownership: granted,
+            may_publish: granted,
+        }
+    }
+}
+
 /// Update an owned custom connector (owner or admin). Avoids the destructive
 /// delete+recreate that would CASCADE away every connected user's credentials.
 /// A new URL is classified again, so moving a connector onto (or keeping it on) a
@@ -677,7 +696,7 @@ pub struct UpdateConnectorInput {
 pub async fn update_connector(
     state: &McpState,
     caller: Uuid,
-    is_admin: bool,
+    rights: ShareRights,
     id: Uuid,
     input: UpdateConnectorInput,
     access: PrivateNetworkAccess,
@@ -690,7 +709,8 @@ pub async fn update_connector(
             "only custom MCP connectors can be updated here".into(),
         ));
     }
-    if !is_admin && connector.owner_id != Some(caller) {
+    let owner = connector.owner_id == Some(caller);
+    if !rights.bypass_ownership && !owner {
         return Err(McpError::Forbidden(
             "this connector does not belong to you".into(),
         ));
@@ -698,7 +718,7 @@ pub async fn update_connector(
     // An admin approved a public connector's server and card text for every
     // user. The owner may not swap them afterwards: an admin can, or the owner
     // can stop sharing it publicly first.
-    if !is_admin
+    if !(rights.bypass_ownership || (rights.may_publish && owner))
         && changes_reviewed_fields(&connector, &input)
         && repo::is_public_connector(&state.db, id).await?
     {
@@ -1233,16 +1253,17 @@ async fn reachable_shareable(
 pub async fn create_share_grant(
     state: &McpState,
     caller: Uuid,
-    is_admin: bool,
+    rights: ShareRights,
     connector_id: Uuid,
     grant_type: &str,
     grantee_id: &str,
 ) -> Result<Value> {
+    let is_admin = rights.bypass_ownership;
     // Making a connector public lists it, with its owner's name, logo and
     // description, for every user of the deployment; on a shared plane that is
     // a way to put text in front of strangers and their models. Only an admin
     // may do it; owners still share with named users and agents.
-    if grant_type == GrantType::Public.as_str() && !is_admin {
+    if grant_type == GrantType::Public.as_str() && !rights.may_publish {
         return Err(McpError::Forbidden(
             "only an administrator can make a connector public".into(),
         ));
@@ -1360,20 +1381,13 @@ async fn resolve_target(
 pub async fn share_connector(
     state: &McpState,
     caller: Uuid,
-    is_admin: bool,
+    rights: ShareRights,
     connector_id: Uuid,
     target: ShareTarget,
 ) -> Result<Value> {
     let (grant_type, grantee_id, grantee_user) = resolve_target(state, target).await?;
-    let view = create_share_grant(
-        state,
-        caller,
-        is_admin,
-        connector_id,
-        grant_type,
-        &grantee_id,
-    )
-    .await?;
+    let view =
+        create_share_grant(state, caller, rights, connector_id, grant_type, &grantee_id).await?;
     if let Some(uid) = grantee_user {
         crate::session::invalidate_session_cache(state, uid).await;
     }
