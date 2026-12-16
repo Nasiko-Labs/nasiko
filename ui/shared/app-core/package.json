@@ -12,13 +12,13 @@
     "lucide-react": "^1.48.0",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
-    "zod": "^4.6.5",
+    "zod": "^4.6.7",
     "zustand": "5.0.15"
   },
   "devDependencies": {
     "@testing-library/react": "^16.3.3",
     "@testing-library/user-event": "^14.6.7",
     "msw": "^2.15.0",
-    "vitest": "^4.1.11"
+    "vitest": "^4.1.12"
   }
 }

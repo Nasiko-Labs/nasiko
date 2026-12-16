@@ -14,6 +14,10 @@ nodeLinker: hoisted
 # 3.1.0 it pins exactly. Without it pnpm settles both on 3.1.0, a downgrade for the charts.
 overrides:
   d3-scale>d3-format: 3.1.2
+  # Storybook 10 holds @joshwooding/vite-plugin-react-docgen-typescript at ^0.7.0, which asks for glob ^13; glob before
+  # 14.0.6 carries CVE-2026-118773, CVE-2026-137196 and CVE-2026-144291 (NAS-1750). The plugin only calls glob's
+  # sync API to list component files, which 14 keeps. Drop this once Storybook takes a plugin without glob (0.8+).
+  '@joshwooding/vite-plugin-react-docgen-typescript>glob': ^14.0.9
 
 # A dependency's install script runs only if it is decided here (pnpm 12 refuses an install with an undecided one).
 #   esbuild              only re-checks its native binary, which its platform package already provides
