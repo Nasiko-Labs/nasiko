@@ -745,7 +745,7 @@ where
                     .and_then(telemetry::remote_context_from_traceparent)
                 {
                     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-                    span.set_parent(cx);
+                    let _ = span.set_parent(cx);
                 }
                 span
             },

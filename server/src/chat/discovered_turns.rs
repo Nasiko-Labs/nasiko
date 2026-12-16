@@ -129,7 +129,8 @@ mod tests {
 
         let provider = opentelemetry_sdk::trace::SdkTracerProvider::builder().build();
         let subscriber = tracing_subscriber::registry().with(
-            tracing_opentelemetry::OpenTelemetryLayer::new(provider.tracer("test")),
+            tracing_opentelemetry::OpenTelemetryLayer::new(provider.tracer("test"))
+                .with_context_activation(false),
         );
         tracing::subscriber::with_default(subscriber, || {
             let request = tracing::info_span!("request");

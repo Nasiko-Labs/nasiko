@@ -97,7 +97,8 @@ pub fn init_telemetry(config: &TelemetryConfig) {
             .build();
 
         let otel_trace_layer = tracing_opentelemetry::layer()
-            .with_tracer(tracer_provider.tracer(config.service_name.clone()));
+            .with_tracer(tracer_provider.tracer(config.service_name.clone()))
+            .with_context_activation(false);
 
         // ── Metrics provider ──────────────────────────────────────────────
         let metrics_exporter = opentelemetry_otlp::MetricExporter::builder()

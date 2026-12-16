@@ -37,8 +37,9 @@ pub fn init() {
             .build();
 
         opentelemetry::global::set_tracer_provider(tracer_provider.clone());
-        let otel_layer =
-            tracing_opentelemetry::layer().with_tracer(tracer_provider.tracer(service_name));
+        let otel_layer = tracing_opentelemetry::layer()
+            .with_tracer(tracer_provider.tracer(service_name))
+            .with_context_activation(false);
 
         tracing_subscriber::registry()
             .with(env_filter)

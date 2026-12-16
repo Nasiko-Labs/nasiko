@@ -126,7 +126,7 @@ impl InfraAgent {
                 Some(cx) => {
                     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
                     let fallback = cx.clone();
-                    chat_span.set_parent(cx);
+                    let _ = chat_span.set_parent(cx);
                     telemetry::traceparent_for_context(&chat_span.context())
                         .or_else(|| telemetry::traceparent_for_context(&fallback))
                 }
@@ -339,7 +339,7 @@ impl AgentExecutor for InfraAgent {
         );
         if let Some(ref cx) = remote_cx {
             use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-            span.set_parent(cx.clone());
+            let _ = span.set_parent(cx.clone());
         }
         let capture = telemetry::capture_content();
         if capture && !user_text.is_empty() {

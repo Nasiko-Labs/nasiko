@@ -14,7 +14,7 @@
 //! `HITL_LOST_TASK_RETRIES` times first, so the row is lost only after every one of the N+1 POSTs
 //! was answered "task not found".
 //!
-//! The metric tests install a process-wide OTel meter provider backed by a `ManualReader` before
+//! The metric tests install a process-wide OTel meter provider backed by an in-memory exporter before
 //! any server starts, so the real instruments (`nasiko.cp` meter) can be read back. Every test
 //! uses its own agent id, which is also the attribute the metrics are keyed by, so the shared
 //! provider never mixes two tests' data points.
@@ -25,7 +25,7 @@
 mod common;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::Router;
@@ -34,13 +34,8 @@ use axum::extract::State;
 use axum::response::Response;
 use axum::routing::post;
 use opentelemetry::KeyValue;
-use opentelemetry_sdk::Resource;
-use opentelemetry_sdk::error::OTelSdkResult;
-use opentelemetry_sdk::metrics::data::{Histogram, ResourceMetrics, Sum};
-use opentelemetry_sdk::metrics::reader::MetricReader;
-use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, MetricResult, Pipeline, SdkMeterProvider, Temporality,
-};
+use opentelemetry_sdk::metrics::data::{AggregatedMetrics, MetricData, ResourceMetrics};
+use opentelemetry_sdk::metrics::{InMemoryMetricExporter, PeriodicReader, SdkMeterProvider};
 use serde_json::{Value, json};
 use serial_test::serial;
 use uuid::Uuid;
@@ -190,57 +185,42 @@ async fn start_fake_agent(
 
 // ─── Metric reading ──────────────────────────────────────────────────────────
 
-/// Lets the test keep a handle on the reader after handing it to the provider, which takes
-/// ownership of whatever reader it is given.
-#[derive(Debug)]
-struct SharedReader(Arc<ManualReader>);
-
-impl MetricReader for SharedReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline)
-    }
-    fn collect(&self, rm: &mut ResourceMetrics) -> MetricResult<()> {
-        self.0.collect(rm)
-    }
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-    fn shutdown(&self) -> OTelSdkResult {
-        self.0.shutdown()
-    }
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
+/// The process-wide meter provider and the in-memory exporter it pushes to. A read flushes the
+/// provider, so the exporter's newest batch holds every series' cumulative value.
+struct MetricSink {
+    provider: SdkMeterProvider,
+    exporter: InMemoryMetricExporter,
 }
 
-/// The reader behind the process-wide meter provider. Installed on first use and before any
-/// `AppState` is built: `GenAiMetrics::new` resolves its instruments from the global provider
-/// once, so a provider installed afterwards would leave them as no-ops.
-fn metrics_reader() -> &'static Arc<ManualReader> {
-    static READER: OnceLock<Arc<ManualReader>> = OnceLock::new();
-    READER.get_or_init(|| {
-        let reader = Arc::new(ManualReader::builder().build());
-        opentelemetry::global::set_meter_provider(
-            SdkMeterProvider::builder()
-                .with_reader(SharedReader(reader.clone()))
-                .build(),
-        );
-        reader
+/// Installed on first use and before any `AppState` is built: `GenAiMetrics::new` resolves its
+/// instruments from the global provider once, so a provider installed afterwards would leave
+/// them as no-ops.
+fn metric_sink() -> &'static MetricSink {
+    static SINK: OnceLock<MetricSink> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let exporter = InMemoryMetricExporter::default();
+        let provider = SdkMeterProvider::builder()
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
+            .build();
+        opentelemetry::global::set_meter_provider(provider.clone());
+        MetricSink { provider, exporter }
     })
 }
 
-fn collect_metrics() -> ResourceMetrics {
-    let mut collected = ResourceMetrics {
-        resource: Resource::builder_empty().build(),
-        scope_metrics: Vec::new(),
-    };
-    metrics_reader()
-        .collect(&mut collected)
-        .expect("collect metrics");
-    collected
+/// The newest cumulative batch, or `None` before anything was recorded.
+fn collect_metrics() -> Option<ResourceMetrics> {
+    let sink = metric_sink();
+    sink.provider.force_flush().expect("flush metrics");
+    let mut batches = sink.exporter.get_finished_metrics().expect("read metrics");
+    sink.exporter.reset();
+    batches.pop()
 }
 
-fn has_attributes(point_attributes: &[KeyValue], wanted: &[(&str, &str)]) -> bool {
+fn has_attributes<'a>(
+    point_attributes: impl Iterator<Item = &'a KeyValue>,
+    wanted: &[(&str, &str)],
+) -> bool {
+    let point_attributes: Vec<&KeyValue> = point_attributes.collect();
     wanted.iter().all(|(key, value)| {
         point_attributes
             .iter()
@@ -250,30 +230,40 @@ fn has_attributes(point_attributes: &[KeyValue], wanted: &[(&str, &str)]) -> boo
 
 /// The summed value of counter `name` over every data point carrying all of `wanted`.
 fn counter_total(name: &str, wanted: &[(&str, &str)]) -> u64 {
-    collect_metrics()
-        .scope_metrics
-        .iter()
-        .flat_map(|scope| &scope.metrics)
-        .filter(|metric| metric.name == name)
-        .filter_map(|metric| metric.data.as_any().downcast_ref::<Sum<u64>>())
-        .flat_map(|sum| &sum.data_points)
-        .filter(|point| has_attributes(&point.attributes, wanted))
-        .map(|point| point.value)
+    let Some(metrics) = collect_metrics() else {
+        return 0;
+    };
+    metrics
+        .scope_metrics()
+        .flat_map(|scope| scope.metrics())
+        .filter(|metric| metric.name() == name)
+        .filter_map(|metric| match metric.data() {
+            AggregatedMetrics::U64(MetricData::Sum(sum)) => Some(sum),
+            _ => None,
+        })
+        .flat_map(|sum| sum.data_points())
+        .filter(|point| has_attributes(point.attributes(), wanted))
+        .map(|point| point.value())
         .sum()
 }
 
 /// `(recorded values, their sum)` of histogram `name` over every data point carrying `wanted`.
 fn histogram_totals(name: &str, wanted: &[(&str, &str)]) -> (u64, f64) {
-    collect_metrics()
-        .scope_metrics
-        .iter()
-        .flat_map(|scope| &scope.metrics)
-        .filter(|metric| metric.name == name)
-        .filter_map(|metric| metric.data.as_any().downcast_ref::<Histogram<f64>>())
-        .flat_map(|histogram| &histogram.data_points)
-        .filter(|point| has_attributes(&point.attributes, wanted))
+    let Some(metrics) = collect_metrics() else {
+        return (0, 0.0);
+    };
+    metrics
+        .scope_metrics()
+        .flat_map(|scope| scope.metrics())
+        .filter(|metric| metric.name() == name)
+        .filter_map(|metric| match metric.data() {
+            AggregatedMetrics::F64(MetricData::Histogram(histogram)) => Some(histogram),
+            _ => None,
+        })
+        .flat_map(|histogram| histogram.data_points())
+        .filter(|point| has_attributes(point.attributes(), wanted))
         .fold((0, 0.0), |(count, sum), point| {
-            (count + point.count, sum + point.sum)
+            (count + point.count(), sum + point.sum())
         })
 }
 
@@ -292,8 +282,8 @@ async fn wait_for<T>(what: &str, mut read: impl FnMut() -> Option<T>) -> T {
 // ─── Fixtures ────────────────────────────────────────────────────────────────
 
 async fn start_server() -> common::TestServer {
-    // Before the server: see `metrics_reader`.
-    metrics_reader();
+    // Before the server: see `metric_sink`.
+    metric_sink();
     common::TestServer::start().await
 }
 

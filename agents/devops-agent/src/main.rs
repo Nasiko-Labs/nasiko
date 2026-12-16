@@ -80,7 +80,7 @@ impl DevOpsAgent {
         // sampled (local) trace id, not the one `set_parent` re-homed it to.
         if let Some(cx) = parent_cx {
             use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-            tracing::Span::current().set_parent(cx.clone());
+            let _ = tracing::Span::current().set_parent(cx.clone());
         }
         let capture = telemetry::capture_content();
         if capture {
@@ -230,7 +230,7 @@ impl AgentExecutor for DevOpsAgent {
         );
         if let Some(ref cx) = remote_cx {
             use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-            span.set_parent(cx.clone());
+            let _ = span.set_parent(cx.clone());
         }
         let capture = telemetry::capture_content();
         if capture && !user_text.is_empty() {

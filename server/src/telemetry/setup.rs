@@ -143,7 +143,7 @@ pub fn init_telemetry(config: &TelemetryConfig) {
         let meter_provider = build_meter_provider(endpoint, config, resource);
         global::set_meter_provider(meter_provider);
 
-        let otel_layer = OpenTelemetryLayer::new(tracer);
+        let otel_layer = OpenTelemetryLayer::new(tracer).with_context_activation(false);
 
         tracing_subscriber::registry()
             .with(env_filter)

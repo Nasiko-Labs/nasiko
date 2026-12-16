@@ -428,7 +428,7 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
         // that remote trace at export unless its parent is overridden. Setting an
         // empty context roots it in a trace of its own instead of a caller's.
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        span.set_parent(tool_span_parent(verified_flow_id.as_deref(), traceparent));
+        let _ = span.set_parent(tool_span_parent(verified_flow_id.as_deref(), traceparent));
         span
     });
 

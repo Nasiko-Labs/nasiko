@@ -11,7 +11,7 @@
 
 mod common;
 
-use std::sync::{Arc, OnceLock, Weak};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use axum::{
@@ -21,11 +21,9 @@ use axum::{
     http::{HeaderValue, header},
     response::{IntoResponse, Response},
 };
-use opentelemetry_sdk::error::OTelSdkResult;
 use opentelemetry_sdk::metrics::{
-    InstrumentKind, ManualReader, MetricResult, Pipeline, SdkMeterProvider, Temporality,
-    data::{ResourceMetrics, Sum},
-    reader::MetricReader,
+    InMemoryMetricExporter, PeriodicReader, SdkMeterProvider,
+    data::{AggregatedMetrics, MetricData},
 };
 use serde_json::{Value, json};
 use serial_test::serial;
@@ -34,70 +32,59 @@ use uuid::Uuid;
 
 // ─── Outcome reader ──────────────────────────────────────────────────────────
 
-/// Shares one `ManualReader` between the global provider and the tests that collect from it.
-#[derive(Debug, Clone)]
-struct SharedReader(Arc<ManualReader>);
-
-impl MetricReader for SharedReader {
-    fn register_pipeline(&self, pipeline: Weak<Pipeline>) {
-        self.0.register_pipeline(pipeline)
-    }
-    fn collect(&self, rm: &mut ResourceMetrics) -> MetricResult<()> {
-        self.0.collect(rm)
-    }
-    fn force_flush(&self) -> OTelSdkResult {
-        self.0.force_flush()
-    }
-    fn shutdown(&self) -> OTelSdkResult {
-        self.0.shutdown()
-    }
-    fn temporality(&self, kind: InstrumentKind) -> Temporality {
-        self.0.temporality(kind)
-    }
+/// The global meter provider and the in-memory exporter it pushes to. A read flushes the
+/// provider, so the exporter's newest batch holds every series' cumulative value.
+struct MetricSink {
+    provider: SdkMeterProvider,
+    exporter: InMemoryMetricExporter,
 }
 
 /// Installed once per test binary, before the first `TestServer` builds its metrics.
-fn metric_reader() -> &'static SharedReader {
-    static READER: OnceLock<SharedReader> = OnceLock::new();
-    READER.get_or_init(|| {
-        let reader = SharedReader(Arc::new(ManualReader::builder().build()));
+fn metric_sink() -> &'static MetricSink {
+    static SINK: OnceLock<MetricSink> = OnceLock::new();
+    SINK.get_or_init(|| {
+        let exporter = InMemoryMetricExporter::default();
         let provider = SdkMeterProvider::builder()
-            .with_reader(reader.clone())
+            .with_reader(PeriodicReader::builder(exporter.clone()).build())
             .build();
-        opentelemetry::global::set_meter_provider(provider);
-        reader
+        opentelemetry::global::set_meter_provider(provider.clone());
+        MetricSink { provider, exporter }
     })
 }
 
 async fn start_server() -> common::TestServer {
-    metric_reader();
+    metric_sink();
     common::TestServer::start().await
 }
 
 /// Cumulative `nasiko.agent.requests` for `agent_id` with the given outcome.
 fn requests_with_outcome(agent_id: Uuid, outcome: &str) -> u64 {
-    let mut rm = ResourceMetrics {
-        resource: opentelemetry_sdk::Resource::builder_empty().build(),
-        scope_metrics: Vec::new(),
+    let sink = metric_sink();
+    sink.provider.force_flush().expect("flush metrics");
+    let batches = sink.exporter.get_finished_metrics().expect("read metrics");
+    sink.exporter.reset();
+    let Some(latest) = batches.last() else {
+        return 0;
     };
-    metric_reader().collect(&mut rm).expect("collect metrics");
     let agent = agent_id.to_string();
-    rm.scope_metrics
-        .iter()
-        .flat_map(|scope| scope.metrics.iter())
-        .filter(|metric| metric.name == "nasiko.agent.requests")
-        .filter_map(|metric| metric.data.as_any().downcast_ref::<Sum<u64>>())
-        .flat_map(|sum| sum.data_points.iter())
+    latest
+        .scope_metrics()
+        .flat_map(|scope| scope.metrics())
+        .filter(|metric| metric.name() == "nasiko.agent.requests")
+        .filter_map(|metric| match metric.data() {
+            AggregatedMetrics::U64(MetricData::Sum(sum)) => Some(sum),
+            _ => None,
+        })
+        .flat_map(|sum| sum.data_points())
         .filter(|point| {
             let has = |key: &str, value: &str| {
                 point
-                    .attributes
-                    .iter()
+                    .attributes()
                     .any(|kv| kv.key.as_str() == key && kv.value.as_str() == value)
             };
             has("nasiko.agent.id", &agent) && has("outcome", outcome)
         })
-        .map(|point| point.value)
+        .map(|point| point.value())
         .sum()
 }
 
