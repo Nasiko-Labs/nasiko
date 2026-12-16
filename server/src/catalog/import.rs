@@ -162,7 +162,7 @@ const AGENT_CARD_ANNOTATION: &str = "org.nasiko.agent_card";
 /// multi-platform tag resolves to its *index* rather than one platform's
 /// manifest: the index is where a publisher puts the `org.nasiko.*` annotations,
 /// because child manifests are referenced by digest and cannot be rewritten.
-const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
+pub(crate) const MANIFEST_ACCEPT: &str = "application/vnd.oci.image.index.v1+json, \
      application/vnd.docker.distribution.manifest.list.v2+json, \
      application/vnd.oci.image.manifest.v1+json, \
      application/vnd.docker.distribution.manifest.v2+json";
@@ -264,6 +264,7 @@ pub(crate) async fn build_and_deploy(
     source_dir: &std::path::Path,
     meta: &AgentMetadata,
     owner_id: Uuid,
+    way_in: crate::agents::xray::WayIn,
     state: &AppState,
 ) -> Result<ImportResult, (StatusCode, String)> {
     let image_tag = crate::agents::build_image_tag(
@@ -436,6 +437,22 @@ pub(crate) async fn build_and_deploy(
         )
     })?;
 
+    // Before the image build, so the build has its report. The catalog carries no env or ports of
+    // its own: the deploy below uses the platform's.
+    crate::agents::xray::check_source(
+        state,
+        crate::agents::xray::SourceCheck {
+            agent_id,
+            build_id,
+            actor_id: Some(owner_id),
+            way_in,
+            source_dir,
+            caller_env_names: Vec::new(),
+            ports: Vec::new(),
+        },
+    )
+    .await;
+
     // Build image
     // TODO: migrate to new runtime API — build() now takes tar bytes, not a directory path.
     // For now, read the directory into a tar archive in-memory.
@@ -562,6 +579,7 @@ pub(crate) async fn build_and_deploy(
             .bind(&agent_url)
             .execute(&state.db)
             .await;
+            crate::agents::xray::spawn_live_check(state, agent_id, build_id, agent_url);
             // Only now does the version actually become "active" in history —
             // the build and deploy above both genuinely succeeded.
             crate::agents::versions::record_version_change_with_retry(&state.db, || {
@@ -672,7 +690,14 @@ async fn upload_import(state: AppState, claims: Claims, mut multipart: Multipart
         }
     };
 
-    let result = build_and_deploy(&tmp_dir, &meta, owner_id, &state).await;
+    let result = build_and_deploy(
+        &tmp_dir,
+        &meta,
+        owner_id,
+        crate::agents::xray::WayIn::Catalog,
+        &state,
+    )
+    .await;
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     match result {
@@ -792,7 +817,14 @@ async fn github_import(state: AppState, claims: Claims, req: GithubImportRequest
         }
     };
 
-    let result = build_and_deploy(&actual_root, &meta, owner_id, &state).await;
+    let result = build_and_deploy(
+        &actual_root,
+        &meta,
+        owner_id,
+        crate::agents::xray::WayIn::Clone,
+        &state,
+    )
+    .await;
     let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
     match result {
@@ -1239,7 +1271,14 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
             }
         };
 
-        let result = build_and_deploy(&tmp_dir, &meta, owner_id, &state).await;
+        let result = build_and_deploy(
+            &tmp_dir,
+            &meta,
+            owner_id,
+            crate::agents::xray::WayIn::Registry,
+            &state,
+        )
+        .await;
         let _ = tokio::fs::remove_dir_all(&tmp_dir).await;
 
         match result {
@@ -1482,7 +1521,8 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
         )
         .await;
 
-        let container_name = match scaling.deploy(&spec).await {
+        let env_names: Vec<String> = spec.env_vars.keys().cloned().collect();
+        let (container_name, deployed) = match scaling.deploy(&spec).await {
             Ok(status) => {
                 let agent_url = crate::agents::resolve_agent_url(
                     &state.runtime,
@@ -1495,14 +1535,31 @@ async fn registry_import(state: AppState, claims: Claims, req: RegistryImportReq
                     .bind(&agent_url)
                     .execute(&state.db)
                     .await;
-                Some(status.container_id.to_string())
+                let deployed = crate::agents::xray_image::Deployed::now(agent_url);
+                (Some(status.container_id.to_string()), Some(deployed))
             }
             Err(e) => {
                 tracing::warn!(agent_id = %agent_id, %e, "deploy after image copy failed");
                 mark_agent_failed(&state.db, agent_id).await;
-                None
+                (None, None)
             }
         };
+
+        // Checked from the registry the import already vetted, in the background. A failed
+        // deploy still gets the image check: it may say why.
+        let check = crate::agents::xray_image::ImageCheck {
+            agent_id,
+            actor_id: Some(owner_id),
+            way_in: crate::agents::xray::WayIn::Registry,
+            image: crate::agents::xray_image::ImageAt::Remote {
+                client: registry_client,
+                base: format!("{registry_url}/v2/{repo}"),
+                manifest,
+            },
+            caller_env_names: env_names,
+            ports: Vec::new(),
+        };
+        crate::agents::xray_image::spawn_image_check(&state, check, deployed);
 
         (
             StatusCode::CREATED,

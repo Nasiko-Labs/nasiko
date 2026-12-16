@@ -216,6 +216,8 @@ pub fn router() -> Router<AppState> {
 struct ReportRow {
     id: Uuid,
     agent_id: Uuid,
+    /// The agent's owner: the only one who may choose how the report is fixed.
+    owner_id: Uuid,
     build_id: Option<Uuid>,
     created_at: DateTime<Utc>,
     source_key: Option<String>,
@@ -237,6 +239,17 @@ impl ReportRow {
     }
 }
 
+/// A superuser may read another user's report, but the choice is the owner's: Doctor rebuilds and
+/// redeploys their agent and, for a GitHub import, opens a pull request on their repository.
+fn owner_only() -> Response {
+    Refusal::new(
+        StatusCode::FORBIDDEN,
+        "owner_only",
+        "only the agent's owner can choose how to fix it",
+    )
+    .into_response()
+}
+
 fn report_not_found() -> Response {
     Refusal::new(
         StatusCode::NOT_FOUND,
@@ -254,10 +267,11 @@ async fn report_for(
     report_id: Uuid,
 ) -> Result<ReportRow, Response> {
     let row: Option<ReportRow> = sqlx::query_as(
-        "SELECT r.id, r.agent_id, r.build_id, r.created_at, k.source_key, \
+        "SELECT r.id, r.agent_id, a.owner_id, r.build_id, r.created_at, k.source_key, \
                 k.expires_at AS source_expires_at, r.choice, r.chosen_at, r.doctor_build_id, \
                 r.doctor_diff, r.doctor_pull_request_url, r.doctor_pull_request_error \
          FROM agent_xray_reports r \
+         JOIN agents a ON a.id = r.agent_id \
          LEFT JOIN agent_doctor_kept_sources k ON k.report_id = r.id \
          WHERE r.id = $1",
     )
@@ -337,7 +351,9 @@ async fn get_fixes(
         StatusCode::OK,
         Fixes {
             report_id,
-            can_choose_doctor: report.choice.is_none() && report.files_kept(),
+            can_choose_doctor: claims.user_uuid().ok() == Some(report.owner_id)
+                && report.choice.is_none()
+                && report.files_kept(),
             kept_until: report
                 .files_kept()
                 .then_some(report.source_expires_at)
@@ -396,6 +412,9 @@ async fn post_choice(
     let Ok(chooser) = claims.user_uuid() else {
         return report_not_found();
     };
+    if chooser != report.owner_id {
+        return owner_only();
+    }
     if report.choice.is_some() {
         return already_chosen();
     }
@@ -467,14 +486,14 @@ async fn choose_doctor(state: &AppState, report: &ReportRow, chooser: Uuid) -> R
     if !report.files_kept() {
         return files_gone();
     }
-    // A newer upload replaced this one: fixing the old files would deploy them over it.
-    match newer_report_exists(&state.db, report).await {
+    // A newer version replaced this one: fixing the old files would deploy them over it.
+    match newer_version_exists(&state.db, report).await {
         Ok(false) => {}
         Ok(true) => {
             return Refusal::new(
                 StatusCode::CONFLICT,
-                "newer_upload",
-                "a newer upload replaced this one; choose on its build page",
+                "newer_version",
+                "a newer version of this agent replaced this one",
             )
             .into_response();
         }
@@ -495,7 +514,7 @@ async fn choose_doctor(state: &AppState, report: &ReportRow, chooser: Uuid) -> R
         Ok(None) => return already_chosen(),
         Err(e) => return Refusal::internal("doctor: record the choice", e).into_response(),
     };
-    match run_doctor(state, report, &key).await {
+    match run_doctor(state, report, &key, chooser).await {
         Ok((started, run)) => {
             finish_doctor(state, report.id, chooser, &started, &run).await;
             delete_kept(state, &key).await;
@@ -527,14 +546,18 @@ fn files_gone() -> Response {
     gone_refusal().into_response()
 }
 
-async fn newer_report_exists(db: &PgPool, report: &ReportRow) -> Result<bool, sqlx::Error> {
+/// The agent has a version newer than the report's: any later report, however it arrived (source,
+/// or an image by `nasiko push` or a deploy, which has no build), except a re-check, which reads
+/// again the image already deployed.
+async fn newer_version_exists(db: &PgPool, report: &ReportRow) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM agent_xray_reports \
-                        WHERE agent_id = $1 AND created_at > $2 AND id <> $3 AND build_id IS NOT NULL)",
+                        WHERE agent_id = $1 AND created_at > $2 AND id <> $3 AND way_in <> $4)",
     )
     .bind(report.agent_id)
     .bind(report.created_at)
     .bind(report.id)
+    .bind(WayIn::Recheck.as_str())
     .fetch_one(db)
     .await
 }
@@ -646,11 +669,13 @@ struct Fixed {
 }
 
 /// Fixes the kept files in a private folder and queues a normal upload build from them; for a
-/// GitHub import, then opens the pull request.
+/// GitHub import, then opens the pull request with the chooser's own GitHub connection, never
+/// anyone else's.
 async fn run_doctor(
     state: &AppState,
     report: &ReportRow,
     key: &str,
+    chooser: Uuid,
 ) -> Result<(DoctorStarted, DoctorRun), DoctorFailed> {
     let build_id = report
         .build_id
@@ -709,14 +734,13 @@ async fn run_doctor(
             "Doctor has no fix it can prove for these files",
         )));
     }
-    let owner_id = rebuild.owner_id;
     let (new_build, version) = queue_rebuild(state, report.agent_id, build_id, rebuild, zip)
         .await
         .map_err(DoctorFailed::Internal)?;
     let (pull_request_url, pull_request_error) = match github {
         Some(source) => {
             let change = pull_request_for(&source, report.id, &run, files, &version);
-            match open_pull_request(state, owner_id, &change).await {
+            match open_pull_request(state, chooser, &change).await {
                 Ok(url) => (Some(url), None),
                 Err(reason) => {
                     tracing::warn!(report_id = %report.id, repo = %source.repo, %reason, "doctor: could not open the pull request");
@@ -781,18 +805,18 @@ fn pull_request_for(
     }
 }
 
-/// Opens `change` as the import's owner, with their GitHub connection. The reason when it could
-/// not be.
+/// Opens `change` as the person who chose Doctor (the agent's owner), with their own GitHub
+/// connection. The reason when it could not be.
 async fn open_pull_request(
     state: &AppState,
-    owner_id: Uuid,
+    chooser: Uuid,
     change: &PullRequest,
 ) -> Result<String, String> {
     let github = state
         .github_svc
         .as_ref()
         .ok_or("GitHub is not configured on this server")?;
-    let token = super::upload::github_token_of(&state.db, owner_id)
+    let token = super::upload::github_token_of(&state.db, chooser)
         .await
         .ok_or("the agent's owner has not connected GitHub")?;
     tokio::time::timeout(
@@ -1158,6 +1182,7 @@ mod tests {
         assert!(keeps_files(WayIn::Clone, true, &report, &proposals));
         assert!(!keeps_files(WayIn::Clone, false, &report, &proposals));
         assert!(!keeps_files(WayIn::Push, false, &report, &proposals));
+        assert!(!keeps_files(WayIn::Catalog, false, &report, &proposals));
         assert!(!keeps_files(WayIn::Upload, false, &report, &[]));
     }
 

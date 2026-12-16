@@ -423,7 +423,7 @@ async fn a_catalog_import_gets_a_report_and_a_live_check() {
     let reports = reports_of(&server, "xray-imported", 1).await;
     assert_eq!(reports.len(), 1);
     let (way_in, report) = &reports[0];
-    assert_eq!(way_in, "upload");
+    assert_eq!(way_in, "catalog");
     let findings = report["findings"].as_array().unwrap();
     assert!(
         findings

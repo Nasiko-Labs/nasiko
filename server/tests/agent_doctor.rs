@@ -314,7 +314,71 @@ async fn a_newer_upload_replaces_the_choice() {
 
     let (status, body) = choose(&server, &uid, &report_id, "doctor").await;
     assert_eq!(status, 409, "{body}");
-    assert_eq!(body["code"], "newer_upload");
+    assert_eq!(body["code"], "newer_version");
+
+    server.cleanup().await;
+}
+
+/// Adds a report to the agent of `report_id`, as an image check stores one: no build behind it.
+async fn add_image_report(server: &common::TestServer, report_id: &str, way_in: &str) {
+    sqlx::query(
+        "INSERT INTO agent_xray_reports (agent_id, way_in, verdict, rule_version, report) \
+         SELECT agent_id, $2, 'can_run_unconfirmed', rule_version, '{}'::jsonb \
+         FROM agent_xray_reports WHERE id = $1::uuid",
+    )
+    .bind(report_id)
+    .bind(way_in)
+    .execute(&server.db)
+    .await
+    .unwrap();
+}
+
+/// A version that came as an image (`nasiko push`, a deploy) has no build, and still replaces the
+/// upload: Doctor must not rebuild the old files over it.
+#[tokio::test]
+#[serial]
+async fn a_newer_image_replaces_the_choice() {
+    let (server, _store) = start_with_store().await;
+    let uid = init_admin(&server).await;
+    let (report_id, _) = broken_upload(&server, &uid, "doctor-newer-image").await;
+    for way_in in ["push", "deploy"] {
+        sqlx::query("DELETE FROM agent_xray_reports WHERE way_in IN ('push', 'deploy')")
+            .execute(&server.db)
+            .await
+            .unwrap();
+        add_image_report(&server, &report_id, way_in).await;
+
+        let (status, body) = choose(&server, &uid, &report_id, "doctor").await;
+        assert_eq!(status, 409, "{way_in}: {body}");
+        assert_eq!(body["code"], "newer_version", "{way_in}");
+    }
+    let choice: Option<String> =
+        sqlx::query_scalar("SELECT choice FROM agent_xray_reports WHERE id = $1::uuid")
+            .bind(&report_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(choice, None, "nothing was chosen or rebuilt");
+    assert!(
+        kept_key(&server, &report_id).await.is_some(),
+        "the files stay for a choice"
+    );
+
+    server.cleanup().await;
+}
+
+/// A re-check reads the deployed image again under new rules; it is not a new version, so the
+/// upload can still be fixed.
+#[tokio::test]
+#[serial]
+async fn a_recheck_does_not_replace_the_choice() {
+    let (server, _store) = start_with_store().await;
+    let uid = init_admin(&server).await;
+    let (report_id, _) = broken_upload(&server, &uid, "doctor-recheck").await;
+    add_image_report(&server, &report_id, "recheck").await;
+
+    let (status, body) = choose(&server, &uid, &report_id, "doctor").await;
+    assert_eq!(status, 202, "{body}");
 
     server.cleanup().await;
 }
@@ -343,6 +407,62 @@ async fn a_working_upload_keeps_nothing() {
         false
     );
     assert!(kept_key(&server, report_id).await.is_none());
+
+    server.cleanup().await;
+}
+
+/// A zip imported from the catalog is built inside the request, with no build job for Doctor to
+/// rebuild from: the report shows its problems, but Doctor is not offered and nothing is kept.
+#[tokio::test]
+#[serial]
+async fn a_catalog_import_is_not_offered_doctor() {
+    let (server, _store) = start_with_store().await;
+    let uid = init_admin(&server).await;
+    let package = common::make_zip(&[
+        (
+            "AgentCard.json",
+            br#"{"name": "doctor-catalog", "version": "1.0.0"}"#,
+        ),
+        (
+            "Dockerfile",
+            b"FROM python:3.12-slim\nCOPY . .\nEXPOSE 8000\nCMD [\"python\", \"main.py\"]\n",
+        ),
+        (
+            "main.py",
+            b"import uvicorn\n\nuvicorn.run(app, host=\"127.0.0.1\", port=5000)\n",
+        ),
+    ]);
+    let form = reqwest::multipart::Form::new().part(
+        "package",
+        reqwest::multipart::Part::bytes(package).file_name("agent.zip"),
+    );
+    let res = common::as_superuser(
+        server.client.post(server.url("/api/import/upload")),
+        &uid,
+        "admin",
+    )
+    .multipart(form)
+    .send()
+    .await
+    .unwrap();
+    assert!(res.status().is_success(), "import: {}", res.status());
+
+    let (report_id, way_in): (String, String) = sqlx::query_as(
+        "SELECT r.id::text, r.way_in FROM agent_xray_reports r JOIN agents a ON a.id = r.agent_id \
+         WHERE a.name = 'doctor-catalog'",
+    )
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+
+    let offered = fixes(&server, &uid, &report_id).await;
+    assert_eq!(offered["can_choose_doctor"], false, "{offered}");
+    assert!(kept_key(&server, &report_id).await.is_none());
+    // Choosing Doctor anyway is a clear refusal, not an internal error.
+    let (status, body) = choose(&server, &uid, &report_id, "doctor").await;
+    assert_eq!(status, 410, "{body}");
+    assert_eq!(body["code"], "files_gone");
+    assert_eq!(way_in, "catalog");
 
     server.cleanup().await;
 }
@@ -540,6 +660,130 @@ async fn a_github_import_without_a_connection_is_rebuilt_without_a_pull_request(
         started["data"]["pull_request_error"],
         "the agent's owner has not connected GitHub"
     );
+
+    server.cleanup().await;
+}
+
+/// A user who is not a superuser.
+async fn member(server: &common::TestServer, name: &str) -> String {
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO users (username, email, is_superuser) VALUES ($1, $2, false) RETURNING id",
+    )
+    .bind(name)
+    .bind(format!("{name}@test.local"))
+    .fetch_one(&server.db)
+    .await
+    .unwrap();
+    id.to_string()
+}
+
+/// A member uploads a broken agent of their own; its report, once the build is done.
+async fn member_upload(server: &common::TestServer, admin: &str, uid: &str, name: &str) -> String {
+    let form = reqwest::multipart::Form::new()
+        .text("name", name.to_string())
+        .text("version_tag", "1.0.0")
+        .part(
+            "source",
+            reqwest::multipart::Part::bytes(broken_agent_zip()).file_name("agent.zip"),
+        );
+    let res = common::as_member(
+        server.client.post(server.url("/api/agents/upload")),
+        uid,
+        "doctor-owner",
+    )
+    .multipart(form)
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 202);
+    let queued: Value = res.json().await.unwrap();
+    let build_id = queued["data"]["build_id"].as_str().unwrap();
+    let build = finished_build(server, admin, build_id).await;
+    build["xray"]["id"].as_str().unwrap().to_string()
+}
+
+async fn member_choose(
+    server: &common::TestServer,
+    uid: &str,
+    report_id: &str,
+    choice: &str,
+) -> (u16, Value) {
+    let res = common::as_member(
+        server
+            .client
+            .post(server.url(&format!("/api/xray/reports/{report_id}/choice"))),
+        uid,
+        "doctor-owner",
+    )
+    .json(&json!({ "choice": choice }))
+    .send()
+    .await
+    .unwrap();
+    let status = res.status().as_u16();
+    (status, res.json().await.unwrap_or(Value::Null))
+}
+
+/// A superuser reads another user's fixes but cannot choose: Doctor would rebuild and redeploy the
+/// owner's agent, and for a GitHub import open a pull request with the owner's GitHub token.
+/// Choosing "manual" would delete the owner's kept files.
+#[tokio::test]
+#[serial]
+async fn a_superuser_cannot_choose_for_the_owner() {
+    let (server, _store) = start_with_store().await;
+    let admin = init_admin(&server).await;
+    let owner = member(&server, "doctor-owner").await;
+    let report_id = member_upload(&server, &admin, &owner, "doctor-not-yours").await;
+
+    let fixes_for_admin = fixes(&server, &admin, &report_id).await;
+    assert_eq!(
+        fixes_for_admin["can_choose_doctor"], false,
+        "{fixes_for_admin}"
+    );
+    for choice in ["doctor", "manual"] {
+        let (status, body) = choose(&server, &admin, &report_id, choice).await;
+        assert_eq!(status, 403, "{choice}: {body}");
+        assert_eq!(body["code"], "owner_only", "{choice}");
+    }
+    let choice: Option<String> =
+        sqlx::query_scalar("SELECT choice FROM agent_xray_reports WHERE id = $1::uuid")
+            .bind(&report_id)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    assert_eq!(choice, None, "nothing was chosen");
+    assert!(
+        kept_key(&server, &report_id).await.is_some(),
+        "the owner's files are still kept"
+    );
+
+    server.cleanup().await;
+}
+
+/// The owner chooses for their own agent without being a superuser.
+#[tokio::test]
+#[serial]
+async fn the_owner_chooses_for_their_own_agent() {
+    let (server, _store) = start_with_store().await;
+    let admin = init_admin(&server).await;
+    let owner = member(&server, "doctor-owner").await;
+    let report_id = member_upload(&server, &admin, &owner, "doctor-mine").await;
+
+    let read = common::as_member(
+        server
+            .client
+            .get(server.url(&format!("/api/xray/reports/{report_id}/fixes"))),
+        &owner,
+        "doctor-owner",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(read.status(), 200);
+    let fixes: Value = read.json().await.unwrap();
+    assert_eq!(fixes["data"]["can_choose_doctor"], true, "{fixes}");
+
+    let (status, body) = member_choose(&server, &owner, &report_id, "doctor").await;
+    assert_eq!(status, 202, "{body}");
 
     server.cleanup().await;
 }

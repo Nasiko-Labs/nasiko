@@ -56,6 +56,9 @@ pub enum WayIn {
     Upload,
     /// A repository archive: the catalog clone and the GitHub import.
     Clone,
+    /// A zip imported from the catalog (`POST /api/import/upload`). Built inside the request, with
+    /// no queued build job, so Doctor cannot rebuild it and keeps none of its files.
+    Catalog,
     /// New source for an existing agent (`POST /api/agents/{id}/update`).
     Update,
     /// A source artifact imported from a registry (`catalog/import.rs::import_registry`).
@@ -80,6 +83,7 @@ impl WayIn {
         match self {
             WayIn::Upload => "upload",
             WayIn::Clone => "clone",
+            WayIn::Catalog => "catalog",
             WayIn::Update => "update",
             WayIn::Registry => "registry",
             WayIn::Build => "build",
@@ -1057,16 +1061,20 @@ mod tests {
             [
                 WayIn::Upload,
                 WayIn::Clone,
+                WayIn::Catalog,
                 WayIn::Update,
                 WayIn::Registry,
                 WayIn::Build,
                 WayIn::Push,
                 WayIn::Seed,
-                WayIn::External
+                WayIn::Deploy,
+                WayIn::External,
+                WayIn::Recheck
             ]
             .map(WayIn::as_str),
             [
-                "upload", "clone", "update", "registry", "build", "push", "seed", "external"
+                "upload", "clone", "catalog", "update", "registry", "build", "push", "seed",
+                "deploy", "external", "recheck"
             ]
         );
     }
