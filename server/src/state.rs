@@ -87,6 +87,13 @@ pub struct AppState {
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
+    /// Inspects and redacts/rejects LLM-gateway request/response content for PII and secrets.
+    /// The trait lives in the standalone `nasiko-content-guardrail` crate, reusable beyond the
+    /// LLM gateway; `nasiko_llm_router::guardrail` is just the adapter that walks the chat IR.
+    /// OSS wires `NoGuardrail`, which never acts; the EE composition root may replace it, the
+    /// same way it replaces `shared_call_payer` — both must be set before the app build, which
+    /// copies them into the router's context.
+    pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
     /// Asked before the gateway resolves a call's own configuration, whether a key someone else
     /// granted the caller runs it instead. OSS wires `NoKeyGrants`; the EE composition root may
     /// replace it.
@@ -456,6 +463,8 @@ impl AppState {
             Arc::new(crate::orchestrator_policy::NoOrchestratorPolicy);
         let spend_gate: Arc<dyn crate::spend_gate::SpendGate> =
             Arc::new(crate::spend_gate::NoSpendGate);
+        let content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail> =
+            Arc::new(nasiko_content_guardrail::NoGuardrail);
         let session_admission =
             Arc::new(crate::sessions::admission::SwappableSessionAdmission::new(
                 Arc::new(crate::sessions::admission::AdmitEverySession),
@@ -631,6 +640,7 @@ impl AppState {
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+            content_guardrail,
             key_grants: Arc::new(nasiko_llm_router::grants::NoKeyGrants),
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),

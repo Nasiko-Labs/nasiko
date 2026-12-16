@@ -671,6 +671,34 @@ async fn chat_core_as(
         "brevity: directive decision"
     );
 
+    // ── content guardrail seam (request) ──────────────────────────────────────────────────
+    // Before compact_tools, which keeps a copy of `req` (`Compacted::native`) for its native
+    // retry: scanned here, that copy carries the redaction too, and only the platform's own
+    // call-format instruction is appended after the scan. Before `sent_bytes`, so it reflects
+    // any redaction; before dispatch, so a reject never reaches a provider.
+    // OSS's `NoGuardrail` always answers `Pass` — this is dead weight until a distribution
+    // supplies a real guardrail.
+    match crate::guardrail::scan_chat_request(ctx.content_guardrail.as_ref(), &mut req).await {
+        crate::guardrail::GuardrailOutcome::Pass => {}
+        crate::guardrail::GuardrailOutcome::Redacted(findings) => {
+            tracing::info!(
+                target: "nasiko::llm_router::guardrail",
+                %agent_id,
+                rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                "content guardrail: request redacted before dispatch"
+            );
+        }
+        crate::guardrail::GuardrailOutcome::Rejected(reason) => {
+            tracing::info!(
+                target: "nasiko::llm_router::guardrail",
+                %agent_id,
+                %reason,
+                "content guardrail: request rejected"
+            );
+            return Err(GatewayError::BadRequest(reason));
+        }
+    }
+
     // ── compact tool schemas (opt-in, `TOKEN_COMPACT_TOOLS`) ──────────────────────────────
     // After brevity and before `sent_bytes`, so the ledger measures the payload actually sent.
     // Off (the default) or skipped, `req` is untouched and the reply is not inspected.
@@ -838,6 +866,7 @@ async fn chat_core_as(
             span: llm_span.clone(),
             turn,
             eval_attempt,
+            content_guardrail: ctx.content_guardrail.clone(),
         });
     }
 
@@ -957,6 +986,35 @@ async fn chat_core_as(
         mark_refused_key(ctx, &resolved, resent.as_ref().err()).await;
         (resp, (provider, model)) = resent?;
     }
+
+    // ── content guardrail seam (response) ─────────────────────────────────────────────────
+    // After compact-tools decoding (so a scan sees the model's real tool calls, not a
+    // transitional compact-format string) and before the turn is recorded or the reply is
+    // returned, so a redaction reaches conversation history and the caller identically. A
+    // rejected reply is still billed below: the provider answered and charged for it.
+    let response_rejected =
+        match crate::guardrail::scan_chat_response(ctx.content_guardrail.as_ref(), &mut resp).await
+        {
+            crate::guardrail::GuardrailOutcome::Pass => None,
+            crate::guardrail::GuardrailOutcome::Redacted(findings) => {
+                tracing::info!(
+                    target: "nasiko::llm_router::guardrail",
+                    %agent_id,
+                    rules = ?findings.iter().map(|f| f.rule_name.as_str()).collect::<Vec<_>>(),
+                    "content guardrail: response redacted"
+                );
+                None
+            }
+            crate::guardrail::GuardrailOutcome::Rejected(reason) => {
+                tracing::info!(
+                    target: "nasiko::llm_router::guardrail",
+                    %agent_id,
+                    %reason,
+                    "content guardrail: response rejected"
+                );
+                Some(reason)
+            }
+        };
     let latency_ms = started.elapsed().as_millis() as i64;
 
     // Record effective model and token usage on the server-side gen_ai span.
@@ -970,7 +1028,8 @@ async fn chat_core_as(
             .map_or(0, Vec::len),
     );
 
-    if let Some(turn) = turn {
+    // A rejected reply never reaches conversation history.
+    if let Some(turn) = turn.filter(|_| response_rejected.is_none()) {
         ctx.turn_recorder.record(turn.finish(
             (agent_id.clone(), owner_id.clone()),
             turns::reply_text(&resp),
@@ -994,7 +1053,10 @@ async fn chat_core_as(
             reasoning_tokens: None,
             latency_ms,
             streaming: false,
-            finish_reason: resp.choices.first().and_then(|c| c.finish_reason.clone()),
+            finish_reason: match response_rejected {
+                Some(_) => Some(crate::guardrail::REJECTED_FINISH_REASON.into()),
+                None => resp.choices.first().and_then(|c| c.finish_reason.clone()),
+            },
             flow_id,
             attribution_source,
             platform_paid,
@@ -1011,6 +1073,9 @@ async fn chat_core_as(
         },
     );
 
+    if let Some(reason) = response_rejected {
+        return Err(GatewayError::BadRequest(reason));
+    }
     Ok(Json(inbound.render_chat_response(resp)).into_response())
 }
 
@@ -1570,6 +1635,10 @@ struct StreamChatArgs<'a> {
     turn: Option<TurnStart>,
     /// The replay-eval attempt the stream's row is filed under (`crate::eval_tag`).
     eval_attempt: Option<String>,
+    /// Best-effort, log-only guardrail look at each chunk's text — see
+    /// [`crate::guardrail::ContentGuardrail::scan_stream_chunk`] for why a stream is not
+    /// redacted or blocked in place.
+    content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
 }
 
 /// Stream provider chunks back as OpenAI SSE: `data: <chunk>\n\n` … `data: [DONE]\n\n`.
@@ -1599,6 +1668,7 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
         request_bytes,
         turn,
         eval_attempt,
+        content_guardrail,
     } = args;
     let state = Arc::new(Mutex::new(StreamState {
         reply: turn.is_some().then(StreamedReply::default),
@@ -1662,6 +1732,14 @@ fn stream_chat(args: StreamChatArgs<'_>) -> Result<Response, GatewayError> {
                         if let (Some(reply), Some(choice)) = (st.reply.as_mut(), chunk.choices.first()) {
                             reply.push(choice.delta.content.as_deref(), choice.delta.tool_calls.as_deref());
                         }
+                    }
+                    // Log-only: a streamed reply is not redacted or blocked in place (see the
+                    // trait method's docs). Checked before the frame is rendered so a finding is
+                    // still recorded even though it changes nothing about what is sent.
+                    if let Some(text) = chunk.choices.first().and_then(|c| c.delta.content.as_deref())
+                        && !text.is_empty()
+                    {
+                        content_guardrail.scan_stream_chunk(text).await;
                     }
                     for frame in renderer.render(chunk) {
                         yield Ok::<String, std::io::Error>(frame);
@@ -2299,6 +2377,7 @@ mod tests {
             payer: Arc::new(crate::payer::CallerPays),
             key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
+            content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
     }
 

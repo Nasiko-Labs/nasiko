@@ -342,6 +342,7 @@ mod tests {
             payer: Arc::new(crate::payer::CallerPays),
             key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
+            content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
     }
 
