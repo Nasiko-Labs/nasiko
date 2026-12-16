@@ -22,6 +22,8 @@ use nasiko_xray::schema::{Finding, XrayReport};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Next {
     Send,
+    /// Doctor changed the folder: an image built from it before is out of date.
+    SendChanged,
     /// The developer will fix the agent themselves: nothing is sent.
     Stop,
 }
@@ -67,10 +69,11 @@ pub fn before_sending(dir: &Path, ports: &[u16], fix: bool) -> Result<Next> {
         None => ask()?,
     };
     match choice {
-        Choice::Doctor => {
-            apply_fixes(dir, &context)?;
-            Ok(Next::Send)
-        }
+        Choice::Doctor => Ok(if apply_fixes(dir, &context)? {
+            Next::SendChanged
+        } else {
+            Next::Send
+        }),
         Choice::Myself => {
             print_steps(&proposals, &report);
             term::print_note("Nothing was sent. Fix the agent, then run the command again.");
@@ -187,11 +190,12 @@ fn print_steps(proposals: &[Proposal], report: &XrayReport) {
     }
 }
 
-fn apply_fixes(dir: &Path, context: &AnalysisContext) -> Result<()> {
+/// Whether Doctor changed any file.
+fn apply_fixes(dir: &Path, context: &AnalysisContext) -> Result<bool> {
     let run = doctor::fix_all(dir, context).context("Doctor could not fix the files")?;
     if run.changed_files.is_empty() {
         term::print_note("Doctor changed nothing: the files no longer need these fixes.");
-        return Ok(());
+        return Ok(false);
     }
     println!();
     print_diff(&run.diff, "");
@@ -201,7 +205,7 @@ fn apply_fixes(dir: &Path, context: &AnalysisContext) -> Result<()> {
         if run.fixed.len() == 1 { "" } else { "s" },
         run.changed_files.join(", ")
     ));
-    Ok(())
+    Ok(true)
 }
 
 fn print_diff(diff: &str, indent: &str) {
@@ -256,7 +260,7 @@ mod tests {
         let dir = agent(BROKEN);
         assert_eq!(
             before_sending(dir.path(), &[8000], true).unwrap(),
-            Next::Send
+            Next::SendChanged
         );
         let main = fs::read_to_string(dir.path().join("main.py")).unwrap();
         assert!(main.contains("host=\"0.0.0.0\", port=8000"), "{main}");

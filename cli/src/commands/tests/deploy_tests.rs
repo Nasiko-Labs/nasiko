@@ -437,3 +437,14 @@ fn a_coding_agent_deploys_port_less() {
     assert_eq!(deploy_ports(None, 8000), vec![8000]);
     assert_eq!(deploy_ports(Some("agent"), 8000), vec![8000]);
 }
+
+// ─── reuses_pushed_image ─────────────────────────────────────────────────────
+
+#[test]
+fn a_pushed_version_is_built_again_when_doctor_changed_the_folder() {
+    use crate::xray_doctor::Next;
+    assert!(!reuses_pushed_image(true, Next::SendChanged));
+    assert!(reuses_pushed_image(true, Next::Send));
+    assert!(!reuses_pushed_image(false, Next::Send));
+    assert!(!reuses_pushed_image(false, Next::SendChanged));
+}

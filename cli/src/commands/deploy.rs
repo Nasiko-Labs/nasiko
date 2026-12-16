@@ -276,6 +276,13 @@ fn already_pushed(
     Ok(client.version_status(id, version)?.as_deref() == Some("pushed"))
 }
 
+/// A version already pushed is deployed as it is, unless Doctor just changed the folder: the pushed
+/// image was built from the files before the fix, and deploying it would ship the problem Doctor
+/// reported fixed.
+fn reuses_pushed_image(already_pushed: bool, next: crate::xray_doctor::Next) -> bool {
+    already_pushed && next != crate::xray_doctor::Next::SendChanged
+}
+
 /// Finds the existing agent for a directory deploy: first checks the local
 /// cache file, then falls back to looking it up by name (in case the agent
 /// was registered another way, e.g. `nasiko push`, and the cache is stale
@@ -421,14 +428,21 @@ fn deploy_from_directory(
 
     // Agent X-ray on the folder before it is built, and Doctor when the developer lets it fix the
     // folder. A dry run never changes a file, so it stops above. A coding agent serves no port.
-    if workload_kind.as_deref() != Some("acp_coding_agent")
-        && crate::xray_doctor::before_sending(
+    let next = if workload_kind.as_deref() == Some("acp_coding_agent") {
+        crate::xray_doctor::Next::Send
+    } else {
+        crate::xray_doctor::before_sending(
             root,
             &deploy_ports(workload_kind.as_deref(), port),
             fix,
-        )? == crate::xray_doctor::Next::Stop
-    {
+        )?
+    };
+    if next == crate::xray_doctor::Next::Stop {
         return Ok(());
+    }
+    let reuse_pushed = reuses_pushed_image(reuse_pushed, next);
+    if next == crate::xray_doctor::Next::SendChanged && !reuse_pushed {
+        println!("  Doctor changed the files, so version {version} is built from them.");
     }
 
     if reuse_pushed {
