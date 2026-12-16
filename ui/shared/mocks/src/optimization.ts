@@ -24,7 +24,7 @@ import {
 
 export interface OptimizationCtx {
   loggedIn(): boolean
-  me(): { id: string; is_superuser: boolean }
+  me(): { id: string; is_superuser: boolean; role?: string }
   /** Today's server: no CX-5 / CX-T1 / CX-6 / CX-H. */
   classic(): boolean
   now(): number
@@ -181,11 +181,13 @@ export function optimizationHandlers(ctx: OptimizationCtx): HttpHandler[] {
       if (ctx.classic()) return noRoute(request)
       return HttpResponse.json(tiers)
     }),
-    // CX-T1 (proposed) write: superuser only, the whole set, the form's own rules.
+    // The tiers write (settings.rs `update_context_tiers`): workspace admins, the whole set, the form's own rules.
     http.put('/api/settings/context-tiers', async ({ request }) => {
       if (!ctx.loggedIn()) return ctx.unauthorized()
       if (ctx.classic()) return noRoute(request)
-      if (!ctx.me().is_superuser) return ctx.text('requires superuser', 403)
+      const me = ctx.me()
+      if (!(me.is_superuser || me.role === 'admin'))
+        return ctx.text('requires a workspace admin', 403)
       const raw = (await request.json().catch(() => null)) as
         (FullTiers & { expected_updated_at?: string }) | null
       if (!raw) return ctx.text('invalid JSON', 400)

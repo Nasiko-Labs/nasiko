@@ -42,7 +42,7 @@ import { useChatSessions } from '@nasiko/features/chat/api'
 import { overviewNarrative } from '@nasiko/features/narrative/overview'
 import { usePersona } from '@nasiko/features/onboarding/api'
 import { homeScopeFor } from '@nasiko/features/onboarding/logic'
-import { meQuery, type Me } from '@nasiko/data-access/auth'
+import { canManageUsers, meQuery, type Me } from '@nasiko/data-access/auth'
 import { DRAFT_PREFIX } from '@nasiko/app-core/draftKeys'
 import { isEndpointAbsent } from '@nasiko/data-access/detect'
 import { useReturnTick } from '@nasiko/app-core/useReturnTick'
@@ -395,7 +395,7 @@ function Overview({
 
   // The canvas's estate: the server's (OV-1), or one built from the fleet when the endpoint is absent. Read only while
   // the canvas shows, so the summary never waits for it.
-  const admin = me.is_superuser
+  const admin = canManageUsers(me)
   const estateQ = useEstate(range, !firstRun && canvas)
   const absent = estateQ.data === null || (estateQ.isError && isEndpointAbsent(estateQ.error))
   const v = useEstateView({

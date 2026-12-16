@@ -111,3 +111,38 @@ async fn demoted_admin_is_refused_on_the_next_request() {
 
     server.cleanup().await;
 }
+
+#[tokio::test]
+#[serial]
+async fn context_tiers_are_written_by_workspace_admins_only() {
+    let server = common::TestServer::start().await;
+    let admin_id = seed_user(&server, "ws-admin", "admin").await;
+    let member_id = seed_user(&server, "ws-member", "member").await;
+    let url = server.url("/api/settings/context-tiers");
+    let body = json!({
+        "pacms_budget": {"low": 500, "medium": 1000, "high": 5000},
+        "context_k": {"low": 1, "medium": 5, "high": 20},
+        "compress_history": false,
+        "pool_size": 150,
+        "mandatory_recent": 3,
+        "compress_min_bytes": 1024,
+        "expected_updated_at": chrono::Utc::now(),
+    });
+    let put = |id: Uuid, name: &str| {
+        server
+            .client
+            .put(&url)
+            .bearer_auth(token(id, name, false))
+            .json(&body)
+    };
+
+    let member = put(member_id, "ws-member").send().await.unwrap().status();
+    assert_eq!(member, 403, "a member is refused");
+    let admin = put(admin_id, "ws-admin").send().await.unwrap().status();
+    assert!(
+        admin != 403 && admin != 401,
+        "an admin passes the gate, got {admin}"
+    );
+
+    server.cleanup().await;
+}

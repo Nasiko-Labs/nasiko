@@ -142,7 +142,7 @@ export interface FleetHealth {
 /**
  * Ratings for every visible agent. `enabled: false` (the Agents catalog without `?health=`) fetches and computes
  * nothing. There are no per-agent `/deployment` reads: the recent-crash rule was dropped (/ship review).
- * `fleetSeries: false` (anyone but a superuser) never reads the fleet-wide spend series, which isn't ACL-scoped
+ * `fleetSeries: false` (anyone but a workspace admin) never reads the fleet-wide spend series, which isn't ACL-scoped
  * (plans/feat-agent-centric.md eng "Health input contract"): there is no spike check then, only the ACL-scoped dashboards.
  */
 export function useFleetHealth(now: Date, enabled = true, fleetSeries = true): FleetHealth {

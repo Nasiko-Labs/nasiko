@@ -10,7 +10,9 @@ import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
+afterEach(() =>
+  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
+)
 
 const T = { timeout: 12000 }
 const c = copy.tiers
@@ -91,6 +93,17 @@ describe('Settings → Workspace → Optimization tiers', () => {
     // The settings nav has rendered (Secrets is every user's) before the absence is checked.
     expect(await screen.findByRole('link', { name: 'Secrets' }, T)).toBeInTheDocument()
     expect(screen.queryByRole('link', { name: c.title })).toBeNull()
+  })
+
+  it('a workspace admin who isn’t a superuser opens it from the Settings nav', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    const { router } = renderApp('/settings/secrets')
+    const link = await screen.findByRole('link', { name: c.title }, T)
+    await userEvent.click(link)
+    await waitFor(
+      () => expect(router.state.location.pathname).toBe('/settings/optimization-tiers'),
+      T,
+    )
   })
 
   it('an admin finds it under Workspace', async () => {

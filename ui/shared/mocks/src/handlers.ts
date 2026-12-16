@@ -3199,6 +3199,8 @@ export const mockCtx = {
   now: () => nowFn(),
   variant,
   superuser,
+  /** `AuthService::can_manage_users` for the signed-in user: a superuser or role `admin`. */
+  workspaceAdmin: () => managesUsers(sessionUser()),
   viewer,
   /** Who /api/me says is signed in (an edition may pin it): the `sub` a self-only route compares against. */
   sessionUser,

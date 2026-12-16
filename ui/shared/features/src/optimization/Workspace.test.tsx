@@ -11,7 +11,9 @@ import { server } from '@nasiko/testing/setup'
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
+afterEach(() =>
+  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
+)
 
 const T = { timeout: 12_000 }
 const footer = async () =>
@@ -54,6 +56,13 @@ describe('Workspace footer', () => {
     const f = await footer()
     expect(await within(f).findByText(copy.workspace.tiersFailed, {}, T)).toBeInTheDocument()
     expect(within(f).getByRole('button', { name: copy.retry })).toBeInTheDocument()
+  })
+
+  it('a workspace admin who isn’t a superuser sees it', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/optimization')
+    const f = await footer()
+    expect(await within(f).findByText(copy.workspace.tiers, {}, T)).toBeInTheDocument()
   })
 
   it('members never see it (R3A)', async () => {
