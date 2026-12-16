@@ -95,8 +95,8 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "s
 tower-http = { version = "0.6", features = ["cors", "trace", "decompression-zstd"] }
 
 # ─── OpenAPI docs ───────────────────────────────────────────────────────────
-utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-swagger-ui = { version = "9", features = ["axum"] }
+utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono"] }
+utoipa-swagger-ui = { version = "10", features = ["axum"] }
 
 # ─── Serialization ──────────────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
@@ -152,7 +152,7 @@ tar = "0.4"
 flate2 = "1"
 which = "7"
 include_dir = "0.7"
-ratatui = "0.29"
+ratatui = "0.30"
 crossterm = "0.29"
 tabled = { version = "0.21", features = ["ansi"] }
 # Already pulled in transitively via console (dialoguer's dep) at this exact version; declared
@@ -175,7 +175,10 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "contexts", "panic", "tracing", "tower", "tower-http", "tower-axum-matched-path", "ureq", "rustls", "logs"] }
 
 # ─── AWS ────────────────────────────────────────────────────────────────────
-aws-sdk-s3 = "1"
+# Default features minus `rustls`, which selects the legacy hyper 0.14 client on rustls 0.21 / rustls-webpki 0.101
+# (GHSA-82j2-j2ch-gfr8 and the rustls advisories, NAS-1750). `default-https-client` is the SDK's current
+# client on hyper 1 and rustls 0.23.
+aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
 aws-config = "1"
 
 # ─── Crypto ─────────────────────────────────────────────────────────────────
