@@ -5,7 +5,7 @@ description = "Deep analyst agent — stateful multi-step reasoning with LangGra
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "opentelemetry-api>=1.25.0",
+    "opentelemetry-api>=1.45.2",
     "opentelemetry-sdk>=1.25.0",
     "opentelemetry-distro>=0.46b0",
     "opentelemetry-exporter-otlp>=1.25.0",
@@ -19,12 +19,12 @@ dependencies = [
     "httpx>=0.28.1",
     "langgraph>=1.0,<2",
     "langgraph-checkpoint>=4.1,<5",
-    "langchain-openai>=0.1.0",
+    "langchain-openai>=1.1.14",
     "pydantic>=2.10.6",
     "python-dotenv>=1.1.0",
     "uvicorn>=0.34.2",
     "sse-starlette>=2.3.6",
-    "starlette>=0.46.2",
+    "starlette>=1.3.1",
     "a2a-sdk[http-server]==1.1.1",
 ]
 

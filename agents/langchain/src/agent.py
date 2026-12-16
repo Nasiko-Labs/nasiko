@@ -3,10 +3,11 @@ from collections.abc import AsyncIterable
 from typing import Any
 
 import httpx
-from langchain.agents import AgentExecutor, create_tool_calling_agent
-from langchain_core.prompts import ChatPromptTemplate
+from langchain.agents import create_agent
+from langchain_core.messages import AIMessage
 from langchain_core.tools import tool
 from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphRecursionError
 
 
 @tool
@@ -22,16 +23,16 @@ def search_wikipedia(query: str) -> str:
     return resp.json().get("extract", "No extract available.")
 
 
-PROMPT = ChatPromptTemplate.from_messages(
-    [
-        (
-            "system",
-            "You are a research assistant. Use the search_wikipedia tool to answer questions accurately and concisely.",
-        ),
-        ("human", "{input}"),
-        ("placeholder", "{agent_scratchpad}"),
-    ]
+SYSTEM_PROMPT = (
+    "You are a research assistant. Use the search_wikipedia tool to answer questions accurately and concisely."
 )
+
+# The tool-calling loop stops after 15 rounds of tool calls, as AgentExecutor's default
+# max_iterations did. Each round is a model step plus a tools step in the agent graph.
+MAX_ITERATIONS = 15
+RECURSION_LIMIT = 2 * MAX_ITERATIONS
+STOPPED_ANSWER = "Agent stopped due to iteration limit or time limit."
+NO_ANSWER = "No answer found."
 
 
 class ResearchAgent:
@@ -43,32 +44,37 @@ class ResearchAgent:
             api_key=os.getenv("OPENAI_API_KEY"),
             temperature=0,
         )
-        agent = create_tool_calling_agent(llm, [search_wikipedia], PROMPT)
-        self._executor = AgentExecutor(agent=agent, tools=[search_wikipedia], verbose=False)
+        self._agent = create_agent(llm, tools=[search_wikipedia], system_prompt=SYSTEM_PROMPT)
 
     async def stream(self, query: str, context_id: str) -> AsyncIterable[dict[str, Any]]:
-        yield {
-            "is_task_complete": False,
-            "require_user_input": False,
-            "content": "Researching...",
-        }
-        async for event in self._executor.astream_events({"input": query}, version="v2"):
-            if event["event"] == "on_tool_start":
-                yield {
-                    "is_task_complete": False,
-                    "require_user_input": False,
-                    "content": "Searching Wikipedia...",
-                }
-            elif event["event"] == "on_chain_end" and event.get("name") == "AgentExecutor":
-                output = event["data"]["output"].get("output", "No answer found.")
-                yield {
-                    "is_task_complete": True,
-                    "require_user_input": False,
-                    "content": output,
-                }
-                return
+        yield _progress("Researching...")
+        answer = NO_ANSWER
+        try:
+            async for update in self._agent.astream(
+                {"messages": [{"role": "user", "content": query}]},
+                {"recursion_limit": RECURSION_LIMIT},
+                stream_mode="updates",
+            ):
+                for message in _model_messages(update):
+                    if message.tool_calls:
+                        for _ in message.tool_calls:
+                            yield _progress("Searching Wikipedia...")
+                    else:
+                        answer = message.text or NO_ANSWER
+        except GraphRecursionError:
+            answer = STOPPED_ANSWER
         yield {
             "is_task_complete": True,
             "require_user_input": False,
-            "content": "No answer found.",
+            "content": answer,
         }
+
+
+def _progress(content: str) -> dict[str, Any]:
+    return {"is_task_complete": False, "require_user_input": False, "content": content}
+
+
+def _model_messages(update: dict[str, Any]) -> list[AIMessage]:
+    """The AI messages a `model` step added, in order; other steps add none."""
+    step = update.get("model") or {}
+    return [m for m in step.get("messages", []) if isinstance(m, AIMessage)]

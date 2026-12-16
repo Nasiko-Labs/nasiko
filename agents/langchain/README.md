@@ -1,10 +1,10 @@
 # LangChain Research Agent
 
-A Wikipedia research agent built with LangChain (direct tool-calling agent, not LangGraph), exposing the A2A protocol.
+A Wikipedia research agent built with LangChain 1.x (`create_agent`, which runs its tool-calling loop on LangGraph), exposing the A2A protocol.
 
 ## What it does
 
-Accepts a natural language question, uses a `create_tool_calling_agent` with gpt-4o and a Wikipedia search tool, and streams progress events back to the client.
+Accepts a natural language question, uses a `create_agent` tool-calling agent with gpt-4o and a Wikipedia search tool, and streams progress events back to the client.
 
 ## Environment variables
 

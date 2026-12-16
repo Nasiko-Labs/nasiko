@@ -9,8 +9,8 @@ RUN pip install --no-cache-dir \
     httpx>=0.28.1 \
     "langgraph>=1.0,<2" \
     "langgraph-checkpoint>=4.1,<5" \
-    langchain-openai>=0.1.0 \
-    langchain-core \
+    "langchain-openai>=1.1.14" \
+    "langchain-core>=1.2.22" \
     pydantic>=2.10.6 \
     python-dotenv>=1.1.0 \
     uvicorn>=0.34.2 \
