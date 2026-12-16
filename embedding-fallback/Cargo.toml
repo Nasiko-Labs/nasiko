@@ -1,0 +1,13 @@
+[package]
+name = "nasiko-embedding-fallback"
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+nasiko-config = { workspace = true }
+nasiko-embedder = { workspace = true }
+nasiko-utils = { workspace = true }
+async-trait = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+uuid = { workspace = true }

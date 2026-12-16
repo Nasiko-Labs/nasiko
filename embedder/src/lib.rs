@@ -14,6 +14,7 @@ mod breaker;
 mod local;
 mod manifest;
 mod matrix;
+mod provider;
 mod space;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -22,4 +23,7 @@ pub use assets::{AssetError, EmbeddingAssets};
 pub use breaker::Breaker;
 pub use local::{EmbedRole, LocalModel, LocalModelError, LocalModelSettings};
 pub use matrix::normalize;
+pub use provider::{
+    EmbedFailure, EmbedFailureKind, SearchEmbeddings, StoredEmbeddings, TwoStepSearchEmbeddings,
+};
 pub use space::{ProviderSpace, VectorLengthError};

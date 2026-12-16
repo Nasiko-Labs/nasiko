@@ -1,0 +1,460 @@
+//! Keeps embedding search working while the embedding provider is down.
+//!
+//! An [`EmbeddingFallback`] holds verified assets and a local model. For a provider whose space
+//! the assets cover, its embedding calls follow four rules:
+//!
+//! - a question, provider up: the provider's vector, shrunk to 384 numbers;
+//! - a question, provider down: the local model's vector, rotated into the same space;
+//! - an item to store, provider up: the provider's vector, as today;
+//! - an item to store, provider down: the local vector lifted to the provider's width, under
+//!   the space's lifted identity, so it is never re-embedded and shrinks back to its rotation.
+//!
+//! A question for a search in two steps (a first pass over the stored vectors, then a re-rank in
+//! the 384 space) gets both forms from the same call: the provider's vector and its shrink, or,
+//! with the provider down, the local vector lifted (as an item would be stored) and rotated.
+//!
+//! "Down" means the call failed or took longer than its time limit: the provider timeout for a
+//! question, plus [`nasiko_config::STORAGE_TIME_PER_TEXT`] for each item stored, so a large batch
+//! on a healthy provider is never taken for an outage. After that, calls of the same kind
+//! (questions, or items to store) go straight to the local model for the breaker's window; each
+//! kind has its own breaker, so a slow storage batch never moves questions to the local model.
+//!
+//! What a failure means decides what happens next ([`EmbedFailureKind`]):
+//!
+//! - the provider is down (a timeout, a failed connection, 408, 409, 429 or a 5xx): the rules
+//!   above, logged as a warning;
+//! - our setup is wrong (401, 402, 403 or 404: a bad key, no access, an unknown model): the same
+//!   rules, so search and storage keep working, but logged as an error, since it won't pass until
+//!   someone fixes the key or the model;
+//! - the provider refused this request (any other 4xx, such as an input that's too long): the
+//!   caller gets the error, as without the fallback, and no breaker opens, so one bad request
+//!   can't move everyone else's calls to the local model.
+//!
+//! The provider is anything that implements [`EmbeddingProvider`]; whose key it embeds with is a
+//! [`KeyOwner`].
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use nasiko_config::{EmbeddingFallbackConfig, embedding_storage_timeout};
+use nasiko_embedder::{
+    Breaker, EmbedFailure, EmbedFailureKind, EmbedRole, EmbeddingAssets, LocalModel, ProviderSpace,
+    SearchEmbeddings, StoredEmbeddings, TwoStepSearchEmbeddings,
+};
+use uuid::Uuid;
+
+/// Most users' keys whose breakers are kept between requests. When the map is full, keys whose
+/// breakers are idle make room first; past that, a key gets breakers for its request only.
+const MAX_KEY_BREAKERS: usize = 10_000;
+
+/// The provider's embedding call, as the fallback asks it.
+#[async_trait]
+pub trait EmbeddingProvider: Send + Sync {
+    /// `texts` embedded by the provider, in input order; a failure sorted by what it means.
+    async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedFailure>;
+}
+
+/// One breaker per call kind, so a failure of one kind never moves the other to the local model.
+pub struct Breakers {
+    search: Breaker,
+    storage: Breaker,
+}
+
+impl Breakers {
+    fn new(open_for: Duration) -> Self {
+        Self {
+            search: Breaker::new(open_for),
+            storage: Breaker::new(open_for),
+        }
+    }
+
+    /// Both idle: closed, or past their window with no probe out. Idle breakers act exactly as new
+    /// ones, so dropping them loses nothing.
+    fn idle(&self) -> bool {
+        self.search.is_idle() && self.storage.is_idle()
+    }
+}
+
+/// Whose key a call embeds with: which breakers it runs under, and whom a failure log names.
+#[derive(Clone, Copy)]
+pub enum KeyOwner<'a> {
+    /// The platform's key, under the fallback's own breakers.
+    Platform,
+    /// A user's own key, under its breakers from [`EmbeddingFallback::breakers_for_key`].
+    User {
+        breakers: &'a Breakers,
+        user_id: Uuid,
+    },
+}
+
+/// The verified assets, the local model, and when to use it.
+pub struct EmbeddingFallback {
+    assets: EmbeddingAssets,
+    local_model: Arc<dyn LocalModel>,
+    /// The platform provider's breakers. A user's own key has its own, kept in `key_breakers`, so
+    /// one failing key never sends everyone else's calls to the local model.
+    breakers: Breakers,
+    /// Each user key's breakers, by its credential fingerprint, kept between requests: a key that
+    /// failed stays on the local model for its window, however many requests follow.
+    key_breakers: Mutex<HashMap<u64, Arc<Breakers>>>,
+    max_key_breakers: usize,
+    breaker_open: Duration,
+    provider_timeout: Duration,
+}
+
+/// What came of asking the provider.
+enum ProviderAnswer {
+    Vectors(Vec<Vec<f32>>),
+    /// It's down, or our setup is wrong: it failed or timed out just now.
+    Failed(EmbedFailure),
+    /// It refused this request: the caller gets the error.
+    Refused(String),
+    /// It failed recently, so it wasn't asked.
+    Skipped,
+}
+
+/// A question's vectors from one embedding call, before they are put into any space.
+enum QuestionVectors {
+    Provider(Vec<Vec<f32>>),
+    /// The provider was down, so the local model made them.
+    Local(Vec<Vec<f32>>),
+}
+
+impl EmbeddingFallback {
+    pub fn new(
+        assets: EmbeddingAssets,
+        local_model: Arc<dyn LocalModel>,
+        config: &EmbeddingFallbackConfig,
+    ) -> Self {
+        Self::with_timings(
+            assets,
+            local_model,
+            config.provider_timeout,
+            config.breaker_open,
+        )
+    }
+
+    /// [`Self::new`] with the provider timeout and breaker window given directly.
+    pub fn with_timings(
+        assets: EmbeddingAssets,
+        local_model: Arc<dyn LocalModel>,
+        provider_timeout: Duration,
+        breaker_open: Duration,
+    ) -> Self {
+        Self {
+            assets,
+            local_model,
+            breakers: Breakers::new(breaker_open),
+            key_breakers: Mutex::new(HashMap::new()),
+            max_key_breakers: MAX_KEY_BREAKERS,
+            breaker_open,
+            provider_timeout,
+        }
+    }
+
+    /// Keeps at most `max` users' keys' breakers, for tests of a full map.
+    #[doc(hidden)]
+    pub fn with_max_key_breakers(mut self, max: usize) -> Self {
+        self.max_key_breakers = max;
+        self
+    }
+
+    /// The space of the provider identity `identity` stores under, if the assets cover it.
+    pub fn space(&self, identity: &str) -> Option<&ProviderSpace> {
+        self.assets.space_storing(identity)
+    }
+
+    /// The breakers of the key with this fingerprint, kept between requests; new ones, for this
+    /// request only, without a fingerprint or when every kept key is still in a window.
+    pub fn breakers_for_key(&self, fingerprint: Option<u64>) -> Arc<Breakers> {
+        let fresh = || Arc::new(Breakers::new(self.breaker_open));
+        let Some(fingerprint) = fingerprint else {
+            return fresh();
+        };
+        let mut kept = self
+            .key_breakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(breakers) = kept.get(&fingerprint) {
+            return Arc::clone(breakers);
+        }
+        if kept.len() >= self.max_key_breakers {
+            kept.retain(|_, breakers| !breakers.idle());
+            if kept.len() >= self.max_key_breakers {
+                return fresh();
+            }
+        }
+        Arc::clone(kept.entry(fingerprint).or_insert_with(fresh))
+    }
+
+    /// How many users' keys' breakers are kept, for tests.
+    #[doc(hidden)]
+    pub fn kept_keys(&self) -> usize {
+        self.key_breakers
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// How long storing `texts` items may take before the provider counts as down.
+    pub fn storage_timeout(&self, texts: usize) -> Duration {
+        embedding_storage_timeout(self.provider_timeout, texts)
+    }
+
+    fn breakers<'a>(&'a self, key: KeyOwner<'a>) -> &'a Breakers {
+        match key {
+            KeyOwner::Platform => &self.breakers,
+            KeyOwner::User { breakers, .. } => breakers,
+        }
+    }
+
+    async fn ask_provider(
+        &self,
+        breaker: &Breaker,
+        timeout: Duration,
+        provider: &dyn EmbeddingProvider,
+        texts: &[String],
+    ) -> ProviderAnswer {
+        if !breaker.should_try_provider() {
+            return ProviderAnswer::Skipped;
+        }
+        match tokio::time::timeout(timeout, provider.embed(texts)).await {
+            Ok(Ok(vectors)) => {
+                breaker.record_success();
+                ProviderAnswer::Vectors(vectors)
+            }
+            // It answered, so it's up: the request was at fault, not the provider.
+            Ok(Err(failure)) if failure.kind == EmbedFailureKind::Request => {
+                breaker.record_success();
+                ProviderAnswer::Refused(failure.message)
+            }
+            Ok(Err(failure)) => {
+                breaker.record_failure();
+                ProviderAnswer::Failed(failure)
+            }
+            Err(_) => {
+                breaker.record_failure();
+                ProviderAnswer::Failed(EmbedFailure::new(
+                    EmbedFailureKind::Outage,
+                    format!("no answer within {} s", timeout.as_secs_f32()),
+                ))
+            }
+        }
+    }
+
+    /// The local model's vectors, run on a blocking thread: a text takes milliseconds of CPU.
+    pub async fn local_vectors(
+        &self,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        let model = Arc::clone(&self.local_model);
+        let texts = texts.to_vec();
+        tokio::task::spawn_blocking(move || model.embed(&texts, role))
+            .await
+            .map_err(|error| format!("local embedding task failed: {error}"))?
+            .map_err(|error| error.to_string())
+    }
+
+    /// The space for `identity`, or an error for one the assets don't cover.
+    fn covered(&self, identity: &str) -> Result<&ProviderSpace, String> {
+        self.space(identity)
+            .ok_or_else(|| format!("the embedding fallback doesn't cover {identity}"))
+    }
+
+    /// Logs a provider failure that moved `calls` (questions, or items to store) to the local
+    /// model. The breaker then skips the provider for the rest of its window, so this logs at most
+    /// once per window and call kind. Our setup being wrong won't pass on its own, so it's an
+    /// error, naming whose key failed.
+    fn log_failure(
+        &self,
+        identity: &str,
+        owner: KeyOwner<'_>,
+        calls: &'static str,
+        failure: &EmbedFailure,
+    ) {
+        let (key, user_id) = match owner {
+            KeyOwner::Platform => ("platform", None),
+            KeyOwner::User { user_id, .. } => ("user", Some(user_id)),
+        };
+        let reason = nasiko_utils::redact::redact_text(&failure.message);
+        match failure.kind {
+            EmbedFailureKind::Setup => tracing::error!(
+                %identity, key, ?user_id, calls, %reason,
+                "embedding provider rejected the key, its access or the model; using the local model until it's fixed"
+            ),
+            EmbedFailureKind::Outage | EmbedFailureKind::Request => tracing::warn!(
+                %identity, key, ?user_id, calls, %reason,
+                "embedding provider unavailable; using the local model"
+            ),
+        }
+    }
+
+    /// Logs a request the provider refused, which the caller gets as an error.
+    fn log_refusal(&self, identity: &str, calls: &'static str, message: &str) {
+        let reason = nasiko_utils::redact::redact_text(message);
+        tracing::warn!(%identity, calls, %reason, "embedding provider refused the request");
+    }
+
+    /// `texts` as questions, under the question breaker: the provider's vectors, or the local
+    /// model's when the provider is down. A request the provider refused is the caller's error.
+    async fn question_vectors(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        owner: KeyOwner<'_>,
+        identity: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<QuestionVectors, String> {
+        match self
+            .ask_provider(
+                &self.breakers(owner).search,
+                self.provider_timeout,
+                provider,
+                texts,
+            )
+            .await
+        {
+            ProviderAnswer::Vectors(vectors) => Ok(QuestionVectors::Provider(vectors)),
+            ProviderAnswer::Refused(message) => {
+                self.log_refusal(identity, "search", &message);
+                Err(message)
+            }
+            answer => {
+                if let ProviderAnswer::Failed(failure) = &answer {
+                    self.log_failure(identity, owner, "search", failure);
+                }
+                Ok(QuestionVectors::Local(
+                    self.local_vectors(texts, role).await?,
+                ))
+            }
+        }
+    }
+
+    /// `texts` as vectors to search the 384 space with, for a provider `identity` the assets
+    /// cover: the provider's shrunk, or, with it down, the local model's rotated.
+    pub async fn embed_for_search(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        owner: KeyOwner<'_>,
+        identity: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<SearchEmbeddings, String> {
+        let space = self.covered(identity)?;
+        match self
+            .question_vectors(provider, owner, identity, texts, role)
+            .await?
+        {
+            QuestionVectors::Provider(vectors) => Ok(SearchEmbeddings {
+                vectors: each(&vectors, |v| space.shrink(v))?,
+                local: false,
+            }),
+            QuestionVectors::Local(vectors) => Ok(SearchEmbeddings {
+                vectors: each(&vectors, |v| space.rotate(v))?,
+                local: true,
+            }),
+        }
+    }
+
+    /// The provider up: its own vectors for the first pass, shrunk for the re-rank. Down: the local
+    /// vectors lifted to the stored width for the first pass (`P⁺ · R · a`, as a lifted item is
+    /// stored), rotated for the re-rank. One call either way, under the question breaker.
+    pub async fn embed_for_two_step_search(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        owner: KeyOwner<'_>,
+        identity: &str,
+        texts: &[String],
+        role: EmbedRole,
+    ) -> Result<TwoStepSearchEmbeddings, String> {
+        let space = self.covered(identity)?;
+        match self
+            .question_vectors(provider, owner, identity, texts, role)
+            .await?
+        {
+            QuestionVectors::Provider(vectors) => Ok(TwoStepSearchEmbeddings {
+                search: Some(each(&vectors, |v| space.shrink(v))?),
+                stored: vectors,
+                local: false,
+            }),
+            QuestionVectors::Local(vectors) => Ok(TwoStepSearchEmbeddings {
+                stored: each(&vectors, |v| space.lift(v))?,
+                search: Some(each(&vectors, |v| space.rotate(v))?),
+                local: true,
+            }),
+        }
+    }
+
+    /// `texts` as vectors to store, for a provider `identity` the assets cover: the provider's
+    /// under `identity`, or, with it down, the local model's lifted, under the lifted identity.
+    pub async fn embed_for_storage(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        owner: KeyOwner<'_>,
+        identity: &str,
+        texts: &[String],
+    ) -> Result<StoredEmbeddings, String> {
+        let space = self.covered(identity)?;
+        match self
+            .ask_provider(
+                &self.breakers(owner).storage,
+                self.storage_timeout(texts.len()),
+                provider,
+                texts,
+            )
+            .await
+        {
+            ProviderAnswer::Vectors(vectors) => Ok(StoredEmbeddings {
+                vectors,
+                identity: identity.to_owned(),
+            }),
+            ProviderAnswer::Refused(message) => {
+                self.log_refusal(identity, "storage", &message);
+                Err(message)
+            }
+            answer => {
+                if let ProviderAnswer::Failed(failure) = &answer {
+                    self.log_failure(identity, owner, "storage", failure);
+                }
+                let vectors = self.local_vectors(texts, EmbedRole::Item).await?;
+                Ok(StoredEmbeddings {
+                    vectors: each(&vectors, |v| space.lift(v))?,
+                    identity: space.lifted_identity().to_owned(),
+                })
+            }
+        }
+    }
+}
+
+/// Where the installed [`EmbeddingFallback`] lives, shared by everything that embeds through it.
+/// Empty until a binary that carries the assets installs one.
+#[derive(Default)]
+pub struct EmbeddingFallbackSlot(RwLock<Option<Arc<EmbeddingFallback>>>);
+
+impl EmbeddingFallbackSlot {
+    pub fn install(&self, fallback: EmbeddingFallback) {
+        *self.0.write().expect("embedding fallback lock poisoned") = Some(Arc::new(fallback));
+    }
+
+    /// The installed fallback, if any.
+    pub fn current(&self) -> Option<Arc<EmbeddingFallback>> {
+        self.0
+            .read()
+            .expect("embedding fallback lock poisoned")
+            .clone()
+    }
+}
+
+/// Applies a space operation to every vector; the first one of the wrong width fails them all.
+fn each<E: std::fmt::Display>(
+    vectors: &[Vec<f32>],
+    operation: impl Fn(&[f32]) -> Result<Vec<f32>, E>,
+) -> Result<Vec<Vec<f32>>, String> {
+    vectors
+        .iter()
+        .map(|vector| operation(vector).map_err(|error| error.to_string()))
+        .collect()
+}
