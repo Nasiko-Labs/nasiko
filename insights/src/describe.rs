@@ -8,7 +8,7 @@ use std::sync::LazyLock;
 
 use crate::catalog::lance_sql_type;
 use crate::limits::LIMITS;
-use crate::spec::{self, ColumnDoc, Example, LanceDataset, PgView, Scope, Split, ViewKind};
+use crate::spec::{self, ColumnDoc, Example, LanceDataset, PgView, Split, ViewKind};
 use crate::{CATALOG_TOOL, LANCE_QUERY_TOOL, PG_QUERY_TOOL};
 
 /// `insights_catalog`'s description.
@@ -33,8 +33,9 @@ static LANCE_QUERY: LazyLock<String> = LazyLock::new(lance_query_text);
 fn catalog_text() -> String {
     format!(
         "Describe what {PG_QUERY_TOOL} and {LANCE_QUERY_TOOL} can read: the Postgres views and \
-         Lance datasets with every column's type and unit, each dataset's hot_from and cold_max \
-         (where Postgres takes over from Lance), the join keys, the limits and example queries. \
+         Lance datasets with every column's type and unit, each dataset's cold_max (its newest \
+         row in Lance) and hot_from (the first instant not in Lance, where Postgres takes over), \
+         the join keys, the limits and example queries. \
          Call it before writing an insights query. Read-only; it returns no user data."
     )
 }
@@ -43,10 +44,10 @@ fn pg_query_text() -> String {
     [
         format!(
             "Run one read-only SELECT (Postgres SQL) on the insights views: usage, spend, tool \
-             calls, savings, flows and chat metadata. Only rows of users you may see come back; \
-             no query can widen that.\n\n\
-             Call {CATALOG_TOOL} first: it lists every column, and each dataset's hot_from, where \
-             these views take over from {LANCE_QUERY_TOOL}."
+             calls, savings, history selection, settings changes, flows and chat metadata. Only \
+             rows of users you may see come back; no query can widen that.\n\n\
+             Call {CATALOG_TOOL} first: it lists every column, and each dataset's hot_from, the \
+             first instant not yet in {LANCE_QUERY_TOOL}'s tier, where these views take over."
         ),
         section(
             "Views (time column, then key columns with [unit])",
@@ -61,26 +62,23 @@ fn pg_query_text() -> String {
         section(
             "Choosing where to read",
             [
-                "Totals over any range: insights.trace_spend covers all history in one query. \
-                 Savings: insights.token_savings_daily holds tiered days and insights.token_savings \
-                 the days after."
-                    .to_string(),
                 format!(
-                    "Rows, percentiles and columns no total keeps: a hot view holds rows since its \
-                     dataset's hot_from only. For earlier rows call {LANCE_QUERY_TOOL} for \
-                     [from, hot_from) and this tool for [hot_from, to), then combine; never query \
-                     a period in both."
+                    "Totals over any range: {} each cover all history in one query. Savings: \
+                     insights.token_savings_daily holds tiered days and insights.token_savings \
+                     the rows after.",
+                    all_history_views()
+                ),
+                format!(
+                    "Rows, percentiles and columns no total keeps: the hot views of {} hold rows \
+                     from their dataset's hot_from on only. For earlier rows call \
+                     {LANCE_QUERY_TOOL} for [from, hot_from) and this tool for [hot_from, to), \
+                     then combine; never query a period in both.",
+                    names_with_split(&[Split::ByTime])
                 ),
                 format!(
                     "{} are not split by time: query both tools over the whole range and keep one \
                      row per row_key.",
                     names_with_split(&[Split::BySession, Split::ByFlow])
-                ),
-                own_rows_line(
-                    spec::PG_VIEWS
-                        .iter()
-                        .filter(|v| v.scope == Scope::OwnRows)
-                        .map(|v| v.name),
                 ),
             ],
         ),
@@ -105,8 +103,8 @@ fn lance_query_text() -> String {
             "Run one read-only SQL query (DataFusion SQL) on the cold tier: rows that have moved \
              out of Postgres into Lance, kept forever. Joins across tables are allowed. Only rows \
              of users you may see come back; no query can widen that.\n\n\
-             Call {CATALOG_TOOL} first: it lists every column, and each table's hot_from and \
-             cold_max."
+             Call {CATALOG_TOOL} first: it lists every column, and each table's cold_max (its \
+             newest row here) and hot_from (the first instant not here)."
         ),
         section(
             "Tables (time column, then key columns with [unit])",
@@ -124,6 +122,12 @@ fn lance_query_text() -> String {
                 "Every query must filter each table's time column, e.g. started_at >= TIMESTAMP \
                  '2026-06-01 00:00:00'."
                     .to_string(),
+                format!(
+                    "A range longer than {} days also needs = or IN on user_id, agent_id or \
+                     session_id, or it is refused (\"narrow the query: add user/agent filter or \
+                     shorten the range\").",
+                    LIMITS.lance_max_days_without_id_filter
+                ),
                 "Ids are text here (uuid in Postgres).".to_string(),
                 "Percentiles: approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)."
                     .to_string(),
@@ -135,11 +139,12 @@ fn lance_query_text() -> String {
             "Choosing where to read",
             [
                 format!(
-                    "{}: rows before hot_from are here, later ones in the hot view; query this \
-                     tool for [from, hot_from) and {PG_QUERY_TOOL} for [hot_from, to), then \
-                     combine; never query a period in both. Totals over any range are cheaper \
-                     from insights.trace_spend.",
-                    names_with_split(&[Split::ByTime])
+                    "{}: rows up to cold_max are here, rows from hot_from (cold_max + 1 µs) on \
+                     are in the hot view; query this tool for [from, hot_from) and \
+                     {PG_QUERY_TOOL} for [hot_from, to), then combine; never query a period in \
+                     both. Totals over any range are cheaper from {}.",
+                    names_with_split(&[Split::ByTime]),
+                    all_history_views()
                 ),
                 format!(
                     "{}: not split by time; query both tools over the whole range and keep one row \
@@ -147,12 +152,6 @@ fn lance_query_text() -> String {
                     names_with_split(&[Split::BySession, Split::ByFlow])
                 ),
                 format!("{}: only here.", names_with_split(&[Split::ColdOnly])),
-                own_rows_line(
-                    spec::LANCE_DATASETS
-                        .iter()
-                        .filter(|d| d.scope == Scope::OwnRows)
-                        .map(|d| d.name),
-                ),
             ],
         ),
         examples_section(LANCE_QUERY_TOOL),
@@ -200,10 +199,12 @@ fn key_columns<'a>(
 }
 
 fn view_line(v: &PgView) -> String {
-    let coverage = match v.kind {
-        ViewKind::AllHistory => "all history",
-        ViewKind::Hot => "hot rows, since hot_from",
-        ViewKind::TieredRollup => "tiered days, before hot_from",
+    let split = v.dataset.and_then(spec::dataset).map(|d| d.split);
+    let coverage = match (v.kind, split) {
+        (ViewKind::AllHistory, _) => "all history",
+        (ViewKind::TieredRollup, _) => "tiered days, before hot_from",
+        (ViewKind::Hot, Some(Split::ByTime)) => "hot rows, from hot_from on",
+        (ViewKind::Hot, _) => "hot rows; not split by time",
     };
     let time_type = v.column(v.time_column).map_or("", |c| c.sql_type);
     let keys = key_columns(
@@ -253,13 +254,14 @@ fn names_with_split(splits: &[Split]) -> String {
         .join(", ")
 }
 
-/// The line naming the relations that return the caller's own rows only.
-fn own_rows_line<'a>(names: impl Iterator<Item = &'a str>) -> String {
-    let names: Vec<&str> = names.collect();
-    format!(
-        "Your own conversations only, superusers included: {}.",
-        names.join(", ")
-    )
+/// The views that cover all history in one query, as one phrase.
+fn all_history_views() -> String {
+    spec::PG_VIEWS
+        .iter()
+        .filter(|v| v.kind == ViewKind::AllHistory)
+        .map(|v| v.name)
+        .collect::<Vec<_>>()
+        .join(", ")
 }
 
 fn examples_section(tool: &str) -> String {
@@ -273,7 +275,7 @@ fn examples_section(tool: &str) -> String {
 fn result_and_retry() -> String {
     format!(
         "Result: {{rows, columns, meta}}. On an error, read its code, message and hint, fix the \
-         query and retry, at most {} times; then report the error.",
+         query and retry, at most {} times; then call {CATALOG_TOOL} or ask the user.",
         LIMITS.max_retries
     )
 }

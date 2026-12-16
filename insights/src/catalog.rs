@@ -7,15 +7,13 @@
 use std::collections::HashMap;
 
 use arrow_schema::DataType;
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
 
 use crate::limits::{LIMITS, Limits};
-use crate::spec::{
-    self, ColumnDoc, Example, JoinKey, LanceDataset, PgView, Scope, Split, Unit, ViewKind,
-};
+use crate::spec::{self, ColumnDoc, Example, JoinKey, LanceDataset, PgView, Split, Unit, ViewKind};
 
 /// The newest tiered row per `tier_batches.table_name`, which is every cold dataset's
 /// `cold_max`, read at once (`EventStore::cold_max` generalised, TECH-2026-050 INS-11).
@@ -74,7 +72,6 @@ pub struct ViewEntry {
     pub kind: ViewKind,
     pub grain: &'static str,
     pub time_column: &'static str,
-    pub scope: Scope,
     /// The Lance dataset holding these rows once tiered.
     pub lance_dataset: Option<&'static str>,
     pub columns: Vec<ColumnEntry>,
@@ -86,11 +83,11 @@ pub struct DatasetEntry {
     pub note: &'static str,
     pub time_column: &'static str,
     pub split: Split,
-    pub scope: Scope,
     /// The newest row in Lance; `null` until the first batch is tiered.
     pub cold_max: Option<DateTime<Utc>>,
-    /// Where Postgres takes over, set only when `split` is `by_time`: rows before it are here,
-    /// rows from it on are in `hot_view`. Equal to `cold_max`.
+    /// Where Postgres takes over, set only when `split` is `by_time`: the first instant not in
+    /// Lance, one microsecond after `cold_max`. Rows before it are here, rows from it on are in
+    /// `hot_view`.
     pub hot_from: Option<DateTime<Utc>>,
     /// The `insights.*` view holding this dataset's hot rows.
     pub hot_view: Option<&'static str>,
@@ -179,7 +176,6 @@ fn view_entry(v: &PgView) -> ViewEntry {
         kind: v.kind,
         grain: v.grain,
         time_column: v.time_column,
-        scope: v.scope,
         lance_dataset: v.dataset,
         columns: v
             .columns
@@ -195,9 +191,8 @@ fn dataset_entry(d: &LanceDataset, cold_max: Option<DateTime<Utc>>) -> DatasetEn
         note: d.note,
         time_column: d.time_column,
         split: d.split,
-        scope: d.scope,
         cold_max,
-        hot_from: cold_max.filter(|_| d.split == Split::ByTime),
+        hot_from: cold_max.filter(|_| d.split == Split::ByTime).map(hot_from),
         hot_view: d.hot_view,
         how_to_query: how_to_query(d.split, cold_max.is_some()),
         row_key: d.row_key.to_vec(),
@@ -208,6 +203,13 @@ fn dataset_entry(d: &LanceDataset, cold_max: Option<DateTime<Utc>>) -> DatasetEn
             .map(|(doc, ty)| column_entry(doc, lance_sql_type(&ty)))
             .collect(),
     }
+}
+
+/// The first instant after `cold_max`. `cold_max` is the newest tiered row's own time, and that
+/// row has left Postgres, so a split at `cold_max` itself would miss it. Timestamps are
+/// microseconds in both tiers, so nothing falls between the two.
+pub fn hot_from(cold_max: DateTime<Utc>) -> DateTime<Utc> {
+    cold_max + TimeDelta::microseconds(1)
 }
 
 fn join_key_entry(k: &JoinKey) -> JoinKeyEntry {
@@ -240,11 +242,14 @@ mod tests {
     }
 
     #[test]
-    fn a_by_time_dataset_turns_hot_at_its_newest_tiered_row() {
+    fn a_by_time_dataset_turns_hot_just_after_its_newest_tiered_row() {
         let catalog = build(&bounds(&[("tool_calls", 14)]), at(15));
         let tool_calls = entry(&catalog, "tool_calls");
         assert_eq!(tool_calls.cold_max, Some(at(14)));
-        assert_eq!(tool_calls.hot_from, Some(at(14)));
+        assert_eq!(
+            tool_calls.hot_from,
+            Some(at(14) + TimeDelta::microseconds(1))
+        );
         assert_eq!(tool_calls.hot_view, Some("insights.tool_calls"));
         assert!(tool_calls.how_to_query.contains("[from, hot_from)"));
     }
@@ -355,7 +360,8 @@ mod tests {
             .find(|d| d["name"] == "tool_calls")
             .unwrap();
         assert_eq!(tool_calls["split"], "by_time");
-        assert_eq!(tool_calls["hot_from"], tool_calls["cold_max"]);
+        assert_eq!(tool_calls["cold_max"], "2026-11-14T03:00:00Z");
+        assert_eq!(tool_calls["hot_from"], "2026-11-14T03:00:00.000001Z");
         assert_eq!(json["limits"]["max_rows"], LIMITS.max_rows);
     }
 

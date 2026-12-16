@@ -70,7 +70,10 @@ async fn bounds_are_each_tables_newest_live_batch() {
 
     let catalog = catalog::load(&db).await.unwrap();
     let entry = |n: &str| catalog.lance.iter().find(|d| d.name == n).unwrap().clone();
-    assert_eq!(entry("tool_calls").hot_from, Some(day(12)));
+    assert_eq!(
+        entry("tool_calls").hot_from,
+        Some(day(12) + Duration::microseconds(1))
+    );
     assert_eq!(entry("flow_participants").cold_max, Some(day(3)));
     assert_eq!(entry("trace_usage").hot_from, None);
 

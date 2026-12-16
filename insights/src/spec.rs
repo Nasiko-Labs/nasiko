@@ -8,7 +8,8 @@
 
 use arrow_schema::{DataType, SchemaRef};
 use nasiko_event_store::{
-    chat_messages, flow_participants, flows, token_savings, token_usage, tool_calls, trace_usage,
+    chat_messages, context_reports, flow_participants, flows, token_savings, token_usage,
+    tool_calls, trace_usage, user_setting_changes,
 };
 use schemars::JsonSchema;
 use serde::Serialize;
@@ -36,18 +37,6 @@ impl Unit {
             Unit::Count => "count",
         }
     }
-}
-
-/// Whose rows a view or dataset returns. The tools apply it from the caller's identity; no
-/// argument can widen it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Scope {
-    /// The users the caller may see: themselves, the members they manage, everyone for a
-    /// superuser.
-    VisibleUsers,
-    /// The caller's own rows only, superusers included: a conversation is its owner's alone.
-    OwnRows,
 }
 
 /// How a dataset's rows move from Postgres to Lance, which decides how a range is queried.
@@ -145,7 +134,6 @@ pub struct LanceDataset {
     pub bounds_table: &'static str,
     pub time_column: &'static str,
     pub split: Split,
-    pub scope: Scope,
     /// The `insights.*` view holding the same rows while they are hot.
     pub hot_view: Option<&'static str>,
     /// The columns naming one row, to keep one copy when both tiers are read.
@@ -183,8 +171,9 @@ impl LanceDataset {
 }
 
 /// A view in the `insights` schema. The views' migration creates exactly these, each limited
-/// to the rows of its [`Scope`]; rollup views map the nil UUID and `''` keys back to NULL, as
-/// `trace_spend` does.
+/// to the rows of the users the caller may see (TECH-2026-050 §7: a member's own, every row for
+/// a superuser; rows with no user for admins only); rollup views map the nil UUID and `''` keys
+/// back to NULL, as `trace_spend` does.
 #[derive(Debug, Clone, Copy)]
 pub struct PgView {
     pub name: &'static str,
@@ -192,7 +181,6 @@ pub struct PgView {
     pub kind: ViewKind,
     pub grain: &'static str,
     pub time_column: &'static str,
-    pub scope: Scope,
     /// The Lance dataset holding these rows once tiered; `None` for an all-history view.
     pub dataset: Option<&'static str>,
     pub columns: &'static [PgColumn],
@@ -243,7 +231,6 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         bounds_table: trace_usage::TABLE,
         time_column: "started_at",
         split: Split::ByTime,
-        scope: Scope::VisibleUsers,
         hot_view: Some("insights.trace_usage"),
         row_key: &["trace_id", "agent_name"],
         exposed: &[
@@ -251,7 +238,7 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
             c("agent_name").key(),
             c("session_id").key(),
             c("agent_id").key(),
-            c("user_id").key(),
+            c("user_id").key().note(UNATTRIBUTED_NOTE),
             c("model").key(),
             c("provider"),
             c("input_tokens").unit(Unit::Tokens).key(),
@@ -279,13 +266,12 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         bounds_table: tool_calls::TABLE,
         time_column: "started_at",
         split: Split::ByTime,
-        scope: Scope::VisibleUsers,
         hot_view: Some("insights.tool_calls"),
         row_key: &["trace_id", "call_id"],
         exposed: &[
             c("trace_id").key(),
             c("call_id"),
-            c("user_id").key(),
+            c("user_id").key().note(UNATTRIBUTED_NOTE),
             c("agent_id").key(),
             c("agent_name").key(),
             c("session_id").key(),
@@ -313,7 +299,6 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         bounds_table: token_savings::TABLE,
         time_column: "created_at",
         split: Split::ByTime,
-        scope: Scope::VisibleUsers,
         hot_view: Some("insights.token_savings"),
         row_key: &["id"],
         exposed: &[
@@ -341,12 +326,61 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         schema: token_savings::schema,
     },
     LanceDataset {
+        name: context_reports::TABLE,
+        note: "One row per request that ran history selection: how much conversation history it chose from and how much it kept. Tokens are estimated from bytes.",
+        bounds_table: context_reports::TABLE,
+        time_column: "created_at",
+        split: Split::ByTime,
+        hot_view: Some("insights.context_reports"),
+        row_key: &["id"],
+        exposed: &[
+            c("id"),
+            c("user_id").key(),
+            c("agent_id").key(),
+            c("session_id").key(),
+            c("trace_id").key(),
+            c("span_id"),
+            c("strategy").key().note(STRATEGY_NOTE),
+            c("level").key().note(LEVEL_NOTE),
+            c("budget").unit(Unit::Tokens).note(BUDGET_NOTE),
+            c("fallback").note(FALLBACK_NOTE),
+            c("pool_messages").unit(Unit::Count).key().note(POOL_NOTE),
+            c("pool_tokens").unit(Unit::Tokens).key().note(POOL_NOTE),
+            c("kept_messages").unit(Unit::Count).key().note(KEPT_NOTE),
+            c("kept_tokens").unit(Unit::Tokens).key().note(KEPT_NOTE),
+            c("compressed_bytes_saved").unit(Unit::Bytes),
+            c("created_at").key(),
+        ],
+        excluded: &["batch_id"],
+        indexes: &context_reports::INDEXES,
+        schema: context_reports::schema,
+    },
+    LanceDataset {
+        name: user_setting_changes::TABLE,
+        note: "One row per change a user made to their chat-context settings.",
+        bounds_table: user_setting_changes::TABLE,
+        time_column: "changed_at",
+        split: Split::ByTime,
+        hot_view: Some("insights.user_setting_changes"),
+        row_key: &["id"],
+        exposed: &[
+            c("id"),
+            c("user_id").key(),
+            c("field").key().note(SETTING_FIELD_NOTE),
+            c("from_value").key(),
+            c("to_value").key(),
+            c("changed_at").key(),
+        ],
+        excluded: &["batch_id"],
+        indexes: &user_setting_changes::INDEXES,
+        schema: user_setting_changes::schema,
+    },
+    LanceDataset {
         name: flows::TABLE,
         note: "One row per multi-agent flow: one request as it passed through agents.",
         bounds_table: flows::TABLE,
         time_column: "created_at",
         split: Split::ByFlow,
-        scope: Scope::VisibleUsers,
         hot_view: Some("insights.flows"),
         row_key: &["flow_id"],
         exposed: &[
@@ -379,7 +413,6 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         bounds_table: flows::TABLE,
         time_column: "created_at",
         split: Split::ByFlow,
-        scope: Scope::VisibleUsers,
         hot_view: Some("insights.flow_participants"),
         row_key: &["flow_id", "agent_id"],
         exposed: &[
@@ -398,7 +431,6 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         bounds_table: chat_messages::TABLE,
         time_column: "timestamp",
         split: Split::BySession,
-        scope: Scope::OwnRows,
         hot_view: Some("insights.chat_messages"),
         row_key: &["id"],
         exposed: &[
@@ -438,7 +470,6 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         bounds_table: token_usage::TABLE,
         time_column: "created_at",
         split: Split::ColdOnly,
-        scope: Scope::VisibleUsers,
         hot_view: None,
         row_key: &["id"],
         exposed: &[
@@ -483,6 +514,17 @@ const SOURCE_NOTE: &str =
 const TOOL_STATUS_NOTE: &str = "'ok', 'failed' or 'unknown'";
 const FLOW_STATUS_NOTE: &str = "a finished flow is 'completed' or 'failed'";
 const FLOW_ID_NOTE: &str = "the flow's trace id: equal to trace_id";
+/// The trace materializer can write a row it cannot attribute to a user (TECH-2026-050 §7).
+const UNATTRIBUTED_NOTE: &str =
+    "missing when the platform could not tell whose call it was; only admins see those rows";
+const STRATEGY_NOTE: &str = "'pacms', 'topk' or 'lastk'";
+const LEVEL_NOTE: &str = "'low', 'medium' or 'high'";
+const BUDGET_NOTE: &str = "the token budget applied; pacms only";
+const FALLBACK_NOTE: &str = "true when selection fell back to the most recent messages";
+const POOL_NOTE: &str = "the history selection chose from";
+const KEPT_NOTE: &str = "the history the request carried";
+const SETTING_FIELD_NOTE: &str =
+    "'strategy' (pacms, topk, lastk), 'level' (low, medium, high) or 'enabled' (true, false)";
 
 // ─── Postgres views ─────────────────────────────────────────────────────────
 
@@ -503,14 +545,13 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::AllHistory,
         grain: "one row per (trace, agent) while hot; one per (day, user, agent, model, provider, source) once tiered",
         time_column: "ts",
-        scope: Scope::VisibleUsers,
         dataset: None,
         columns: &[
             c("ts")
                 .key()
                 .note("the trace's start while hot, the day's midnight UTC once tiered")
                 .pg(TSTZ),
-            c("user_id").key().pg(UUID),
+            c("user_id").key().note(UNATTRIBUTED_NOTE).pg(UUID),
             c("agent_id").key().pg(UUID),
             c("agent_name").key().pg(TEXT),
             c("model").key().pg(TEXT),
@@ -540,14 +581,13 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::Hot,
         grain: "one row per (trace, agent)",
         time_column: "started_at",
-        scope: Scope::VisibleUsers,
         dataset: Some(trace_usage::TABLE),
         columns: &[
             c("trace_id").key().pg(TEXT),
             c("agent_name").key().pg(TEXT),
             c("session_id").key().pg(TEXT),
             c("agent_id").key().pg(UUID),
-            c("user_id").key().pg(UUID),
+            c("user_id").key().note(UNATTRIBUTED_NOTE).pg(UUID),
             c("model").key().pg(TEXT),
             c("provider").pg(TEXT),
             c("input_tokens").unit(Unit::Tokens).key().pg(BIGINT),
@@ -574,12 +614,11 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::Hot,
         grain: "one row per MCP tool call",
         time_column: "started_at",
-        scope: Scope::VisibleUsers,
         dataset: Some(tool_calls::TABLE),
         columns: &[
             c("trace_id").key().pg(TEXT),
             c("call_id").pg(TEXT),
-            c("user_id").key().pg(UUID),
+            c("user_id").key().note(UNATTRIBUTED_NOTE).pg(UUID),
             c("agent_id").key().pg(UUID),
             c("agent_name").key().pg(TEXT),
             c("session_id").key().pg(TEXT),
@@ -597,7 +636,6 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::Hot,
         grain: "one row per saving",
         time_column: "created_at",
-        scope: Scope::VisibleUsers,
         dataset: Some(token_savings::TABLE),
         columns: &[
             c("id").pg(UUID),
@@ -628,7 +666,6 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::TieredRollup,
         grain: "one row per (day, user, agent, layer, program, provider, model, context_tier)",
         time_column: "day",
-        scope: Scope::VisibleUsers,
         dataset: Some(token_savings::TABLE),
         columns: &[
             c("day").key().pg(DATE),
@@ -653,13 +690,109 @@ pub const PG_VIEWS: &[PgView] = &[
             c("unpriced_tokens").unit(Unit::Tokens).pg(BIGINT),
         ],
     },
+    // Built like `context_reports_spend` (migration 0079), plus the strategy, level and fallback
+    // both of its sources carry, and without its frozen costs (null on hot rows).
+    // `context_reports_daily` is not exposed on its own: with this view it would count twice.
+    PgView {
+        name: "insights.context_reports_spend",
+        note: "Every history-selection report in one view: hot context_reports rows plus the daily totals of tiered ones. Prefer it for selection totals over any range.",
+        kind: ViewKind::AllHistory,
+        grain: "one row per request while hot; one per (day, user, agent, strategy, level, fallback) once tiered",
+        time_column: "created_at",
+        dataset: None,
+        columns: &[
+            c("created_at")
+                .key()
+                .note("the request's time while hot, the day's midnight UTC once tiered")
+                .pg(TSTZ),
+            c("user_id").key().pg(UUID),
+            c("agent_id").key().pg(UUID),
+            c("session_id").note("null once tiered").pg(TEXT),
+            c("trace_id").note("null once tiered").pg(TEXT),
+            c("span_id").note("null once tiered").pg(TEXT),
+            c("strategy").key().note(STRATEGY_NOTE).pg(TEXT),
+            c("level").key().note(LEVEL_NOTE).pg(TEXT),
+            c("fallback").note(FALLBACK_NOTE).pg(BOOL),
+            c("reports")
+                .unit(Unit::Count)
+                .key()
+                .note("requests in this row")
+                .pg(BIGINT),
+            c("pool_messages")
+                .unit(Unit::Count)
+                .key()
+                .note("messages dropped = sum(pool_messages) - sum(kept_messages); tiered rows keep only that difference")
+                .pg(BIGINT),
+            c("kept_messages").unit(Unit::Count).key().pg(BIGINT),
+            c("pool_tokens").unit(Unit::Tokens).key().note(POOL_NOTE).pg(BIGINT),
+            c("kept_tokens").unit(Unit::Tokens).key().note(KEPT_NOTE).pg(BIGINT),
+            c("compressed_bytes_saved").unit(Unit::Bytes).pg(BIGINT),
+        ],
+    },
+    PgView {
+        name: "insights.context_reports",
+        note: "Hot history-selection reports, one per request: how much conversation history it chose from and how much it kept. Tokens are estimated from bytes.",
+        kind: ViewKind::Hot,
+        grain: "one row per request",
+        time_column: "created_at",
+        dataset: Some(context_reports::TABLE),
+        columns: &[
+            c("id").pg(UUID),
+            c("user_id").key().pg(UUID),
+            c("agent_id").key().pg(UUID),
+            c("session_id").key().pg(TEXT),
+            c("trace_id").key().pg(TEXT),
+            c("span_id").pg(TEXT),
+            c("strategy").key().note(STRATEGY_NOTE).pg(TEXT),
+            c("level").key().note(LEVEL_NOTE).pg(TEXT),
+            c("budget").unit(Unit::Tokens).note(BUDGET_NOTE).pg(INT),
+            c("fallback").note(FALLBACK_NOTE).pg(BOOL),
+            c("pool_messages")
+                .unit(Unit::Count)
+                .key()
+                .note(POOL_NOTE)
+                .pg(INT),
+            c("pool_tokens")
+                .unit(Unit::Tokens)
+                .key()
+                .note(POOL_NOTE)
+                .pg(BIGINT),
+            c("kept_messages")
+                .unit(Unit::Count)
+                .key()
+                .note(KEPT_NOTE)
+                .pg(INT),
+            c("kept_tokens")
+                .unit(Unit::Tokens)
+                .key()
+                .note(KEPT_NOTE)
+                .pg(BIGINT),
+            c("compressed_bytes_saved").unit(Unit::Bytes).pg(BIGINT),
+            c("created_at").key().pg(TSTZ),
+        ],
+    },
+    PgView {
+        name: "insights.user_setting_changes",
+        note: "A user's changes to their chat-context settings still in Postgres.",
+        kind: ViewKind::Hot,
+        grain: "one row per change",
+        time_column: "changed_at",
+        dataset: Some(user_setting_changes::TABLE),
+        columns: &[
+            c("id").pg(UUID),
+            c("user_id").key().pg(UUID),
+            c("field").key().note(SETTING_FIELD_NOTE).pg(TEXT),
+            c("from_value").key().pg(TEXT),
+            c("to_value").key().pg(TEXT),
+            c("changed_at").key().pg(TSTZ),
+        ],
+    },
     PgView {
         name: "insights.flows",
         note: "Multi-agent flows still in Postgres: running ones and recently finished ones.",
         kind: ViewKind::Hot,
         grain: "one row per flow",
         time_column: "created_at",
-        scope: Scope::VisibleUsers,
         dataset: Some(flows::TABLE),
         columns: &[
             c("id").pg(UUID),
@@ -688,7 +821,6 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::Hot,
         grain: "one row per (flow, agent)",
         time_column: "created_at",
-        scope: Scope::VisibleUsers,
         dataset: Some(flow_participants::TABLE),
         columns: &[
             c("flow_id").key().note(FLOW_ID_NOTE).pg(TEXT),
@@ -703,7 +835,6 @@ pub const PG_VIEWS: &[PgView] = &[
         kind: ViewKind::Hot,
         grain: "one row per message",
         time_column: "timestamp",
-        scope: Scope::OwnRows,
         dataset: Some(chat_messages::TABLE),
         columns: &[
             c("id").pg(UUID),
@@ -734,11 +865,13 @@ pub const JOIN_KEYS: &[JoinKey] = &[
         lance: &[
             ("trace_usage", "trace_id"),
             ("tool_calls", "trace_id"),
+            ("context_reports", "trace_id"),
             ("chat_messages", "trace_id"),
         ],
         postgres: &[
             ("insights.trace_usage", "trace_id"),
             ("insights.tool_calls", "trace_id"),
+            ("insights.context_reports", "trace_id"),
             ("insights.chat_messages", "trace_id"),
         ],
     },
@@ -763,6 +896,7 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("trace_usage", "session_id"),
             ("tool_calls", "session_id"),
             ("token_savings", "session_id"),
+            ("context_reports", "session_id"),
             ("flows", "session_id"),
             ("chat_messages", "session_id"),
             ("token_usage", "session_id"),
@@ -771,6 +905,7 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("insights.trace_usage", "session_id"),
             ("insights.tool_calls", "session_id"),
             ("insights.token_savings", "session_id"),
+            ("insights.context_reports", "session_id"),
             ("insights.flows", "session_id"),
             ("insights.chat_messages", "session_id"),
         ],
@@ -782,6 +917,7 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("trace_usage", "agent_id"),
             ("tool_calls", "agent_id"),
             ("token_savings", "agent_id"),
+            ("context_reports", "agent_id"),
             ("flow_participants", "agent_id"),
             ("flows", "root_agent_id"),
             ("token_usage", "agent_id"),
@@ -792,6 +928,8 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("insights.tool_calls", "agent_id"),
             ("insights.token_savings", "agent_id"),
             ("insights.token_savings_daily", "agent_id"),
+            ("insights.context_reports_spend", "agent_id"),
+            ("insights.context_reports", "agent_id"),
             ("insights.flow_participants", "agent_id"),
             ("insights.flows", "root_agent_id"),
         ],
@@ -975,7 +1113,6 @@ mod tests {
                     let v = view(name).unwrap_or_else(|| panic!("{}: no view {name}", d.name));
                     assert_eq!(v.kind, ViewKind::Hot, "{name}");
                     assert_eq!(v.dataset, Some(d.name), "{name}");
-                    assert_eq!(v.scope, d.scope, "{name}");
                 }
                 None => assert_eq!(d.split, Split::ColdOnly, "{}", d.name),
             }
