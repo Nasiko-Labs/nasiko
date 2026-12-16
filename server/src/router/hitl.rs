@@ -923,9 +923,19 @@ async fn attested_provenance(
     })
 }
 
+/// Superuser, or whoever may manage users (OSS: `role = 'admin'`; EE: ≥ admin): the people who
+/// set workspace policy.
+async fn may_manage_rules(state: &AppState, claims: &Claims) -> bool {
+    if claims.is_superuser {
+        return true;
+    }
+    let identity: nasiko_auth::Identity = claims.clone().into();
+    state.auth.can_manage_users(&identity).await
+}
+
 /// `GET /api/hitl/signing-rules` — every rule, for admins.
 async fn list_signing_rules(State(state): State<AppState>, claims: Claims) -> Response {
-    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+    if !may_manage_rules(&state, &claims).await {
         return (
             StatusCode::FORBIDDEN,
             "not authorized to read signing rules",
@@ -954,7 +964,7 @@ async fn put_signing_rule(
     claims: Claims,
     Json(req): Json<SigningRuleRequest>,
 ) -> Response {
-    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+    if !may_manage_rules(&state, &claims).await {
         return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
     }
     let user_id = match claims.user_uuid() {
@@ -995,7 +1005,7 @@ async fn delete_signing_rule(
     claims: Claims,
     Path(rule_id): Path<Uuid>,
 ) -> Response {
-    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+    if !may_manage_rules(&state, &claims).await {
         return (StatusCode::FORBIDDEN, "not authorized to set signing rules").into_response();
     }
     match rules::delete(&state.db, rule_id).await {
