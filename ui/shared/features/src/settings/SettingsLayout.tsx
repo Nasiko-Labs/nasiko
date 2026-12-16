@@ -121,8 +121,8 @@ export function SettingsLayout({
               section: k === 'general' ? undefined : k,
             },
             // A sub-page after Flow limits (plans/feat-context-optimization.md F4): its own route and read,
-            // workspace admins on the API (`PUT /api/settings/context-tiers`).
-            ...(k === 'limits' && can('manage_users')
+            // superuser-only on the API (`PUT /api/settings/context-tiers`).
+            ...(k === 'limits' && can('superuser')
               ? [
                   {
                     key: 'optimization-tiers',

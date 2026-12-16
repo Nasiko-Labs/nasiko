@@ -78,7 +78,7 @@ export function CatalogPage({
   // Ratings are fetched only while the ?health= filter (the home's rating badges link here) is on (eng review R1).
   const [now] = useState(() => new Date())
   // Members never read the fleet-wide spend series (the home and the hub rate them the same way).
-  const fleet = useFleetHealth(now, !!search.health, canManageUsers(me))
+  const fleet = useFleetHealth(now, !!search.health, !!me?.is_superuser)
   const [remembered, setRemembered] = useState(() => readView(me?.sub))
   const view = search.view ?? remembered
   const pickView = (v: CatalogView) => {

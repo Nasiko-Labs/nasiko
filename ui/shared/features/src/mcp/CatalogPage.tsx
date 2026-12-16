@@ -10,7 +10,7 @@ import { Link } from '@tanstack/react-router'
 import { CheckCircle2, Plug, Plus, RotateCw, SearchX, Settings, Upload } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
-import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
+import { meQuery } from '@nasiko/data-access/auth'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
@@ -55,7 +55,7 @@ export function CatalogPage({
 }) {
   const servers = useConnectors()
   const toolkits = useToolkits()
-  const admin = canManageUsers(useQuery(meQuery).data)
+  const admin = useQuery(meQuery).data?.is_superuser === true
   const openPopup = useOAuthPopup()
   const dialog = search.add
   const setDialog = (add: CatalogSearch['add']) => setSearch({ add })

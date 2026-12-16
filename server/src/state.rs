@@ -84,10 +84,6 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
-    /// Where a push to a person's paired phones is handed (`push/`). OSS wires `NoPush`, which
-    /// sends nothing; a distribution with a relay to the app's publisher replaces it before the
-    /// app is built, since `build_app_with_user_router` starts the sweeper with this sender.
-    pub push_sender: Arc<dyn crate::push::PushSender>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
@@ -638,7 +634,6 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
-            push_sender: Arc::new(crate::push::NoPush),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             content_guardrail,
             session_admission,

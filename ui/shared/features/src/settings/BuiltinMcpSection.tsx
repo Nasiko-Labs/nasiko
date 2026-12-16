@@ -1,7 +1,7 @@
 /**
  * Settings → Workspace → MCP toolkits (`?section=mcp`), above the Composio form: the built-in remote MCP servers.
  * Each is on for everyone by default; a switch hides it (the server removes its public grant), and switching one off
- * that agents use asks first. Workspace admins only, like the rest of the section. Empty, so nothing renders, when the server
+ * that agents use asks first. Superuser-only like the rest of the section. Empty, so nothing renders, when the server
  * runs with `BUILTIN_MCP_CATALOG` off.
  */
 import { useState } from 'react'

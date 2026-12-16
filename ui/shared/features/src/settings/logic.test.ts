@@ -69,7 +69,7 @@ describe('allowedSections (each section as its API gates it)', () => {
       me(true, 'admin'),
       ['general', 'limits', 'registry', 'mcp', 'for-admins', 'for-creator'],
     ],
-    ['admin', me(false, 'admin'), ['general', 'limits', 'registry', 'mcp', 'for-admins']],
+    ['admin', me(false, 'admin'), ['general', 'limits', 'registry', 'for-admins']],
     ['member', me(false, 'member'), []],
     ['an older server, no role', me(false), []],
     ['signed out', undefined, []],

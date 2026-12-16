@@ -40,7 +40,6 @@ uuid.workspace = true
 nasiko-types.workspace = true
 nasiko-evals.workspace = true
 nasiko-utils.workspace = true
-nasiko-xray.workspace = true
 ratatui.workspace = true
 crossterm.workspace = true
 chrono.workspace = true

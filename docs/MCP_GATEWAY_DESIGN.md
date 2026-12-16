@@ -675,7 +675,7 @@ A table of well-known remote MCP servers is compiled into the product (`mcp-gate
 Atlassian, Stripe, Supabase, Neon, Tavily, Anakin, GitHub, Firecrawl, DeepWiki, Context7, Exa). At boot the server registers each
 one it has not seen, owned by the first superuser and shared publicly (`server/src/builtin_mcp.rs`), so every user sees it and connects with
 their own sign-in or API key; none carries a credential. Each built-in's connector is recorded in `mcp_builtin_connectors` with the
-workspace admin's on/off switch (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`); only that row makes a connector a built-in,
+superuser's on/off switch (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`); only that row makes a connector a built-in,
 so a connector a superuser made themselves under the same name is never shared, hidden or rewritten (switching the built-in on is then
 `409 name_taken`). Boot keeps the switch: an "off" survives a restart, and an "on" built-in whose public grant is missing is shared again.
 A switched-off built-in is out of reach of every user and agent, whatever grant they hold; users' connections and agents' permissions are
@@ -931,7 +931,7 @@ All settings are environment variables read by the single `Config` struct (`conf
 
 | Env var | Purpose | Default when unset |
 |---|---|---|
-| `COMPOSIO_API_KEY` | Enables Composio integration. A key saved by a workspace admin through `PUT /api/settings/composio` overrides it (clearing that key falls back to this one) | Composio features cleanly disabled, custom MCP servers unaffected |
+| `COMPOSIO_API_KEY` | Enables Composio integration. A key saved by a superuser through `PUT /api/settings/composio` overrides it (clearing that key falls back to this one) | Composio features cleanly disabled, custom MCP servers unaffected |
 | `BUILTIN_MCP_CATALOG` | Register and share the built-in remote MCP servers at boot (section 9.4a) | `true` |
 | `COMPOSIO_BASE_URL` | Composio API endpoint | `https://backend.composio.dev` |
 | `COMPOSIO_WEBHOOK_SECRET` | HMAC verification for the expiry webhook | Webhook processing disabled |
@@ -969,7 +969,7 @@ owner or a superuser via `DELETE`.
 
 **Management surface (session-JWT identity, access-controlled):**
 
-Workspace admins only: `GET /api/settings/mcp-catalog` lists the built-in servers with whether each is on, its tool count and the agents using it; `PUT /api/settings/mcp-catalog/{slug}` with `{"enabled": bool}` switches one on or off.
+Superuser only: `GET /api/settings/mcp-catalog` lists the built-in servers with whether each is on, its tool count and the agents using it; `PUT /api/settings/mcp-catalog/{slug}` with `{"enabled": bool}` switches one on or off.
 
 | Method | Endpoint | Purpose |
 |---|---|---|
@@ -1014,7 +1014,7 @@ Workspace admins only: `GET /api/settings/mcp-catalog` lists the built-in server
 | DELETE | `/api/mcp/agents/{agent_id}/permissions` | Reset an agent's overrides back to full default-allow |
 | POST | `/api/mcp/webhooks/composio` | Public, HMAC-verified — Composio token-expiry events |
 | GET | `/oauth/callback` | Public browser redirect target for Composio OAuth completion (root path, not under `/api`) |
-| GET / PUT | `/api/settings/composio` | The Composio API key (write-only; overrides `COMPOSIO_API_KEY`) and which toolkits are offered (workspace admin) |
+| GET / PUT | `/api/settings/composio` | The Composio API key (write-only; overrides `COMPOSIO_API_KEY`) and which toolkits are offered (superuser) |
 
 Public paths (both OAuth callbacks and the Composio webhook) authenticate via signed state or HMAC rather than a session JWT.
 

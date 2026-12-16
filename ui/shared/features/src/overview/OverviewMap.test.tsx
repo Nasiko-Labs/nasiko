@@ -24,9 +24,7 @@ import { villageCopy } from './village/copy'
 setupPinnedSeed()
 // The canvas is a lazy chunk: load it once up front, so the first test's render doesn't pay its transform.
 beforeAll(() => import('./village/VillageCanvas'), 60_000)
-afterEach(() =>
-  configureMocks({ seed, now, loggedIn: true, superuser: null, variant: null, orgAdmin: false }),
-)
+afterEach(() => configureMocks({ seed, now, loggedIn: true, superuser: null, variant: null }))
 
 const board = () => screen.findByRole('group', { name: boardCopy.label }, { timeout: 15_000 })
 const details = () => screen.findByTestId('insight-panel', {}, { timeout: 10_000 })
@@ -346,13 +344,6 @@ describe('the view switch', () => {
 })
 
 describe('scope', () => {
-  it('a workspace admin who isn’t a superuser gets the Org / Mine switch', async () => {
-    configureMocks({ superuser: false, orgAdmin: true })
-    renderApp('/?view=map')
-    await screen.findByTestId('overview-canvas', {}, { timeout: 10_000 })
-    expect(screen.getByRole('radio', { name: estateCopy.scope.org })).toBeChecked()
-  })
-
   it('a member sees Mine only: no scope switch', async () => {
     configureMocks({ superuser: false })
     renderApp('/?view=map')

@@ -9,9 +9,7 @@ import { renderApp } from '@nasiko/testing/renderApp'
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() =>
-  configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null, orgAdmin: false }),
-)
+afterEach(() => configureMocks({ seed, now, loggedIn: true, variant: null, superuser: null }))
 
 const T = { timeout: 8000 }
 /** A catalog card, found by its title. */
@@ -241,16 +239,7 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     )
   })
 
-  it('walks a workspace admin who is not a superuser to Settings too', async () => {
-    configureMocks({ variant: 'mcp-empty', superuser: false, orgAdmin: true })
-    renderApp('/mcp?view=toolkits')
-    expect(await screen.findByRole('link', { name: copy.toolkitSetup.open }, T)).toHaveAttribute(
-      'href',
-      '/settings?section=mcp',
-    )
-  })
-
-  it('tells a member to ask an admin, with no Settings link', async () => {
+  it('tells anyone else to ask an admin, with no Settings link', async () => {
     configureMocks({ variant: 'mcp-empty', superuser: false })
     renderApp('/mcp')
     expect(await screen.findByText(copy.toolkitSetup.askAdmin, {}, T)).toBeInTheDocument()

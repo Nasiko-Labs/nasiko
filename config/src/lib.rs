@@ -3,12 +3,10 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
-mod embedding_fallback;
 mod evals;
 pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
-pub use embedding_fallback::EmbeddingFallbackConfig;
 pub use evals::EvalsConfig;
 pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
@@ -242,9 +240,6 @@ pub struct Config {
     pub coding_agent_ingest: CodingAgentIngestConfig,
     /// Replay evals run by this server (`EVAL_*`).
     pub evals: EvalsConfig,
-    /// 384-wide search and the local-model fallback while the embedding provider is down
-    /// (`EMBEDDING_FALLBACK`, `EMBEDDING_PROVIDER_TIMEOUT_SECS`, `EMBEDDING_BREAKER_OPEN_SECS`).
-    pub embedding_fallback: EmbeddingFallbackConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -993,7 +988,6 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
             evals: EvalsConfig::from_env(),
-            embedding_fallback: EmbeddingFallbackConfig::from_env(),
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a

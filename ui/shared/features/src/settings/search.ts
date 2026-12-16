@@ -8,13 +8,13 @@ export type CoreSection = (typeof CORE_SECTIONS)[number]
 
 /**
  * Who may open each core section, as its API gates it: `PUT /api/settings` is `can_manage_users`
- * (oss/server/src/settings.rs), and so are the MCP toolkits (composio_settings.rs, builtin_mcp.rs).
+ * (oss/server/src/settings.rs), the MCP toolkits are superuser-only (composio_settings.rs, builtin_mcp.rs).
  */
 export const CORE_REQUIRES: Record<CoreSection, SettingsCapability> = {
   general: 'manage_users',
   limits: 'manage_users',
   registry: 'manage_users',
-  mcp: 'manage_users',
+  mcp: 'superuser',
 }
 
 /**

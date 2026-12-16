@@ -28,7 +28,7 @@ use sqlx::PgPool;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::auth::rbac::require_workspace_admin;
+use crate::auth::rbac::require_superuser;
 use crate::seed_connectors::{first_superuser, sync_tools};
 use crate::state::AppState;
 
@@ -38,14 +38,11 @@ const SEED_CONCURRENCY: usize = 4;
 /// all call a vendor in the same second.
 const MAX_BOOT_JITTER_MS: u64 = 5_000;
 
-pub fn router(state: &AppState) -> Router<AppState> {
+pub fn router() -> Router<AppState> {
     Router::new()
         .route("/settings/mcp-catalog", get(list_catalog))
         .route("/settings/mcp-catalog/{slug}", put(update_server))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            require_workspace_admin,
-        ))
+        .layer(middleware::from_fn(require_superuser))
 }
 
 /// One built-in as the Settings page shows it.

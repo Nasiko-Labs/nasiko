@@ -39,8 +39,6 @@ members = [
     "github",
     "bench",
     "bench-support",
-    "embedder",
-    "local-embedder",
 ]
 
 [workspace.package]
@@ -83,7 +81,6 @@ nasiko-content-guardrail = { path = "content-guardrail" }
 nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }
-nasiko-embedder = { path = "embedder" }
 
 # ─── Testing ────────────────────────────────────────────────────────────────
 serial_test = "3"
@@ -257,10 +254,6 @@ http-body = "1"
 rust-embed = { version = "8", features = ["mime-guess", "include-exclude", "interpolate-folder-path"] }
 mime_guess = "2"
 percent-encoding = "2"
-# The in-process embedding model (oss/local-embedder). tract is pure Rust, so it builds into the
-# a static-musl binary; ONNX Runtime has no musl build. Pinned: the version that passed parity.
-tract-onnx = "=0.23.11"
-tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
 
 mockito = "1"
 
@@ -270,25 +263,3 @@ criterion = { version = "0.5", features = ["async_tokio"] }
 [profile.release]
 strip = true
 # codegen-units = 1
-
-# The embedder builds each lift at startup (a 384 × 384 Cholesky solve and a 384 × 3072 product,
-# in f64); unoptimized, that takes seconds in every dev server start and test run.
-[profile.dev.package.nasiko-embedder]
-opt-level = 3
-
-# The local model's engine: unoptimized, loading the model and embedding six texts takes over 20 s
-# in every test run and dev server start.
-[profile.dev.package.tract-core]
-opt-level = 3
-[profile.dev.package.tract-linalg]
-opt-level = 3
-[profile.dev.package.tract-data]
-opt-level = 3
-[profile.dev.package.tract-hir]
-opt-level = 3
-[profile.dev.package.tract-onnx]
-opt-level = 3
-[profile.dev.package.tract-onnx-opl]
-opt-level = 3
-[profile.dev.package.tract-nnef]
-opt-level = 3
