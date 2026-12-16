@@ -468,7 +468,7 @@ export default tseslint.config(
     },
   },
   {
-    files: ['shared/app-core/src/env.ts', 'ee/mobile/app/src/env.ts'],
+    files: ['shared/app-core/src/env.ts', '**/mobile/app/src/env.ts'],
     rules: { 'no-restricted-syntax': 'off' },
   },
   {

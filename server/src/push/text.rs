@@ -1,6 +1,5 @@
-//! What a push says on the lock screen. Mirrors the app's own one-line summary
-//! (`ui/ee/mobile/app/src/features/hitl/logic.ts` `summary`), so the notification and the
-//! request it opens say the same thing.
+//! What a push says on the lock screen. It follows the one-line summary the phone app shows
+//! for a request, so the notification and the request it opens say the same thing.
 
 use nasiko_config::PushContent;
 use serde_json::Value;
@@ -104,16 +103,16 @@ mod tests {
     fn full_says_what_the_agent_wants() {
         let (title, body) = notification_text(
             PushContent::Full,
-            "invoice-bot",
+            "deploy-bot",
             "tool_approval",
-            &json!({ "tool_name": "stripe.refund" }),
+            &json!({ "tool_name": "github.create_issue" }),
         );
-        assert_eq!(title, "invoice-bot");
-        assert_eq!(body, "Wants to run stripe.refund");
+        assert_eq!(title, "deploy-bot");
+        assert_eq!(body, "Wants to run github.create_issue");
 
         let (_, body) = notification_text(
             PushContent::Full,
-            "invoice-bot",
+            "deploy-bot",
             "input_required",
             &json!({ "message": "Pay $4,200 to Acme?" }),
         );
@@ -133,13 +132,13 @@ mod tests {
     fn agent_and_none_keep_the_request_text_off_the_lock_screen() {
         let q = json!({ "message": "Pay $4,200 to Acme?" });
         let (title, body) =
-            notification_text(PushContent::Agent, "invoice-bot", "input_required", &q);
+            notification_text(PushContent::Agent, "deploy-bot", "input_required", &q);
         assert_eq!(
             (title.as_str(), body.as_str()),
-            ("invoice-bot", "Has a question for you")
+            ("deploy-bot", "Has a question for you")
         );
         let (title, body) =
-            notification_text(PushContent::None, "invoice-bot", "input_required", &q);
+            notification_text(PushContent::None, "deploy-bot", "input_required", &q);
         assert_eq!(
             (title.as_str(), body.as_str()),
             ("Nasiko", "A request needs you")
