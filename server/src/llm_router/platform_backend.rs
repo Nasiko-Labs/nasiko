@@ -202,7 +202,11 @@ mod tests {
         use nasiko_orchestrator::direct_backend::DirectOpenAiBackend;
 
         let model = "text-embedding-3-small";
-        let own_key = DirectOpenAiBackend::new(reqwest::Client::new(), "sk".into(), String::new());
+        let own_key = DirectOpenAiBackend::new(
+            reqwest::Client::new(),
+            "sk".into(),
+            "https://api.openai.com".into(),
+        );
         for chat_provider in ["openai", "gemini"] {
             let cfg = GatewayConfig {
                 default_provider: chat_provider.into(),

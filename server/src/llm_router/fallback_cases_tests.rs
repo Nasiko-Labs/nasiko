@@ -27,6 +27,7 @@ use nasiko_embedder::testing::{
 };
 use nasiko_embedder::{EmbedRole, EmbeddingAssets, LocalModel, LocalModelError};
 use nasiko_orchestrator::AgentCard;
+use nasiko_orchestrator::direct_backend::DirectOpenAiBackend;
 use nasiko_orchestrator::llm_backend::{LlmBackend, LlmCallContext, LlmError, SharedLlmBackend};
 use nasiko_orchestrator::vector_store::{
     RoutedEmbedder, VectorStore, agent_content_hash, embed_and_store_agent_routed,
@@ -50,7 +51,12 @@ fn topic(text: &str) -> usize {
 
 /// The provider's vector for a topic: distinct, and full width.
 fn provider_vector(topic: usize) -> Vec<f32> {
-    (0..TINY_STORED_DIM)
+    vector_of_width(topic, TINY_STORED_DIM)
+}
+
+/// A distinct vector for a topic, `width` numbers long.
+fn vector_of_width(topic: usize, width: usize) -> Vec<f32> {
+    (0..width)
         .map(|j| {
             if j % TOPICS.len() == topic {
                 1.0
@@ -78,6 +84,8 @@ struct Provider {
     identity: String,
     down: AtomicBool,
     calls: AtomicUsize,
+    /// How many numbers each vector it returns has.
+    width: AtomicUsize,
 }
 
 #[async_trait]
@@ -100,7 +108,11 @@ impl LlmBackend for Provider {
         if self.down.load(Ordering::SeqCst) {
             return Err("provider is down".into());
         }
-        Ok(texts.iter().map(|t| provider_vector(topic(t))).collect())
+        let width = self.width.load(Ordering::SeqCst);
+        Ok(texts
+            .iter()
+            .map(|t| vector_of_width(topic(t), width))
+            .collect())
     }
 
     fn embedding_identity(&self, _model: &str) -> String {
@@ -154,6 +166,7 @@ fn world_with_floors(identity: &str, floors: (f32, f32)) -> World {
         identity: identity.to_owned(),
         down: AtomicBool::new(false),
         calls: AtomicUsize::new(0),
+        width: AtomicUsize::new(TINY_STORED_DIM),
     });
     let slot = Arc::new(EmbeddingFallbackSlot::default());
     slot.install(EmbeddingFallback::with_timings(
@@ -380,4 +393,166 @@ async fn an_outage_question_is_held_to_the_rotated_floor() {
         everyone
     );
     assert_eq!(world.shortlist_size(saved, false, "books").await, 1);
+}
+
+/// The OpenAI model a user's own key embeds with, which the assets cover as [`OPENAI`].
+const OPENAI_MODEL: &str = "text-embedding-3-small";
+
+/// An OpenAI-compatible proxy answering every text with its topic's vector, `width` numbers long,
+/// counting the embedding calls it serves.
+async fn proxy(width: usize) -> (mockito::ServerGuard, Arc<AtomicUsize>) {
+    let mut server = mockito::Server::new_async().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&calls);
+    server
+        .mock("POST", "/v1/embeddings")
+        .with_header("content-type", "application/json")
+        .with_body_from_request(move |request| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let body: serde_json::Value =
+                serde_json::from_slice(request.body().expect("a body")).expect("json");
+            let data: Vec<_> = body["input"]
+                .as_array()
+                .expect("an input list")
+                .iter()
+                .enumerate()
+                .map(|(index, text)| {
+                    let text = text.as_str().expect("a text");
+                    serde_json::json!({
+                        "embedding": vector_of_width(topic(text), width),
+                        "index": index,
+                    })
+                })
+                .collect();
+            serde_json::json!({ "data": data }).to_string().into()
+        })
+        .expect_at_least(0)
+        .create_async()
+        .await;
+    (server, calls)
+}
+
+/// The OpenAI world with a user's own key at `base_url` wrapped in its fallback, as a request
+/// that routes with the user's key builds it.
+fn users_key_world(base_url: &str) -> World {
+    let mut world = world(OPENAI);
+    let own_key: SharedLlmBackend = Arc::new(DirectOpenAiBackend::new(
+        reqwest::Client::new(),
+        "sk-test".into(),
+        base_url.into(),
+    ));
+    world.routed.backend = world.routed.backend.wrap_embeddings(own_key);
+    world
+}
+
+/// Saves every agent through the user's key, then routes twice, as two requests do: each reload
+/// must embed nothing, and each question must get a one-agent shortlist of its own topic.
+async fn routes_with_the_users_key(world: &World, proxy_calls: &AtomicUsize) {
+    let identity = world.routed.backend.stored_identities(OPENAI_MODEL)[0].clone();
+    let mut saved = Vec::new();
+    for topic in TOPICS {
+        let mut card = agent(topic);
+        let stored = embed_and_store_agent_routed(&world.pool, &card, &world.routed, OPENAI_MODEL)
+            .await
+            .expect("saved");
+        let prompt = format!("{} {} {}", card.name, card.description, card.tags.join(" "));
+        card.embedding_content_hash = Some(agent_content_hash(&prompt, &identity));
+        card.embedding = Some(stored);
+        saved.push(card);
+    }
+    for _ in 0..2 {
+        let before = proxy_calls.load(Ordering::SeqCst);
+        let store = VectorStore::build_routed(
+            saved.clone(),
+            world.routed.clone(),
+            OPENAI_MODEL.into(),
+            &world.pool,
+        )
+        .await;
+        assert_eq!(
+            proxy_calls.load(Ordering::SeqCst),
+            before,
+            "reloading stored vectors must not re-embed them"
+        );
+        for topic in TOPICS {
+            let shortlist = store
+                .shortlist(&format!("which agent knows about {topic}?"), 1, 0)
+                .await;
+            let names: Vec<&str> = shortlist.iter().map(|a| a.name.as_str()).collect();
+            assert_eq!(names, [topic], "stage 1 stays on and finds the agent");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_custom_proxy_of_another_width_routes_as_without_the_fallback() {
+    let (server, calls) = proxy(TINY_STORED_DIM - 16).await;
+    let world = users_key_world(&format!("{}/v1", server.url()));
+
+    assert_eq!(
+        world.routed.backend.search_identity(OPENAI_MODEL),
+        OPENAI_MODEL
+    );
+    routes_with_the_users_key(&world, &calls).await;
+}
+
+#[tokio::test]
+async fn a_custom_proxy_of_openais_width_is_not_taken_for_openai() {
+    let (server, calls) = proxy(TINY_STORED_DIM).await;
+    let world = users_key_world(&server.url());
+
+    assert_eq!(
+        world.routed.backend.stored_identities(OPENAI_MODEL),
+        [OPENAI_MODEL],
+        "no lifted identity: the fallback does not cover a proxy"
+    );
+    routes_with_the_users_key(&world, &calls).await;
+}
+
+#[tokio::test]
+async fn the_official_endpoint_keeps_the_fallback() {
+    let world = users_key_world("https://api.openai.com/v1");
+    let space = assets_for(OPENAI, TINY_FLOORS);
+    let space = space.space_storing(OPENAI).expect("the OpenAI space");
+
+    assert_eq!(
+        world.routed.backend.search_identity(OPENAI_MODEL),
+        space.index_identity()
+    );
+    assert_eq!(
+        world.routed.backend.stored_identities(OPENAI_MODEL),
+        [OPENAI, space.lifted_identity()]
+    );
+}
+
+#[tokio::test]
+async fn a_covered_provider_answering_at_another_width_is_refused_naming_both() {
+    let world = world(OPENAI);
+    world
+        .provider
+        .width
+        .store(TINY_STORED_DIM - 16, Ordering::SeqCst);
+    let texts = vec!["the weather".to_owned()];
+    let expected = format!("returned {}-wide vectors", TINY_STORED_DIM - 16);
+
+    let search = world
+        .routed
+        .backend
+        .embed_for_search(&world.routed.call, MODEL, &texts, EmbedRole::Query)
+        .await
+        .expect_err("a question at the wrong width");
+    let storage = world
+        .routed
+        .backend
+        .embed_for_storage(&world.routed.call, MODEL, &texts)
+        .await
+        .expect_err("an item at the wrong width");
+
+    for error in [search, storage] {
+        assert!(error.contains(&expected), "{error}");
+        assert!(
+            error.contains(&format!("{TINY_STORED_DIM} wide")),
+            "{error}"
+        );
+    }
 }

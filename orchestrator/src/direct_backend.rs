@@ -12,6 +12,7 @@ use reqwest::Client;
 use crate::llm_backend::{
     EmbedFailure, LlmBackend, LlmCallContext, LlmError, provider_model_identity,
 };
+use crate::providers::is_official_openai;
 
 /// The OpenAI embeddings API with a user's key. Embeddings only: the router serves chat.
 pub struct DirectOpenAiBackend {
@@ -70,10 +71,16 @@ impl LlmBackend for DirectOpenAiBackend {
         .await
     }
 
-    /// `openai/<model>`, the identity the router gives the same OpenAI model, so the two paths'
-    /// vectors share one space.
+    /// On the official endpoint, `openai/<model>`, the identity the router gives the same OpenAI
+    /// model, so the two paths' vectors share one space. On any other endpoint, `model` unchanged:
+    /// a proxy can serve another model, at another width, under an OpenAI model's name, and the
+    /// embedding fallback must not take its vectors for OpenAI's.
     fn embedding_identity(&self, model: &str) -> String {
-        provider_model_identity(&self.provider(), model)
+        if is_official_openai(&self.base_url) {
+            provider_model_identity(&self.provider(), model)
+        } else {
+            model.to_owned()
+        }
     }
 
     fn can_embed(&self, _model: &str) -> bool {
@@ -101,16 +108,38 @@ impl LlmBackend for DirectOpenAiBackend {
 mod tests {
     use super::*;
 
+    const OFFICIAL: &str = "https://api.openai.com";
+
     #[test]
     fn identity_matches_the_routers_openai_identity() {
-        let backend = DirectOpenAiBackend::new(Client::new(), "sk".into(), String::new());
-        assert_eq!(
-            backend.embedding_identity("text-embedding-3-small"),
-            "openai/text-embedding-3-small"
-        );
+        for url in [OFFICIAL, "https://api.openai.com/v1"] {
+            let backend = DirectOpenAiBackend::new(Client::new(), "sk".into(), url.into());
+            assert_eq!(
+                backend.embedding_identity("text-embedding-3-small"),
+                "openai/text-embedding-3-small",
+                "{url}"
+            );
+        }
+        let backend = DirectOpenAiBackend::new(Client::new(), "sk".into(), OFFICIAL.into());
         assert!(backend.can_embed("text-embedding-3-small"));
-        let keyless = DirectOpenAiBackend::new(Client::new(), String::new(), String::new());
+        let keyless = DirectOpenAiBackend::new(Client::new(), String::new(), OFFICIAL.into());
         assert!(!keyless.can_embed("text-embedding-3-small"));
+    }
+
+    #[test]
+    fn another_endpoint_keeps_the_bare_model_name() {
+        for url in [
+            "https://llm-proxy.example.com/v1",
+            "http://localhost:4000",
+            "",
+        ] {
+            let backend = DirectOpenAiBackend::new(Client::new(), "sk".into(), url.into());
+            assert_eq!(
+                backend.embedding_identity("text-embedding-3-small"),
+                "text-embedding-3-small",
+                "{url:?}"
+            );
+        }
     }
 
     #[test]

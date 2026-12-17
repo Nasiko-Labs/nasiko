@@ -32,8 +32,14 @@
 //!
 //! The provider is anything that implements [`EmbeddingProvider`]; whose key it embeds with is a
 //! [`KeyOwner`].
+//!
+//! A provider that answers a covered identity at another width than the assets were fitted to
+//! (something between us and it serves another model under that name, or asks for fewer
+//! dimensions) gets an error naming both widths, logged once, whether the vectors were for a
+//! question or to store: they could neither be shrunk nor searched beside the provider's own.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -102,6 +108,8 @@ pub struct EmbeddingFallback {
     max_key_breakers: usize,
     breaker_open: Duration,
     provider_timeout: Duration,
+    /// Whether a provider answering at the wrong width was already logged.
+    wrong_width_logged: AtomicBool,
 }
 
 /// What came of asking the provider.
@@ -151,6 +159,7 @@ impl EmbeddingFallback {
             max_key_breakers: MAX_KEY_BREAKERS,
             breaker_open,
             provider_timeout,
+            wrong_width_logged: AtomicBool::new(false),
         }
     }
 
@@ -348,10 +357,13 @@ impl EmbeddingFallback {
             .question_vectors(provider, owner, identity, texts, role)
             .await?
         {
-            QuestionVectors::Provider(vectors) => Ok(SearchEmbeddings {
-                vectors: each(&vectors, |v| space.shrink(v))?,
-                local: false,
-            }),
+            QuestionVectors::Provider(vectors) => {
+                self.check_width(space, identity, &vectors)?;
+                Ok(SearchEmbeddings {
+                    vectors: each(&vectors, |v| space.shrink(v))?,
+                    local: false,
+                })
+            }
             QuestionVectors::Local(vectors) => Ok(SearchEmbeddings {
                 vectors: each(&vectors, |v| space.rotate(v))?,
                 local: true,
@@ -375,11 +387,14 @@ impl EmbeddingFallback {
             .question_vectors(provider, owner, identity, texts, role)
             .await?
         {
-            QuestionVectors::Provider(vectors) => Ok(TwoStepSearchEmbeddings {
-                search: Some(each(&vectors, |v| space.shrink(v))?),
-                stored: vectors,
-                local: false,
-            }),
+            QuestionVectors::Provider(vectors) => {
+                self.check_width(space, identity, &vectors)?;
+                Ok(TwoStepSearchEmbeddings {
+                    search: Some(each(&vectors, |v| space.shrink(v))?),
+                    stored: vectors,
+                    local: false,
+                })
+            }
             QuestionVectors::Local(vectors) => Ok(TwoStepSearchEmbeddings {
                 stored: each(&vectors, |v| space.lift(v))?,
                 search: Some(each(&vectors, |v| space.rotate(v))?),
@@ -407,10 +422,13 @@ impl EmbeddingFallback {
             )
             .await
         {
-            ProviderAnswer::Vectors(vectors) => Ok(StoredEmbeddings {
-                vectors,
-                identity: identity.to_owned(),
-            }),
+            ProviderAnswer::Vectors(vectors) => {
+                self.check_width(space, identity, &vectors)?;
+                Ok(StoredEmbeddings {
+                    vectors,
+                    identity: identity.to_owned(),
+                })
+            }
             ProviderAnswer::Refused(message) => {
                 self.log_refusal(identity, "storage", &message);
                 Err(message)
@@ -426,6 +444,33 @@ impl EmbeddingFallback {
                 })
             }
         }
+    }
+}
+
+impl EmbeddingFallback {
+    /// An error naming both widths when the provider's `vectors` for `identity` aren't the width
+    /// `space` was fitted to, logged once. Its breaker still records a success: the provider
+    /// answered, and the local model would not help, since the vectors already stored under
+    /// `identity` are of the same wrong width.
+    fn check_width(
+        &self,
+        space: &ProviderSpace,
+        identity: &str,
+        vectors: &[Vec<f32>],
+    ) -> Result<(), String> {
+        let expected = space.stored_dim();
+        let Some(actual) = vectors.iter().map(Vec::len).find(|&n| n != expected) else {
+            return Ok(());
+        };
+        let message = format!(
+            "the embedding provider returned {actual}-wide vectors for {identity}, which is \
+             {expected} wide: something serves another model under that name; point it at the \
+             provider itself, or set EMBEDDING_FALLBACK=false to use its vectors as they are"
+        );
+        if !self.wrong_width_logged.swap(true, Ordering::Relaxed) {
+            tracing::error!("{message}");
+        }
+        Err(message)
     }
 }
 
