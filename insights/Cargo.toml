@@ -10,11 +10,13 @@ version.workspace = true
 nasiko-event-store = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }
+rust_decimal = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }
+sqlparser = { workspace = true }
 sqlx = { workspace = true }
+uuid = { workspace = true }
 
 [dev-dependencies]
-serde_json = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
-uuid = { workspace = true }

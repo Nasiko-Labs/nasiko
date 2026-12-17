@@ -113,6 +113,9 @@ schemars = { version = "1", features = ["chrono04"] }
 
 # ─── Text / patterns ────────────────────────────────────────────────────────
 regex = "1"
+# SQL parser for the insights_pg_query guard (TECH-2026-050): one SELECT, allowed relations and
+# functions only. Pinned to the version already in the tree (via datafusion) so there is one copy.
+sqlparser = { version = "0.62", features = ["visitor"] }
 # Unified diffs written and applied in process, for replay evals (the server has no git CLI).
 diffy = "0.4"
 

@@ -15,6 +15,7 @@
 pub mod catalog;
 pub mod describe;
 pub mod limits;
+pub mod pg_query;
 pub mod spec;
 
 /// Describes what the other two tools can query.

@@ -1,0 +1,160 @@
+//! `insights_pg_query`'s runner against a real Postgres (TECH-2026-050 A2, NAS-2059): the guarded,
+//! scoped, read-only execution path. Fresh DB per test, all oss migrations.
+//! Needs Postgres at `TEST_PG_URL` (default the infra compose one).
+
+use nasiko_insights::pg_query::{self, PgQueryInput, Scope};
+use sqlx::{Connection, PgConnection, PgPool};
+use uuid::Uuid;
+
+fn admin_url() -> String {
+    std::env::var("TEST_PG_URL")
+        .unwrap_or_else(|_| "postgres://nasiko:nasiko@localhost:5432/nasiko_dev".into())
+}
+
+async fn fresh_db() -> PgPool {
+    let admin = admin_url();
+    let name = format!("pgquery_{}", Uuid::new_v4().simple());
+    let mut c = PgConnection::connect(&admin).await.expect("postgres up?");
+    sqlx::query(&format!("CREATE DATABASE {name}"))
+        .execute(&mut c)
+        .await
+        .unwrap();
+    let base = admin.rsplit_once('/').unwrap().0;
+    let pool = PgPool::connect(&format!("{base}/{name}")).await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    pool
+}
+
+async fn add_user(db: &PgPool) -> Uuid {
+    let id = Uuid::new_v4();
+    sqlx::query("INSERT INTO users (id, username, email) VALUES ($1, $2, $3)")
+        .bind(id)
+        .bind(id.to_string())
+        .bind(format!("{id}@t"))
+        .execute(db)
+        .await
+        .unwrap();
+    id
+}
+
+async fn add_trace(db: &PgPool, trace_id: &str, user_id: Option<Uuid>, cost: f64) {
+    sqlx::query(
+        "INSERT INTO trace_usage (trace_id, agent_name, user_id, cost_usd, started_at) \
+         VALUES ($1, 'agent-x', $2, $3, now())",
+    )
+    .bind(trace_id)
+    .bind(user_id)
+    .bind(cost)
+    .execute(db)
+    .await
+    .unwrap();
+}
+
+/// A, B and one unattributed row; A has two traces.
+async fn seed(db: &PgPool) -> (Uuid, Uuid) {
+    let a = add_user(db).await;
+    let b = add_user(db).await;
+    add_trace(db, "a-1", Some(a), 1.0).await;
+    add_trace(db, "a-2", Some(a), 2.0).await;
+    add_trace(db, "b-1", Some(b), 4.0).await;
+    add_trace(db, "nobody-1", None, 8.0).await;
+    (a, b)
+}
+
+fn query(sql: &str) -> PgQueryInput {
+    PgQueryInput {
+        sql: sql.into(),
+        validate: false,
+    }
+}
+
+async fn count(db: &PgPool, scope: &Scope) -> i64 {
+    let result = pg_query::run(
+        db,
+        &query("SELECT count(*) AS n FROM insights.trace_usage"),
+        scope,
+    )
+    .await
+    .expect("query ran");
+    result.rows[0]["n"].as_i64().expect("n is a number")
+}
+
+#[tokio::test]
+async fn member_sees_only_their_rows() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    assert_eq!(count(&db, &Scope::member(a)).await, 2);
+}
+
+#[tokio::test]
+async fn superuser_sees_every_row() {
+    let db = fresh_db().await;
+    seed(&db).await;
+    assert_eq!(count(&db, &Scope::superuser()).await, 4);
+}
+
+#[tokio::test]
+async fn result_carries_typed_columns_and_a_source() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    let result = pg_query::run(
+        &db,
+        &query("SELECT agent_name, sum(cost_usd) AS cost FROM insights.trace_spend GROUP BY 1"),
+        &Scope::member(a),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.rows[0]["cost"].as_f64(), Some(3.0));
+    let cost_col = result.columns.iter().find(|c| c.name == "cost").unwrap();
+    assert_eq!(cost_col.unit.as_deref(), Some("currency"));
+    assert!(
+        result.meta.source.contains("insights.trace_spend"),
+        "{}",
+        result.meta.source
+    );
+    assert!(!result.meta.truncated);
+}
+
+#[tokio::test]
+async fn validate_explains_without_running() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    let input = PgQueryInput {
+        sql: "SELECT user_id, count(*) FROM insights.trace_usage GROUP BY 1".into(),
+        validate: true,
+    };
+    let result = pg_query::run(&db, &input, &Scope::member(a)).await.unwrap();
+    assert!(result.rows.is_empty(), "validate runs nothing");
+    assert!(result.plan.is_some(), "validate returns the plan estimate");
+}
+
+#[tokio::test]
+async fn a_base_table_is_rejected_by_the_guard() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    let err = pg_query::run(
+        &db,
+        &query("SELECT * FROM public.trace_usage"),
+        &Scope::member(a),
+    )
+    .await
+    .expect_err("base tables are not allowed");
+    assert_eq!(err.code, "rejected");
+    assert!(err.message.contains("not allowed"), "{}", err.message);
+}
+
+#[tokio::test]
+async fn an_unknown_column_passes_the_sqlstate_with_a_hint() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    let err = pg_query::run(
+        &db,
+        &query("SELECT no_such_column FROM insights.trace_usage"),
+        &Scope::member(a),
+    )
+    .await
+    .expect_err("undefined column");
+    assert_eq!(err.code, "42703");
+    let hint = err.hint.unwrap_or_default();
+    assert!(hint.contains("valid columns"), "{hint}");
+}
