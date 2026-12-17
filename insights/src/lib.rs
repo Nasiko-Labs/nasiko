@@ -14,6 +14,7 @@
 
 pub mod catalog;
 pub mod describe;
+pub mod lance_query;
 pub mod limits;
 pub mod pg_query;
 pub mod spec;

@@ -8,15 +8,22 @@ version.workspace = true
 
 [dependencies]
 nasiko-event-store = { workspace = true }
+arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
 chrono = { workspace = true }
+datafusion = { workspace = true }
+futures = { workspace = true }
+lance = { workspace = true }
 rust_decimal = { workspace = true }
 schemars = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sqlparser = { workspace = true }
 sqlx = { workspace = true }
+tokio = { workspace = true, features = ["time", "rt"] }
 uuid = { workspace = true }
 
 [dev-dependencies]
+arrow-array = { workspace = true }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }

@@ -52,7 +52,7 @@ const WORK_MEM: &str = "64MB";
 /// `pg_read_file`, `set_config`, `dblink` and the like never reach Postgres. Special forms
 /// (`CAST`, `EXTRACT`, `SUBSTRING … FROM`, `TRIM`, `CASE`) parse as their own AST nodes, not as
 /// function calls, so they are always allowed.
-const ALLOWED_FUNCTIONS: &[&str] = &[
+pub(crate) const ALLOWED_FUNCTIONS: &[&str] = &[
     // aggregates
     "count",
     "sum",
@@ -250,7 +250,7 @@ pub struct QueryError {
 }
 
 impl QueryError {
-    fn rejected(message: impl Into<String>) -> Self {
+    pub(crate) fn rejected(message: impl Into<String>) -> Self {
         Self {
             code: "rejected".into(),
             message: message.into(),
@@ -369,7 +369,7 @@ fn is_view(qualified_name: &str) -> bool {
 /// The names bound by `WITH` anywhere in the query, so references to them are not rejected as
 /// unknown relations. The read-only role and views are the real guard, so missing a deeply nested
 /// CTE name only risks a false rejection, never a leak.
-fn collect_cte_names(query: &Query) -> BTreeSet<String> {
+pub(crate) fn collect_cte_names(query: &Query) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     walk_query(query, &mut names);
     names
@@ -419,20 +419,20 @@ fn walk_table_factor(factor: &TableFactor, names: &mut BTreeSet<String>) {
     }
 }
 
-fn last_ident(name: &ObjectName) -> Option<&str> {
+pub(crate) fn last_ident(name: &ObjectName) -> Option<&str> {
     name.0
         .last()
         .and_then(|p| p.as_ident())
         .map(|i| i.value.as_str())
 }
 
-fn top_select_into(query: &Query) -> bool {
+pub(crate) fn top_select_into(query: &Query) -> bool {
     matches!(&*query.body, SetExpr::Select(select) if select.into.is_some())
 }
 
 /// The statement's variant name (e.g. `Insert`, `Update`, `Copy`), read from its Debug form so the
 /// message is helpful without depending on each variant's exact shape.
-fn statement_kind(statement: &Statement) -> String {
+pub(crate) fn statement_kind(statement: &Statement) -> String {
     format!("{statement:?}")
         .split(|c: char| c == '(' || c == '{' || c.is_whitespace())
         .next()
@@ -748,7 +748,7 @@ fn valid_columns(guarded: &Guarded) -> Vec<String> {
     columns.into_iter().collect()
 }
 
-fn between_quotes(message: &str) -> Option<&str> {
+pub(crate) fn between_quotes(message: &str) -> Option<&str> {
     let start = message.find('"')? + 1;
     let rest = &message[start..];
     let end = rest.find('"')?;
@@ -757,7 +757,7 @@ fn between_quotes(message: &str) -> Option<&str> {
 
 /// The nearest candidate within a small edit distance, so a typo gets one suggestion and an
 /// unrelated name gets none.
-fn nearest<'a>(bad: &str, candidates: &'a [String]) -> Option<&'a str> {
+pub(crate) fn nearest<'a>(bad: &str, candidates: &'a [String]) -> Option<&'a str> {
     candidates
         .iter()
         .map(|c| (edit_distance(bad, c), c))
@@ -766,7 +766,7 @@ fn nearest<'a>(bad: &str, candidates: &'a [String]) -> Option<&'a str> {
         .map(|(_, c)| c.as_str())
 }
 
-fn edit_distance(a: &str, b: &str) -> usize {
+pub(crate) fn edit_distance(a: &str, b: &str) -> usize {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     let mut prev: Vec<usize> = (0..=b.len()).collect();
     let mut curr = vec![0; b.len() + 1];

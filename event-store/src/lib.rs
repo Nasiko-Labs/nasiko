@@ -202,6 +202,13 @@ impl EventStore {
         }
     }
 
+    /// Opens a cold Lance dataset by table name, or `None` if it has never been written. The
+    /// read-side counterpart of the tiering writer, used by the insights Lance query tool to scan
+    /// the cold tier with the caller's object-store credentials (TECH-2026-050 A3).
+    pub async fn cold_dataset(&self, table: &str) -> anyhow::Result<Option<lance::Dataset>> {
+        cold::open(self.uri(table)).await
+    }
+
     /// Spawns the daily loop. Each replica tries; only the lock holder works.
     pub fn spawn_tiering(self) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
