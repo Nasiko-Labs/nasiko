@@ -84,20 +84,13 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
-    /// Where a push to a person's paired phones is handed (`push/`). OSS wires `NoPush`, which
-    /// sends nothing; a distribution with a relay to the app's publisher replaces it before the
-    /// app is built, since `build_app_with_user_router` starts the sweeper with this sender.
-    pub push_sender: Arc<dyn crate::push::PushSender>,
+    /// Told of every stored Agent X-ray report. OSS wires `NoReportAudit`, which records
+    /// nothing; an edition with an audit trail installs its own into this cell (the build worker's
+    /// clone of the state is taken before any composition root runs).
+    pub xray_audit: Arc<crate::agents::xray::SwappableReportAudit>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
-    /// Inspects and redacts/rejects LLM-gateway request/response content for PII and secrets.
-    /// The trait lives in the standalone `nasiko-content-guardrail` crate, reusable beyond the
-    /// LLM gateway; `nasiko_llm_router::guardrail` is just the adapter that walks the chat IR.
-    /// OSS wires `NoGuardrail`, which never acts; the EE composition root may replace it, the
-    /// same way it replaces `shared_call_payer` — both must be set before the app build, which
-    /// copies them into the router's context.
-    pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
     /// Asked before a harness session is opened and before each of its turns starts. OSS wires
     /// `AdmitEverySession`; an edition whose sessions can add an agent installs its limit check
     /// through this cell (`SwappableSessionAdmission::install`), once it has what that needs.
@@ -462,8 +455,6 @@ impl AppState {
             Arc::new(crate::orchestrator_policy::NoOrchestratorPolicy);
         let spend_gate: Arc<dyn crate::spend_gate::SpendGate> =
             Arc::new(crate::spend_gate::NoSpendGate);
-        let content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail> =
-            Arc::new(nasiko_content_guardrail::NoGuardrail);
         let session_admission =
             Arc::new(crate::sessions::admission::SwappableSessionAdmission::new(
                 Arc::new(crate::sessions::admission::AdmitEverySession),
@@ -638,9 +629,10 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
-            push_sender: Arc::new(crate::push::NoPush),
+            xray_audit: Arc::new(crate::agents::xray::SwappableReportAudit::new(Arc::new(
+                crate::agents::xray::NoReportAudit,
+            ))),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
-            content_guardrail,
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
             tiering_hold,
@@ -774,6 +766,13 @@ impl AppState {
                 std::time::Duration::from_secs(state.config.container_hours_poll_secs),
             ));
         }
+
+        // Doctor: deletes upload files kept for a choice once their 24 hours are up. Runs whether
+        // or not X-ray is on, so files kept before X-ray was turned off are still deleted.
+        tokio::spawn(crate::agents::doctor::run_sweeper(state.clone()));
+
+        // Agent X-ray: a new rules version re-checks every deployed agent from its image.
+        tokio::spawn(crate::agents::xray_recheck::run_at_startup(state.clone()));
 
         // Trace-usage materializer: reads recent traces from Tempo, extracts
         // FinOps metrics, and upserts into trace_usage so dashboard queries

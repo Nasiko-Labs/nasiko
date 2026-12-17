@@ -1164,7 +1164,7 @@ pub async fn execute_upload_and_deploy(
         set_upload_status(db, &upload_id, &name, owner_id, "processing", None, None).await;
 
         // Before the Dockerfile check below, so a source that fails it still gets a report.
-        super::xray::check_source(
+        let doctor = super::xray::check_source(
             state,
             super::xray::SourceCheck {
                 agent_id,
@@ -1178,26 +1178,31 @@ pub async fn execute_upload_and_deploy(
         )
         .await;
 
-        let dockerfile_path = tmp_dir.join("Dockerfile");
-        if !dockerfile_path.exists() {
-            return Err("no Dockerfile found in source zip".into());
-        }
+        // Doctor works on the folder while the image builds; the build never waits for it.
+        build_logs = doctor
+            .alongside(async {
+                let dockerfile_path = tmp_dir.join("Dockerfile");
+                if !dockerfile_path.exists() {
+                    return Err("no Dockerfile found in source zip".to_string());
+                }
 
-        // Build Docker image. tar_directory walks the whole source tree and
-        // builds the archive in memory — synchronous CPU + IO, so it goes on the
-        // blocking pool. With build_concurrency > 1 running it inline would block
-        // one runtime thread per in-flight build, on the same runtime serving the
-        // HTTP API.
-        let src = tmp_dir.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
-            .await
-            .map_err(|e| format!("spawn_blocking tar: {e}"))?
-            .map_err(|e| format!("tar source: {e}"))?;
-        build_logs = runtime
-            .build(&tar_bytes, &image_tag)
-            .await
-            .map_err(|e| format!("docker build: {e}"))?
-            .logs;
+                // Build Docker image. tar_directory walks the whole source tree and
+                // builds the archive in memory — synchronous CPU + IO, so it goes on the
+                // blocking pool. With build_concurrency > 1 running it inline would block
+                // one runtime thread per in-flight build, on the same runtime serving the
+                // HTTP API.
+                let src = tmp_dir.clone();
+                let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
+                    .await
+                    .map_err(|e| format!("spawn_blocking tar: {e}"))?
+                    .map_err(|e| format!("tar source: {e}"))?;
+                Ok(runtime
+                    .build(&tar_bytes, &image_tag)
+                    .await
+                    .map_err(|e| format!("docker build: {e}"))?
+                    .logs)
+            })
+            .await?;
 
         set_upload_status(
             db,
@@ -1585,7 +1590,7 @@ pub async fn execute_clone_and_deploy(
         };
 
         // Before the Dockerfile check below, so a source that fails it still gets a report.
-        super::xray::check_source(
+        let doctor = super::xray::check_source(
             state,
             super::xray::SourceCheck {
                 agent_id,
@@ -1599,28 +1604,33 @@ pub async fn execute_clone_and_deploy(
         )
         .await;
 
-        let dockerfile_path = tmp_dir.join("Dockerfile");
-        if !dockerfile_path.exists() {
-            return Err("no Dockerfile found in cloned repository".into());
-        }
+        // Doctor works on the folder while the image builds; the build never waits for it.
+        build_logs = doctor
+            .alongside(async {
+                let dockerfile_path = tmp_dir.join("Dockerfile");
+                if !dockerfile_path.exists() {
+                    return Err("no Dockerfile found in cloned repository".to_string());
+                }
 
-        // Build Docker image. Prefixed so the failure handler below can tell
-        // a real build was attempted here — everything before this point is
-        // a pre-build rejection instead (see the `Err(e)` match below).
-        // tar_directory is synchronous CPU + IO over the whole source tree, so
-        // it goes on the blocking pool: with build_concurrency > 1, running it
-        // inline would block one runtime thread per in-flight build, on the
-        // same runtime serving the HTTP API.
-        let src = tmp_dir.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
-            .await
-            .map_err(|e| format!("spawn_blocking tar: {e}"))?
-            .map_err(|e| format!("tar source: {e}"))?;
-        build_logs = runtime
-            .build(&tar_bytes, &image_tag)
-            .await
-            .map_err(|e| format!("BUILD_FAILED:docker build: {e}"))?
-            .logs;
+                // Build Docker image. Prefixed so the failure handler below can tell
+                // a real build was attempted here — everything before this point is
+                // a pre-build rejection instead (see the `Err(e)` match below).
+                // tar_directory is synchronous CPU + IO over the whole source tree, so
+                // it goes on the blocking pool: with build_concurrency > 1, running it
+                // inline would block one runtime thread per in-flight build, on the
+                // same runtime serving the HTTP API.
+                let src = tmp_dir.clone();
+                let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
+                    .await
+                    .map_err(|e| format!("spawn_blocking tar: {e}"))?
+                    .map_err(|e| format!("tar source: {e}"))?;
+                Ok(runtime
+                    .build(&tar_bytes, &image_tag)
+                    .await
+                    .map_err(|e| format!("BUILD_FAILED:docker build: {e}"))?
+                    .logs)
+            })
+            .await?;
 
         set_upload_status(
             db,

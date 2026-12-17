@@ -580,7 +580,7 @@ pub async fn execute_agent_update(
 
         // Before the Dockerfile check below, so a source that fails it still gets a report. An
         // update carries no env or ports of its own: the agent keeps its stored ones.
-        super::xray::check_source(
+        let doctor = super::xray::check_source(
             &state,
             super::xray::SourceCheck {
                 agent_id,
@@ -594,21 +594,26 @@ pub async fn execute_agent_update(
         )
         .await;
 
-        let dockerfile_path = agent_source_dir.join("Dockerfile");
-        if !dockerfile_path.exists() {
-            return Err("no Dockerfile found in source".into());
-        }
+        // Doctor works on the folder while the image builds; the build never waits for it.
+        build_logs = doctor
+            .alongside(async {
+                let dockerfile_path = agent_source_dir.join("Dockerfile");
+                if !dockerfile_path.exists() {
+                    return Err("no Dockerfile found in source".to_string());
+                }
 
-        let src = agent_source_dir.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
-            .await
-            .map_err(|e| format!("tar task failed: {e}"))??;
-        build_logs = state
-            .runtime
-            .build(&tar_bytes, &image_tag)
-            .await
-            .map_err(|e| format!("build: {e}"))?
-            .logs;
+                let src = agent_source_dir.clone();
+                let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
+                    .await
+                    .map_err(|e| format!("tar task failed: {e}"))??;
+                Ok(state
+                    .runtime
+                    .build(&tar_bytes, &image_tag)
+                    .await
+                    .map_err(|e| format!("build: {e}"))?
+                    .logs)
+            })
+            .await?;
 
         set_upload_status(
             db,

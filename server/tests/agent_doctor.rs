@@ -787,3 +787,136 @@ async fn the_owner_chooses_for_their_own_agent() {
 
     server.cleanup().await;
 }
+
+/// A blob store in memory that holds Doctor's keeping of an upload's files until released.
+#[derive(Default)]
+struct HeldKeep {
+    blobs: std::sync::Mutex<std::collections::HashMap<String, bytes::Bytes>>,
+    keeping: std::sync::atomic::AtomicBool,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl BlobStore for HeldKeep {
+    async fn put_blob(
+        &self,
+        key: &str,
+        data: bytes::Bytes,
+    ) -> Result<i64, nasiko_runtime::BlobStoreError> {
+        if key.contains("xray-source:") {
+            self.keeping
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.release.notified().await;
+        }
+        let len = data.len() as i64;
+        self.blobs.lock().unwrap().insert(key.to_string(), data);
+        Ok(len)
+    }
+    async fn get_blob(&self, key: &str) -> Result<bytes::Bytes, nasiko_runtime::BlobStoreError> {
+        self.blobs
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| nasiko_runtime::BlobStoreError::NotFound(key.to_string()))
+    }
+    async fn delete_blob(&self, key: &str) -> Result<(), nasiko_runtime::BlobStoreError> {
+        self.blobs.lock().unwrap().remove(key);
+        Ok(())
+    }
+    async fn blob_exists(&self, key: &str) -> bool {
+        self.blobs.lock().unwrap().contains_key(key)
+    }
+    async fn blob_size(&self, key: &str) -> Result<i64, nasiko_runtime::BlobStoreError> {
+        Ok(self.get_blob(key).await?.len() as i64)
+    }
+    async fn presigned_get_url(
+        &self,
+        _: &str,
+        _: u64,
+    ) -> Result<String, nasiko_runtime::BlobStoreError> {
+        Ok(String::new())
+    }
+    async fn ensure_bucket(&self, _: bool) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// Doctor works beside the image build: while it is held keeping the upload's files, the build
+/// has already started. Before, the build waited for Doctor to finish.
+#[tokio::test]
+#[serial]
+async fn the_build_does_not_wait_for_doctor() {
+    use std::sync::atomic::Ordering::SeqCst;
+    let store = Arc::new(HeldKeep::default());
+    let server = common::TestServer::start_with_storage(store.clone()).await;
+    let uid = init_admin(&server).await;
+    let queued = upload(&server, &uid, "doctor-beside", broken_agent_zip()).await;
+    let build_id = queued["data"]["build_id"].as_str().unwrap().to_string();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while !store.keeping.load(SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "Doctor never kept the files"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while server.runtime.builds_started() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the image build waited for Doctor"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    store.release.notify_one();
+    let build = finished_build(&server, &uid, &build_id).await;
+    let report_id = build["xray"]["id"].as_str().unwrap().to_string();
+    assert!(
+        kept_key(&server, &report_id).await.is_some(),
+        "Doctor still kept the files once released"
+    );
+    assert_eq!(
+        fixes(&server, &uid, &report_id).await["can_choose_doctor"],
+        true
+    );
+
+    server.cleanup().await;
+}
+
+/// The sweeper of kept files runs while X-ray is off, so files kept before it was turned off are
+/// still deleted when their time is up. Seen as its leader holding the sweep lock.
+#[tokio::test]
+#[serial]
+async fn the_sweeper_runs_while_xray_is_off() {
+    let server = common::TestServer::start_with(|config| config.xray_enabled = false).await;
+    let (class, id) = nasiko_server::agents::doctor::SWEEP_LOCK.pg_keys();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let held: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 2 \
+               AND classid = ($1::bigint & 4294967295)::oid \
+               AND objid = ($2::bigint & 4294967295)::oid \
+               AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        )
+        .bind(i64::from(class))
+        .bind(i64::from(id))
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+        if held == 1 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no sweeper of kept files runs while X-ray is off"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    server.cleanup().await;
+}

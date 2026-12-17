@@ -2,7 +2,9 @@
 //! give it, before the image is built, and keeps the report.
 //!
 //! [`check_source`] is the one entry point. Every source way in calls it once the source is
-//! unpacked and before the image build, so the report exists before the build does: the build
+//! unpacked and before the image build, so the report exists before the build does. It hands back
+//! Doctor's part of the check ([`DoctorWork`]), which the way in runs alongside its image build
+//! while the source is still on disk, so the build never waits for Doctor: the build
 //! worker for a zip upload, a clone or GitHub import (`upload.rs`), a source update (`update.rs`)
 //! and a build without deploy (`build/routes.rs`), and the catalog's own import of a zip, a
 //! repository or a registry source artifact (`catalog/import.rs`). In the worker the check stays
@@ -18,9 +20,10 @@
 //! on `AppState`. The open-source wiring records nothing; an edition with an audit trail
 //! replaces it at its composition root.
 //!
-//! X-ray never fails or delays a build. The check runs on the blocking pool under
-//! [`TIME_LIMIT`]; an error or a timeout stores a report that says so, and a failure to store is
-//! logged. Both editions run this code: the EE server is the OSS app plus extras, and its build
+//! X-ray never fails a build, and the only wait it adds before one is the check itself: well under
+//! a second for an agent's source, and at most [`TIME_LIMIT`] for a pathological one. The check
+//! runs on the blocking pool; an error or a timeout stores a report that says so, and a failure to
+//! store is logged. Doctor's proposals, and keeping an upload's files, run beside the build. Both editions run this code: the EE server is the OSS app plus extras, and its build
 //! jobs are the same ones.
 
 use std::collections::BTreeSet;
@@ -111,11 +114,11 @@ pub struct SourceCheck<'a> {
     pub ports: Vec<u16>,
 }
 
-/// Checks the source and stores the report. Never fails: the build goes on whatever happens.
-/// Does nothing while `XRAY_ENABLED` is off.
-pub async fn check_source(state: &AppState, check: SourceCheck<'_>) {
+/// Checks the source and stores the report, and returns Doctor's part, still to run. Never fails:
+/// the build goes on whatever happens. Does nothing while `XRAY_ENABLED` is off.
+pub async fn check_source<'a>(state: &'a AppState, check: SourceCheck<'a>) -> DoctorWork<'a> {
     if !state.config.xray_enabled {
-        return;
+        return DoctorWork(None);
     }
     let context = deploy_context(state, check.agent_id, check.caller_env_names, check.ports).await;
     let outcome = run(check.source_dir.to_path_buf(), context.clone()).await;
@@ -131,15 +134,56 @@ pub async fn check_source(state: &AppState, check: SourceCheck<'_>) {
         &outcome,
     )
     .await;
-    if let (Some(report_id), Outcome::Finished(report)) = (report_id, &outcome) {
-        super::doctor::after_check(
+    match (report_id, outcome) {
+        (Some(report_id), Outcome::Finished(report)) => DoctorWork(Some(DoctorInput {
             state,
             report_id,
-            check.build_id,
-            check.way_in,
-            check.source_dir,
+            build_id: check.build_id,
+            way_in: check.way_in,
+            source_dir: check.source_dir,
             context,
             report,
+        })),
+        _ => DoctorWork(None),
+    }
+}
+
+/// Doctor's part of a source check: its proposals, and for an upload it may fix, the kept files.
+/// It reads the source folder, so the way in runs it with [`Self::alongside`] around its image
+/// build, before the folder is removed.
+#[must_use = "Doctor makes no proposals unless this is run"]
+pub struct DoctorWork<'a>(Option<DoctorInput<'a>>);
+
+struct DoctorInput<'a> {
+    state: &'a AppState,
+    report_id: Uuid,
+    build_id: Uuid,
+    way_in: WayIn,
+    source_dir: &'a Path,
+    context: AnalysisContext,
+    report: Box<XrayReport>,
+}
+
+impl DoctorWork<'_> {
+    /// Runs Doctor while `build` runs, and returns `build`'s result once both are done. The build
+    /// never waits for Doctor; only the caller's return does, so the folder outlives Doctor.
+    pub async fn alongside<T>(self, build: impl std::future::Future<Output = T>) -> T {
+        let (built, ()) = tokio::join!(build, self.run());
+        built
+    }
+
+    async fn run(self) {
+        let Some(input) = self.0 else {
+            return;
+        };
+        super::doctor::after_check(
+            input.state,
+            input.report_id,
+            input.build_id,
+            input.way_in,
+            input.source_dir,
+            input.context,
+            &input.report,
         )
         .await;
     }

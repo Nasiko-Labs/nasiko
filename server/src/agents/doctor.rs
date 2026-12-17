@@ -1034,11 +1034,14 @@ async fn delete_kept(state: &AppState, key: &str) {
 
 // ------------------------------------------------------------------- sweep ----
 
-/// Deletes kept files past their time, on one replica, forever. Spawned at startup while X-ray is
-/// on.
+/// The lock the sweeper's leader holds.
+pub const SWEEP_LOCK: nasiko_leader::LockKey =
+    nasiko_leader::LockKey::named("server.xray_doctor_sweep");
+
+/// Deletes kept files past their time, on one replica, forever. Spawned at startup whether or not
+/// X-ray is on: files kept while it was on still have to go when it is turned off.
 pub async fn run_sweeper(state: AppState) {
-    const LOCK: nasiko_leader::LockKey = nasiko_leader::LockKey::named("server.xray_doctor_sweep");
-    nasiko_leader::every(state.db.clone(), LOCK, SWEEP_EVERY, || async {
+    nasiko_leader::every(state.db.clone(), SWEEP_LOCK, SWEEP_EVERY, || async {
         match sweep_once(&state.db, state.oci_storage.as_ref()).await {
             Ok(0) => {}
             Ok(deleted) => {

@@ -41,6 +41,12 @@ impl LockKey {
     pub fn name(&self) -> &'static str {
         self.name
     }
+
+    /// The two `int4` halves Postgres records the lock under (`pg_locks.classid`, `objid`), for a
+    /// check that looks the lock up there.
+    pub const fn pg_keys(&self) -> (i32, i32) {
+        (NAMESPACE, self.id)
+    }
 }
 
 /// 32-bit FNV-1a, so a key's number is fixed by its name at compile time.
