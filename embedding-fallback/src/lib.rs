@@ -14,10 +14,13 @@
 //! with the provider down, the local vector lifted (as an item would be stored) and rotated.
 //!
 //! "Down" means the call failed or took longer than its time limit: the provider timeout for a
-//! question, plus [`nasiko_config::STORAGE_TIME_PER_TEXT`] for each item stored, so a large batch
-//! on a healthy provider is never taken for an outage. After that, calls of the same kind
-//! (questions, or items to store) go straight to the local model for the breaker's window; each
-//! kind has its own breaker, so a slow storage batch never moves questions to the local model.
+//! question, plus [`nasiko_config::STORAGE_TIME_PER_TEXT`] for each item in a batch (items to
+//! store, or earlier messages compared with a question), so a large batch on a healthy provider is
+//! never taken for an outage. After that, calls of the same kind (questions, history batches, or
+//! items to store) go straight to the local model for the breaker's window; each kind has its own
+//! breaker, so a slow batch never moves questions to the local model. A history batch also goes
+//! straight to the local model while the question breaker is open: the provider is known to be
+//! down, and the batch would only wait to find out again.
 //!
 //! What a failure means decides what happens next ([`EmbedFailureKind`]):
 //!
@@ -63,9 +66,12 @@ pub trait EmbeddingProvider: Send + Sync {
     async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedFailure>;
 }
 
-/// One breaker per call kind, so a failure of one kind never moves the other to the local model.
+/// One breaker per call kind, so a failure of one kind never moves another to the local model.
 pub struct Breakers {
     search: Breaker,
+    /// Batches of earlier messages compared with a question
+    /// ([`EmbeddingFallback::embed_history_for_search`]).
+    history: Breaker,
     storage: Breaker,
 }
 
@@ -73,14 +79,32 @@ impl Breakers {
     fn new(open_for: Duration) -> Self {
         Self {
             search: Breaker::new(open_for),
+            history: Breaker::new(open_for),
             storage: Breaker::new(open_for),
         }
     }
 
-    /// Both idle: closed, or past their window with no probe out. Idle breakers act exactly as new
+    /// All idle: closed, or past their window with no probe out. Idle breakers act exactly as new
     /// ones, so dropping them loses nothing.
     fn idle(&self) -> bool {
-        self.search.is_idle() && self.storage.is_idle()
+        self.search.is_idle() && self.history.is_idle() && self.storage.is_idle()
+    }
+}
+
+/// Which search call is asking: a question, or a batch of earlier messages compared with one.
+#[derive(Clone, Copy)]
+enum SearchCall {
+    Question,
+    History,
+}
+
+impl SearchCall {
+    /// The call kind a failure log names.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Question => "search",
+            Self::History => "history",
+        }
     }
 }
 
@@ -329,8 +353,14 @@ impl EmbeddingFallback {
         tracing::warn!(%identity, calls, %reason, "embedding provider refused the request");
     }
 
-    /// `texts` as questions, under the question breaker: the provider's vectors, or the local
-    /// model's when the provider is down. A request the provider refused is the caller's error.
+    /// `texts` to search with: the provider's vectors, or the local model's when the provider is
+    /// down. A request the provider refused is the caller's error.
+    ///
+    /// A question waits the provider timeout, under the question breaker. A history batch waits
+    /// as long as storing that many items would, under its own breaker, so a slow batch on a
+    /// healthy provider never moves questions to the local model; and while the question breaker
+    /// is open the provider is known to be down, so the batch goes to the local model at once
+    /// rather than wait to find out again.
     async fn question_vectors(
         &self,
         provider: &dyn EmbeddingProvider,
@@ -338,24 +368,34 @@ impl EmbeddingFallback {
         identity: &str,
         texts: &[String],
         role: EmbedRole,
+        call: SearchCall,
     ) -> Result<QuestionVectors, String> {
-        match self
-            .ask_provider(
-                &self.breakers(owner).search,
-                self.provider_timeout,
-                provider,
-                texts,
-            )
-            .await
-        {
+        let breakers = self.breakers(owner);
+        let answer = match call {
+            SearchCall::Question => {
+                self.ask_provider(&breakers.search, self.provider_timeout, provider, texts)
+                    .await
+            }
+            SearchCall::History if !breakers.search.is_idle() => ProviderAnswer::Skipped,
+            SearchCall::History => {
+                self.ask_provider(
+                    &breakers.history,
+                    self.storage_timeout(texts.len()),
+                    provider,
+                    texts,
+                )
+                .await
+            }
+        };
+        match answer {
             ProviderAnswer::Vectors(vectors) => Ok(QuestionVectors::Provider(vectors)),
             ProviderAnswer::Refused(message) => {
-                self.log_refusal(identity, "search", &message);
+                self.log_refusal(identity, call.label(), &message);
                 Err(message)
             }
             answer => {
                 if let ProviderAnswer::Failed(failure) = &answer {
-                    self.log_failure(identity, owner, "search", failure);
+                    self.log_failure(identity, owner, call.label(), failure);
                 }
                 Ok(QuestionVectors::Local(
                     self.local_vectors(texts, role).await?,
@@ -375,10 +415,45 @@ impl EmbeddingFallback {
         role: EmbedRole,
     ) -> Result<SearchEmbeddings, String> {
         let space = self.covered(identity)?;
-        match self
-            .question_vectors(provider, owner, identity, texts, role)
-            .await?
-        {
+        let vectors = self
+            .question_vectors(provider, owner, identity, texts, role, SearchCall::Question)
+            .await?;
+        self.in_search_space(space, identity, vectors)
+    }
+
+    /// Earlier messages to compare with a question, as items in the same space as
+    /// [`Self::embed_for_search`], but as a batch: it waits for the provider as long as storing
+    /// them would, and its failures open its own breaker, never the questions'. While the
+    /// questions' breaker is open it goes straight to the local model.
+    pub async fn embed_history_for_search(
+        &self,
+        provider: &dyn EmbeddingProvider,
+        owner: KeyOwner<'_>,
+        identity: &str,
+        texts: &[String],
+    ) -> Result<SearchEmbeddings, String> {
+        let space = self.covered(identity)?;
+        let vectors = self
+            .question_vectors(
+                provider,
+                owner,
+                identity,
+                texts,
+                EmbedRole::Item,
+                SearchCall::History,
+            )
+            .await?;
+        self.in_search_space(space, identity, vectors)
+    }
+
+    /// The provider's vectors shrunk into `space`, or the local model's rotated into it.
+    fn in_search_space(
+        &self,
+        space: &ProviderSpace,
+        identity: &str,
+        vectors: QuestionVectors,
+    ) -> Result<SearchEmbeddings, String> {
+        match vectors {
             QuestionVectors::Provider(vectors) => {
                 self.check_width(space, identity, &vectors)?;
                 Ok(SearchEmbeddings {
@@ -406,7 +481,7 @@ impl EmbeddingFallback {
     ) -> Result<TwoStepSearchEmbeddings, String> {
         let space = self.covered(identity)?;
         match self
-            .question_vectors(provider, owner, identity, texts, role)
+            .question_vectors(provider, owner, identity, texts, role, SearchCall::Question)
             .await?
         {
             QuestionVectors::Provider(vectors) => {

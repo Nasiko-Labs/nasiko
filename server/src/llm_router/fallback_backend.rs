@@ -137,6 +137,28 @@ impl LlmBackend for FallbackBackend {
             .await
     }
 
+    async fn embed_history_for_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<SearchEmbeddings, String> {
+        let Some((fallback, identity)) = self.covering(model) else {
+            return self
+                .inner
+                .embed_history_for_search(call, model, texts)
+                .await;
+        };
+        fallback
+            .embed_history_for_search(
+                &self.provider(call, model),
+                self.owner(call),
+                &identity,
+                texts,
+            )
+            .await
+    }
+
     async fn embed_for_two_step_search(
         &self,
         call: &LlmCallContext,
@@ -945,6 +967,95 @@ mod tests {
         assert_eq!(store(&s, &texts()).await.identity, TINY_SOURCE_IDENTITY);
         assert_eq!(s.provider.calls(), 4, "the storage breaker closed");
         assert!(!search(&s).await.local, "the search breaker is unchanged");
+    }
+
+    /// The most earlier messages one question compares (`PACMS_HISTORY_POOL_SIZE`'s default), and
+    /// the time they get: 10 s + 150 × 0.1 s.
+    const HISTORY: usize = 150;
+    const HISTORY_TIMEOUT: Duration = Duration::from_secs(25);
+
+    fn history_batch() -> Vec<String> {
+        (0..HISTORY).map(|i| format!("message {i}")).collect()
+    }
+
+    async fn history(s: &Setup, texts: &[String]) -> SearchEmbeddings {
+        s.backend
+            .embed_history_for_search(&call(), "m", texts)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_but_healthy_history_batch_is_the_providers_and_opens_no_breaker() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.answer_after(Duration::from_secs(12));
+        let started = tokio::time::Instant::now();
+        let found = history(&s, &history_batch()).await;
+        assert_eq!(started.elapsed(), Duration::from_secs(12));
+        assert!(!found.local);
+        assert_eq!(found.vectors.len(), HISTORY);
+        let assets = space();
+        let tiny = assets.space_storing(TINY_SOURCE_IDENTITY).unwrap();
+        assert!(close(
+            &found.vectors[1],
+            &tiny.shrink(&stored_vector(1)).unwrap()
+        ));
+
+        s.provider.answer_after(Duration::ZERO);
+        assert!(
+            !search(&s).await.local,
+            "the question breaker stayed closed"
+        );
+        assert!(
+            !history(&s, &texts()).await.local,
+            "the history breaker stayed closed"
+        );
+        assert_eq!(s.provider.calls(), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_history_batch_that_never_answers_goes_local_after_its_scaled_timeout() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.answer_after(Duration::from_secs(3600));
+        let started = tokio::time::Instant::now();
+        let found = history(&s, &history_batch()).await;
+        let waited = started.elapsed();
+        assert!(
+            waited >= HISTORY_TIMEOUT && waited < HISTORY_TIMEOUT + Duration::from_millis(100),
+            "waited {waited:?}"
+        );
+        assert!(found.local);
+        assert_eq!(found.vectors.len(), HISTORY);
+        assert_eq!(*s.local.roles.lock().unwrap(), vec![EmbedRole::Item]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_history_batch_leaves_questions_on_the_provider() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        assert!(history(&s, &texts()).await.local);
+
+        s.provider.failing.store(false, Ordering::SeqCst);
+        assert!(!search(&s).await.local, "the question breaker never opened");
+        assert!(
+            history(&s, &texts()).await.local,
+            "the history breaker is open: local without asking the provider"
+        );
+        assert_eq!(s.provider.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn while_the_question_breaker_is_open_history_goes_local_without_asking() {
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
+        s.provider.failing.store(true, Ordering::SeqCst);
+        assert!(search(&s).await.local);
+        assert_eq!(s.provider.calls(), 1);
+
+        s.provider.failing.store(false, Ordering::SeqCst);
+        let found = history(&s, &history_batch()).await;
+        assert!(found.local);
+        assert_eq!(found.vectors.len(), HISTORY);
+        assert_eq!(s.provider.calls(), 1, "the history batch didn't ask");
     }
 
     /// Log lines written on this thread while the guard lives.
