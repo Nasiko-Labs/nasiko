@@ -12,7 +12,7 @@
 //! runs inside the session's sandbox:
 //! - a pick is held to the agent's ceiling: an administrator's cap, or with none what the agent's
 //!   own configuration allows ([`legacy_level`]): `auto`, or `ask` while its HITL flag makes a
-//!   person approve every tool call. A superuser's cap lowers it (or raises it past the HITL flag);
+//!   person approve every tool call. A workspace admin's cap lowers it (or raises it past the HITL flag);
 //!   a mode above it runs as the loosest mode at or below it;
 //! - a session that never picked a mode (every session opened from the web chat or over A2A, which
 //!   carry none) runs in its harness's default mode, held under the ceiling like a pick.

@@ -103,11 +103,12 @@ got="sha256:$(sha256_of "$tmp")"
 # The digest proves the file is the one the registry lists; the signature proves who built it.
 # curl sets no quarantine flag, so Gatekeeper never looks at this file: the check is ours to make.
 # The requirement: a Developer ID Application certificate that Apple issued to team UV259L8J7K
-# (Nasiko Inc), and Apple's notarization ticket (looked up online; a bare binary carries none).
+# (Nasiko Inc), and Apple's notarization ticket. A bare binary carries no ticket, so codesign is told
+# to look it up online (--check-notarization); without that it only knows tickets this Mac has seen.
 if [ "$os" = darwin ]; then
   command -v codesign >/dev/null || fail "codesign (part of macOS) is required to check the download"
   requirement='anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "UV259L8J7K" and notarized'
-  codesign --verify --strict -R "=${requirement}" "$tmp" 2>/dev/null ||
+  codesign --verify --strict --check-notarization -R "=${requirement}" "$tmp" 2>/dev/null ||
     fail "signature check failed: this build is not signed by Nasiko Inc (UV259L8J7K) and notarized by Apple"
   echo "→ signed by Nasiko Inc (UV259L8J7K), notarized by Apple"
 fi

@@ -18,7 +18,7 @@ import { useSlots } from '@nasiko/app-core/edition/edition-context'
 import { replyText, type Step } from '../a2aReducer'
 import { agentCopy } from '../coding/agentCopy'
 import { copy, type ErrorKey } from '../copy'
-import { refusalOf, savedCodingTurnError, savedTurnError, type ChatError } from '../errors'
+import { refusalOf, savedTurnError, type ChatError } from '../errors'
 import { keyed } from '../keyed'
 import { agentLabel, usageFromMessage, usageFromMeta } from '../format'
 import { splitStopped } from '../normalize'
@@ -29,10 +29,18 @@ import { MessageAttachments } from './Attachments'
 import type { ChatMessage, FilePart, HitlDto } from '../types'
 import { Markdown } from './Markdown'
 import { KnownEmpty, RoutedLive, RoutedSavedReply, type RoutedContext } from './RoutedTurn'
-import { CopyReply, ErrorNotice, UsageChip, WaitingLine, type NoticeAction } from './turnParts'
+import {
+  CopyReply,
+  CopyTurnLink,
+  ErrorNotice,
+  UsageChip,
+  WaitingLine,
+  type NoticeAction,
+} from './turnParts'
 import { LINK, LINK_BUTTON, STEP_CHIP, TOUCH } from './turnStyles'
 import { RecordedCallsFor } from './RecordedCalls'
 import { StepIcon } from './StepIcon'
+import { ParallelGroup } from './ParallelGroup'
 import { RequestCard, type RequestActions } from './RequestCard'
 import { CodingActivity } from './CodingActivity'
 import {
@@ -88,7 +96,12 @@ function StepChip({ step }: { step: Step }) {
         aria-controls={step.detail ? detailId : undefined}
         onClick={() => setOpen((v) => !v)}
       >
-        <StepIcon status={step.status} /> <span className="truncate">{step.name}</span>
+        <StepIcon status={step.status} />{' '}
+        <span className="truncate">
+          {step.name === 'run_dynamic_workflow'
+            ? copy.delegateLabel(step.subTasks?.length ?? 0)
+            : step.name}
+        </span>
         {step.durationMs ? (
           <span className="tabular-nums">{fmtLatency(step.durationMs)}</span>
         ) : null}
@@ -137,6 +150,11 @@ function StepChips({ steps, live }: { steps: Step[]; live: boolean }) {
           ))}
         </ul>
       ) : null}
+      {steps
+        .filter((s) => s.subTasks?.length)
+        .map((s) => (
+          <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
+        ))}
     </div>
   )
 }
@@ -382,6 +400,7 @@ function TurnViewBody({
   background,
   heldRequests,
   steers,
+  linked = false,
 }: {
   turn: DisplayTurn<LiveTurn>
   latest: boolean
@@ -415,6 +434,8 @@ function TurnViewBody({
   heldRequests?: ReadonlySet<string>
   /** This tab's messages for its running turn (`POST …/steer`), by the live turn they went to. */
   steers?: readonly Steer[]
+  /** The turn a `?turn=` link opened this chat at: marked, and the page scrolls to it. */
+  linked?: boolean
 }) {
   const { chatRefusal } = useSlots()
   const live = turn.live
@@ -474,10 +495,7 @@ function TurnViewBody({
             ? 'stoppedHere'
             : 'stopped'
           : 'done'
-      : (clock?.outcome ??
-        (saved.some((m) => savedTurnError(m.metadata) || savedCodingTurnError(m.metadata))
-          ? 'failed'
-          : 'done'))
+      : (clock?.outcome ?? (saved.some((m) => savedTurnError(m.metadata)) ? 'failed' : 'done'))
   const startedAt = live?.startedAt ?? clock?.startedAt
   // Picked up already running: its start here is not the turn's, so it shows no time.
   const partial = live ? live.operation === 'reattach' : !!clock?.partial
@@ -623,9 +641,7 @@ function TurnViewBody({
   const answerRow =
     answer === null
       ? undefined
-      : saved.findLast(
-          (m) => m.role === 'assistant' && !savedTurnError(m.metadata) && !!m.content.trim(),
-        )?.id
+      : saved.findLast((m) => m.role === 'assistant' && !savedTurnError(m.metadata))?.id
   // A turn that ended on something other than a reply stays open, so its messages are not folded out of sight.
   const foldOpen = logApprovals.size > 0 || (foldChoice ?? (liveNow || answer === ''))
 
@@ -692,8 +708,19 @@ function TurnViewBody({
     )
   }
 
+  const link = userMessageId ? <CopyTurnLink sessionId={sessionId} turnId={userMessageId} /> : null
   return (
-    <div className="space-y-3" data-testid="turn">
+    <div
+      id={userMessageId ? `turn-${userMessageId}` : undefined}
+      // Focusable only so a `?turn=` link can move focus here; the ring marks the linked turn.
+      tabIndex={linked ? -1 : undefined}
+      className={cn(
+        'scroll-mt-6 space-y-3 outline-none',
+        linked && 'rounded-lg ring-2 ring-primary/40 ring-offset-4 ring-offset-background',
+      )}
+      data-testid="turn"
+      data-linked={linked || undefined}
+    >
       {turn.boundary ? (
         <div className="text-center text-xs text-muted-foreground">{copy.earlierMessages}</div>
       ) : null}
@@ -774,20 +801,6 @@ function TurnViewBody({
                 m.trace_id ? { id: m.trace_id, at: m.timestamp } : null,
                 m.id,
               )
-        // A coding turn's failure as the server saved it (`coding_agent.turn_error`): the same card the live turn showed
-        // (not again while this tab still shows that one), after the reply it was saved with, if any. A row saved for the
-        // failure alone has no text: it is the card, never an empty reply.
-        const codingError = savedCodingTurnError(m.metadata)
-        const codingFailure = (key: string) =>
-          codingError && live?.phase !== 'error'
-            ? failureNotice(
-                codingError,
-                userText,
-                m.trace_id ? { id: m.trace_id, at: m.timestamp } : null,
-                key,
-              )
-            : null
-        if (codingError && !m.content.trim()) return codingFailure(m.id)
         if (routed)
           return (
             <RoutedSavedReply
@@ -797,6 +810,7 @@ function TurnViewBody({
               now={now}
               ctx={routed}
               handlers={handlers}
+              link={link}
             />
           )
         const { text, stopped } = splitStopped(m)
@@ -831,6 +845,7 @@ function TurnViewBody({
               )}
             >
               <CopyReply text={text} />
+              {link}
               {usage ? <UsageChip usage={usage} /> : null}
               {traceId ? (
                 <Button
@@ -848,7 +863,6 @@ function TurnViewBody({
                 </Button>
               ) : null}
             </div>
-            {codingFailure(`${m.id}-failure`)}
           </div>
         )
       })}

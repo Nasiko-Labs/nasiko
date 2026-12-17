@@ -18,6 +18,7 @@ import { StateCard } from '@nasiko/features/observability/StateCard'
 import { ApiError } from '@nasiko/data-access/client'
 import { downloadText } from '@nasiko/ui/lib/download'
 import {
+  collectReply,
   historyPages,
   sessionRows,
   useCancelRequest,
@@ -27,7 +28,7 @@ import {
   useResolveRequest,
 } from './api'
 import { useDeleteCodingSession, useSuspendCodingSession } from './coding/actions'
-import { useCodingSession, useHarnesses, useListeningPorts, useSteerTurn } from './coding/api'
+import { useCodingSession, useHarnesses, useSteerTurn } from './coding/api'
 import { agentTuning } from './coding/agentTuning'
 import { sessionState } from './coding/session'
 import { sessionCommands } from './coding/types'
@@ -88,7 +89,6 @@ import {
 import { DebugFrames, RoutedMetricLine } from './components/DebugPanels'
 import { SessionHeader } from './components/SessionHeader'
 import { useReconcile } from './useReconcile'
-import { portEntries } from './agentMap'
 import { subagentAsked, useAgentMap, useSessionBackground } from './useBackground'
 
 /** A new turn the session refused as busy: its last turn still held it (a2a_dispatch.rs `SessionBusy`, `session_busy`). */
@@ -97,6 +97,9 @@ const BUSY: ReadonlySet<string> = new Set(['codingTurnRunning', 'codingSessionBu
 /** Rail pages searched for an existing chat's row; after that the chat reads as "agent removed" (§6.11). */
 // quirk: §10.7 — no GET /chat/sessions/{id}: an old chat's agent is found by paging the list.
 const ROW_SEARCH_PAGES = 5
+/** History pages a `?turn=` link loads looking for its turn; older than that it says it couldn't find it. */
+// ponytail: a fixed cap, a server lookup by message id when long chats make links miss.
+const TURN_SEARCH_PAGES = 10
 
 /**
  * Replies each turn's message had when this tab first saw the turn, by `turnId:startedAt`. Written once per key
@@ -146,20 +149,23 @@ function SessionView({
   useEffect(() => {
     if (requestIds) indexRequests(userId, sessionId, requestIds.split('|'))
   }, [userId, sessionId, requestIds])
-  // Opened from a Waiting row: focus that request's card (E5), or say it's gone.
-  const waitingRequest = useRouterState({ select: (s) => s.location.state.waitingRequest })
+  // Opened at a request (`?request=`: a Waiting row, Flows, the Overview, a shared link): focus its card (E5), or say
+  // it's gone.
+  const waitingRequest = search.request
   const navKey = useRouterState({ select: (s) => s.location.state.key ?? s.location.href })
   const [focusRequestId, setFocusRequestId] = useState<string | undefined>()
   const [requestGone, setRequestGone] = useState(false)
   const [handledNav, setHandledNav] = useState<string | null>(null)
-  // Adjusted while rendering, once per navigation, as soon as history has loaded.
-  if (waitingRequest && !history.isPending && handledNav !== navKey) {
-    setHandledNav(navKey)
+  // Adjusted while rendering, once per navigation to a request, as soon as history has loaded: answering the card
+  // later must not turn it into the note.
+  const handleKey = `${navKey}|${waitingRequest}`
+  if (waitingRequest && !history.isPending && handledNav !== handleKey) {
+    setHandledNav(handleKey)
     const pendingNow = requests.some((r) => r.id === waitingRequest && r.status === 'pending')
     setRequestGone(!pendingNow)
     setFocusRequestId(pendingNow ? waitingRequest : undefined)
-  } else if (!waitingRequest && handledNav !== null && handledNav !== navKey) {
-    // Any later navigation in this chat that isn't from Waiting clears the note.
+  } else if (!waitingRequest && handledNav !== null) {
+    // A move in this chat that drops `?request=` clears the note.
     setHandledNav(null)
     setRequestGone(false)
     setFocusRequestId(undefined)
@@ -265,25 +271,35 @@ function SessionView({
   // second while live keeps `now` fresh when the turn ends; nothing below re-renders on it (stable props).
   const now = useNow(liveNow ? 1000 : 15_000)
   const turns = useMemo(() => mergeTurns(pages, live), [pages, live])
+  // `?turn=` (a reply's Copy link): load older pages until that turn is there, up to TURN_SEARCH_PAGES, then scroll to
+  // it; a turn still missing gets a note.
+  const linkedTurn = search.turn
+  const turnFound = !!linkedTurn && turns.some((t) => t.user?.id === linkedTurn)
+  const { fetchNextPage, isFetchingNextPage, isFetchNextPageError, hasNextPage } = history
+  const searchOlder =
+    !!linkedTurn &&
+    !turnFound &&
+    !history.isPending &&
+    !!hasNextPage &&
+    !isFetchNextPageError &&
+    pages.length < TURN_SEARCH_PAGES
+  useEffect(() => {
+    if (searchOlder && !isFetchingNextPage) void fetchNextPage()
+  }, [searchOlder, isFetchingNextPage, fetchNextPage])
+  const turnGone = !!linkedTurn && !turnFound && !history.isPending && !searchOlder
+  useEffect(() => {
+    if (!turnFound) return
+    const id = requestAnimationFrame(() => {
+      const el = document.getElementById(`turn-${linkedTurn}`)
+      el?.scrollIntoView({ block: 'start', behavior: 'smooth' })
+      el?.focus({ preventScroll: true })
+    })
+    return () => cancelAnimationFrame(id)
+  }, [turnFound, linkedTurn, navKey])
   const lastUserId = [...turns].reverse().find((t) => t.user)?.user?.id
   // EN-5: this tab saw the newest attempt end empty, so there's no "checking" or E5 for it.
   const knownEmpty = !live && !!lastUserId && endFor(lastUserId)?.kind === 'empty'
-  // A coding session's own word, once its view loaded: no turn runs, and its last one ended when `last_turn_at` says
-  // (a failed turn may save nothing). Unknown before then, so the checking wait stands.
-  const sessionView = codingChat ? codingSession.data : undefined
-  const turnEndedAt =
-    sessionView && !sessionView.running_turn_id
-      ? Date.parse(sessionView.last_turn_at ?? '')
-      : Number.NaN
-  const status =
-    live || knownEmpty
-      ? null
-      : replyStatus(
-          turns,
-          now,
-          tuning.LOST_REPLY_AFTER_MS,
-          Number.isNaN(turnEndedAt) ? undefined : turnEndedAt,
-        )
+  const status = live || knownEmpty ? null : replyStatus(turns, now, tuning.LOST_REPLY_AFTER_MS)
   const pending = requests.filter((r) => r.status === 'pending')
   // The agent a resumed routed request came from: a chained pause's card and announcement name it.
   const resumedExec =
@@ -414,17 +430,7 @@ function SessionView({
     turns,
     historyUpdatedAt: history.dataUpdatedAt,
   })
-  const turnEntries = useAgentMap(turns, background.news, codingChat)
-  // OpenCode starts what runs on (a dev server) with `&`, which nothing reports: the ports its sandbox listens on stand in
-  // for it in the map, read after each turn and when the map opens, while the sandbox runs.
-  const portsShown =
-    codingChat && harnessId === 'opencode' && codingSession.data?.runtime_state === 'running'
-  const ports = useListeningPorts(sessionId, portsShown, codingSession.data?.last_turn_at ?? null)
-  const listening = portsShown ? ports.data : undefined
-  const agentEntries = useMemo(
-    () => (listening?.length ? [...turnEntries, ...portEntries(listening)] : turnEntries),
-    [turnEntries, listening],
-  )
+  const agentEntries = useAgentMap(turns, background.news, codingChat)
   // A mode picked while a turn runs in another one: said under the composer, where the whole sentence fits.
   const modeNote = useNextTurnNote(
     sessionId,
@@ -456,7 +462,19 @@ function SessionView({
     })
   }, [registry, sessionId, runningTurn, sessionAgent, awaitingId, awaitingText, liveNow])
 
-  const refresh = () => void invalidateChat(client, sessionId)
+  const refresh = () => {
+    void invalidateChat(client, sessionId)
+    // A direct chat's failed turn: a durable agent may have finished it after a restart, so ask it.
+    // Once the reply is saved, the turn is known to have ended and a new message needs no warning.
+    if (!agent) return
+    void collectReply(sessionId)
+      .then((collected) => {
+        if (!collected) return
+        registry.clearExecutionUnknown(sessionId)
+        return invalidateChat(client, sessionId)
+      })
+      .catch(() => undefined)
+  }
   const lastUser = [...turns].reverse().find((t) => t.user)?.user ?? null
 
   // A message to this chat's agent. A coding session's turn takes no attachments, and its rows are written as
@@ -897,6 +915,11 @@ function SessionView({
           olderFailed={history.isFetchNextPageError}
           onLoadOlder={() => void history.fetchNextPage()}
         >
+          {turnGone ? (
+            <p role="note" className="text-sm text-muted-foreground" data-testid="turn-gone">
+              {copy.turnGone}
+            </p>
+          ) : null}
           {requestGone ? (
             <p role="note" className="text-sm text-muted-foreground" data-testid="request-gone">
               {copy.requestGone}
@@ -921,6 +944,7 @@ function SessionView({
                   status={t === lastTurn ? status : null}
                   handlers={handlers}
                   focusRequestId={focusRequestId}
+                  linked={!!linkedTurn && t.user?.id === linkedTurn}
                   recorded={target.kind === 'readonly' && target.why === 'recorded'}
                   harness={harness}
                   background={background.news.get(t.key)}
@@ -1022,7 +1046,6 @@ function SessionView({
                   onStopAll={background.stopAll}
                   stoppingAll={background.stoppingAll}
                   ended={background.ended}
-                  onOpen={portsShown ? () => void ports.refetch() : undefined}
                 />
               ) : null}
             </>

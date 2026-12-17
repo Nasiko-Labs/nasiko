@@ -114,7 +114,7 @@ export function Results({
 
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">{ev.name}</h1>
+      <h1 className="text-xl font-semibold">{ev.name}</h1>
       {justRan ? (
         <EvalSteps
           scoped={scoped}

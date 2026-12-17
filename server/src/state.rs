@@ -84,6 +84,10 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
+    /// Where a push to a person's paired phones is handed (`push/`). OSS wires `NoPush`, which
+    /// sends nothing; a distribution with a relay to the app's publisher replaces it before the
+    /// app is built, since `build_app_with_user_router` starts the sweeper with this sender.
+    pub push_sender: Arc<dyn crate::push::PushSender>,
     /// Who pays for a model call another user makes through an agent. OSS wires `CallerPays`; the
     /// EE composition root may replace it.
     pub shared_call_payer: Arc<dyn nasiko_llm_router::payer::SharedCallPayer>,
@@ -94,10 +98,6 @@ pub struct AppState {
     /// same way it replaces `shared_call_payer` — both must be set before the app build, which
     /// copies them into the router's context.
     pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
-    /// Asked before the gateway resolves a call's own configuration, whether a key someone else
-    /// granted the caller runs it instead. OSS wires `NoKeyGrants`; the EE composition root may
-    /// replace it.
-    pub key_grants: Arc<dyn nasiko_llm_router::grants::KeyGrants>,
     /// Asked before a harness session is opened and before each of its turns starts. OSS wires
     /// `AdmitEverySession`; an edition whose sessions can add an agent installs its limit check
     /// through this cell (`SwappableSessionAdmission::install`), once it has what that needs.
@@ -451,7 +451,6 @@ impl AppState {
                 nasiko_llm_router::platform::PlatformLlm::new(nasiko_llm_router::LlmRouterCtx {
                     ledger: usage_tracker.ledger(),
                     payer: Arc::new(nasiko_llm_router::payer::CallerPays),
-                    key_grants: Arc::new(nasiko_llm_router::grants::NoKeyGrants),
                     ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
                 }),
             ));
@@ -639,9 +638,9 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
+            push_sender: Arc::new(crate::push::NoPush),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             content_guardrail,
-            key_grants: Arc::new(nasiko_llm_router::grants::NoKeyGrants),
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
             tiering_hold,

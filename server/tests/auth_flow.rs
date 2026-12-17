@@ -243,7 +243,7 @@ async fn test_jwt_without_jti_is_rejected() {
     let token = jsonwebtoken::encode(
         &jsonwebtoken::Header::default(),
         &claims,
-        &jsonwebtoken::EncodingKey::from_secret(common::TEST_JWT_SECRET.as_bytes()).unwrap(),
+        &jsonwebtoken::EncodingKey::from_secret(common::TEST_JWT_SECRET.as_bytes()),
     )
     .unwrap();
 

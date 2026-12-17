@@ -6,7 +6,7 @@ import { Building2, KeyRound, Plug, type LucideIcon } from 'lucide-react'
 import { fmtInt, fmtMoney } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from '../copy'
-import { configPin, isRoutable, keySource, routingSentence, type GrantedKey } from '../routing'
+import { configPin, isRoutable, keySource, routingSentence } from '../routing'
 import type { AgentUsage, RoutingConfig } from '../types'
 import { ProviderGlyph, SentenceText } from './bits'
 
@@ -57,17 +57,13 @@ export function SpendCell({ agentId, spend }: { agentId: string; spend: SpendSta
 export function ModelCell({
   config,
   pinned,
-  granted = null,
 }: {
   config: RoutingConfig | null
   /** The agent's own override, which wins over the config. */
   pinned: string | null
-  /** The key grant that covers the agent, which runs instead of both. */
-  granted?: GrantedKey | null
 }) {
-  const sentence = routingSentence(config, pinned, granted)
-  const provider = granted?.provider ?? config?.provider
-  const glyph = provider ? <ProviderGlyph provider={provider} /> : null
+  const sentence = routingSentence(config, pinned)
+  const glyph = config ? <ProviderGlyph provider={config.provider} /> : null
   if (sentence.kind === 'tiered')
     return (
       <span className="flex min-w-0 items-center gap-2">
@@ -76,15 +72,13 @@ export function ModelCell({
       </span>
     )
   const [model, tag] =
-    sentence.kind === 'granted'
-      ? [granted?.model ?? '-', null]
-      : sentence.kind === 'override'
-        ? [pinned, copy.rowOverride]
-        : sentence.kind === 'pinned'
-          ? [config ? configPin(config) : null, copy.rowPinned]
-          : sentence.kind === 'single'
-            ? [config?.model ?? '—', null]
-            : [copy.rowAsks, null]
+    sentence.kind === 'override'
+      ? [pinned, copy.rowOverride]
+      : sentence.kind === 'pinned'
+        ? [config ? configPin(config) : null, copy.rowPinned]
+        : sentence.kind === 'single'
+          ? [config?.model ?? '—', null]
+          : [copy.rowAsks, null]
   return (
     <span className="flex min-w-0 items-center gap-2" title={sentence.full}>
       {glyph}
@@ -99,21 +93,14 @@ export function ModelCell({
 }
 
 /** Whose key pays, on one line: yours, the platform's, or the one saved with a provider someone added. */
-export function PaidCell({
-  config,
-  granted = null,
-}: {
-  config: RoutingConfig | null
-  granted?: GrantedKey | null
-}) {
-  const key = keySource(config, granted)
+export function PaidCell({ config }: { config: RoutingConfig | null }) {
+  const key = keySource(config)
   const paid = (Icon: LucideIcon, text: string, title?: string) => (
     <span className="flex min-w-0 items-center gap-1.5" title={title}>
       <Icon className="size-3.5 shrink-0 text-muted-foreground" aria-hidden />
       <span className="truncate">{text}</span>
     </span>
   )
-  if (key.kind === 'granted') return paid(Building2, copy.providedKey)
   if (key.kind === 'user') return paid(KeyRound, copy.paidYourKey, key.secret)
   // No built-in provider: the "platform" key is the one saved with the added provider.
   if (config && !isRoutable(config.provider, []))

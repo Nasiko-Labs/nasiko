@@ -60,12 +60,17 @@ async fn connect_to_postgres_with_retry(database_url: &str, max_connections: u32
 #[tokio::main]
 async fn main() {
     let _ = dotenvy::dotenv();
-    // Explicitly select ring as the Rustls crypto provider (the workspace
-    // convention). Required because sqlx/reqwest (ring) and the AWS SDK's HTTP
-    // client (aws-lc-rs) both pull in rustls, and rustls panics at first use if
-    // no provider is installed when multiple are compiled in — the redis client
-    // builds its rediss:// config through the process-default provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Explicitly select the Rustls crypto provider. Required because sqlx/reqwest
+    // (ring) and the AWS SDK's HTTP client (aws-lc-rs) both pull in rustls, and
+    // rustls panics at first use if no provider is installed when multiple are
+    // compiled in — the redis client builds its rediss:// config through the
+    // process-default provider.
+    //
+    // aws-lc-rs, not ring: with it rustls offers the hybrid post-quantum key
+    // exchange X25519MLKEM768 first (its `prefer-post-quantum` default), so this
+    // server's outgoing TLS can't be recorded now and decrypted later. ring has no
+    // ML-KEM.
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     // First, so a panic anywhere in startup is reported too. Held until `main` returns.
     let _error_reporting = nasiko_server::error_reporting::init(

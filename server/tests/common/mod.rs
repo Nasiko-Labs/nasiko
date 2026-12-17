@@ -602,7 +602,6 @@ struct Overrides {
     spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
     entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
     egress: Option<nasiko_mcp_gateway::egress::EgressPolicy>,
-    key_grants: Option<Arc<dyn nasiko_llm_router::grants::KeyGrants>>,
 }
 
 impl TestServer {
@@ -668,25 +667,6 @@ impl TestServer {
             fake_runtime,
             Overrides {
                 spend_gate: Some(spend_gate),
-                ..Overrides::default()
-            },
-        )
-        .await
-    }
-
-    /// Same as [`start`](Self::start), with `key_grants` on the app's `AppState`: how a test plays
-    /// an edition that lends callers a key (the OSS default grants nothing).
-    #[allow(dead_code)]
-    pub async fn start_with_key_grants(
-        key_grants: Arc<dyn nasiko_llm_router::grants::KeyGrants>,
-    ) -> Self {
-        let fake_runtime = Arc::new(FakeRuntime::default());
-        Self::start_with_runtime_and_handle(
-            |_, _| {},
-            fake_runtime.clone(),
-            fake_runtime,
-            Overrides {
-                key_grants: Some(key_grants),
                 ..Overrides::default()
             },
         )
@@ -888,7 +868,6 @@ impl TestServer {
             spend_gate,
             entitlements,
             egress,
-            key_grants,
         } = overrides;
         let pg_admin = pg_admin_url();
         let db_name = format!("nasiko_test_{}", Uuid::new_v4().simple());
@@ -958,9 +937,6 @@ impl TestServer {
         clear_rate_limits(&state).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
-        }
-        if let Some(key_grants) = key_grants {
-            state.key_grants = key_grants;
         }
         // The platform's default wake starts a parked row's own workload through the runtime, and
         // `FakeRuntime` models no scaling, so it would wait out its budget for an address a seeded
@@ -1124,6 +1100,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         device_pairing_ttl_secs: 300,
         device_pairing_max_session_age_secs: 600,
         device_signature_skew_secs: 300,
+        push_content: nasiko_config::PushContent::Full,
         hitl_resume_poll_interval_secs: 5,
         hitl_resume_recovery_interval_secs: 10 * 60,
         hitl_resume_lease_minutes: 2,
@@ -1132,6 +1109,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
+        harness_runs: Default::default(),
         sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
         harness_sessions_enabled: true,
         build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
@@ -1188,6 +1166,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         ],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
+        preview_base_domain: None,
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,

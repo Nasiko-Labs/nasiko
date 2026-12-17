@@ -123,7 +123,7 @@ export function PickSessions({
 
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">{copy.newEval}</h1>
+      <h1 className="text-xl font-semibold">{copy.newEval}</h1>
       <EvalSteps
         scoped={false}
         active={0}

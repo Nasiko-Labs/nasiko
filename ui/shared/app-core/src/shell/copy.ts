@@ -27,6 +27,7 @@ export const copy = {
     chat: 'Chat',
     code: 'Coding sessions',
     agents: 'Agents',
+    providers: 'Model providers',
     router: 'LLM router',
     mcp: 'MCP servers',
     workflows: 'Workflows',

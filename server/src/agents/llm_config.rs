@@ -7,7 +7,7 @@ use axum::{
 };
 use chrono::{Duration, Utc};
 use nasiko_llm_router::{
-    GatewayConfig, GrantOutlook,
+    GatewayConfig,
     auth::{DEFAULT_TTL_SECONDS, mint_agent_token, parse_algorithm},
 };
 use serde::{Deserialize, Serialize};
@@ -490,70 +490,6 @@ async fn resolve_agent_config(
     }
 }
 
-/// What the router will use for an agent: a config, or a key grant that replaces every config.
-struct AgentRouting {
-    config: Option<Value>,
-    source: &'static str,
-    /// `{provider, model}` of the grant that covers the agent, if one does.
-    granted: Option<Value>,
-}
-
-impl AgentRouting {
-    /// Adds `granted` to a response body only when there is one, so a body with no grant is
-    /// exactly what it was before grants existed.
-    fn add_granted(&self, body: &mut Value) {
-        if let Some(granted) = &self.granted {
-            body["granted"] = granted.clone();
-        }
-    }
-}
-
-/// What the key-grant seam says about the agent, which the router asks first too: the grant's
-/// `{provider, model}` when one covers the agent, `None` when none does. A grant that refuses
-/// the agent is the answer: the router will refuse every call, so this is a `403` in the
-/// server's own error shape. For a coding agent the billed person is its owner.
-async fn granted_key_for(
-    state: &AppState,
-    agent_id: Uuid,
-    owner: Uuid,
-) -> Result<Option<Value>, axum::response::Response> {
-    match state.key_grants.outlook_for(agent_id, owner).await {
-        Ok(GrantOutlook::Granted(grant)) => Ok(Some(
-            json!({"provider": grant.provider, "model": grant.model}),
-        )),
-        Ok(GrantOutlook::Refused(refusal)) => Err((
-            StatusCode::FORBIDDEN,
-            Json(json!({"error": refusal.message, "code": refusal.code, "on": refusal.on})),
-        )
-            .into_response()),
-        Ok(GrantOutlook::NotGranted) => Ok(None),
-        Err(error) => Err(error.into_response()),
-    }
-}
-
-/// [`resolve_agent_config`] behind a grant from [`granted_key_for`]: a grant that covers the
-/// agent runs instead of any config, so the config is reported as not in use.
-async fn routing_behind(
-    db: &sqlx::PgPool,
-    granted: Option<Value>,
-    attached: Option<Uuid>,
-    owner: Uuid,
-) -> AgentRouting {
-    if granted.is_some() {
-        return AgentRouting {
-            config: None,
-            source: "none",
-            granted,
-        };
-    }
-    let (config, source) = resolve_agent_config(db, attached, owner).await;
-    AgentRouting {
-        config,
-        source,
-        granted: None,
-    }
-}
-
 // ─── GET /{id}/llm-config ─────────────────────────────────────────────────────
 
 /// Response envelope for `GET /{id}/llm-config` — documents the shape of the
@@ -623,21 +559,19 @@ pub(crate) async fn get_llm_config(
     let Some((attached, inbound_format, agent_pin)) = row else {
         return (StatusCode::NOT_FOUND, "agent not found").into_response();
     };
-    let granted = match granted_key_for(&state, agent_id, owner).await {
-        Ok(granted) => granted,
-        Err(response) => return response,
-    };
-    let routing = routing_behind(&state.db, granted, attached, owner).await;
-    let mut body = json!({
-        "agent_id": agent_id,
-        "llm_config_id": attached,
-        "llm_config": routing.config,
-        "source": routing.source,
-        "inbound_format": inbound_format,
-        "pinned_model": agent_pin,
-    });
-    routing.add_granted(&mut body);
-    ApiResponse::ok(body, "Agent LLM config retrieved successfully").into_response()
+    let (config, source) = resolve_agent_config(&state.db, attached, owner).await;
+    ApiResponse::ok(
+        json!({
+            "agent_id": agent_id,
+            "llm_config_id": attached,
+            "llm_config": config,
+            "source": source,
+            "inbound_format": inbound_format,
+            "pinned_model": agent_pin,
+        }),
+        "Agent LLM config retrieved successfully",
+    )
+    .into_response()
 }
 
 // ─── PATCH /{id}/llm-config ───────────────────────────────────────────────────
@@ -737,13 +671,6 @@ async fn apply_llm_config_update(
     {
         Ok(owner) => owner,
         Err(resp) => return resp,
-    };
-
-    // Asked before any write: a grant that refuses (or a seam that cannot answer) must leave the
-    // agent exactly as it was, not answer 403 or 500 over a change that was already committed.
-    let granted = match granted_key_for(state, agent_id, owner).await {
-        Ok(granted) => granted,
-        Err(response) => return response,
     };
 
     // Attach / detach. A config must be owned by the AGENT owner (not the caller) so its secret
@@ -859,16 +786,18 @@ async fn apply_llm_config_update(
             .ok()
             .flatten();
     let (attached, agent_pin) = row.unwrap_or((None, None));
-    let routing = routing_behind(&state.db, granted, attached, owner).await;
-    let mut body = json!({
-        "agent_id": agent_id,
-        "llm_config_id": attached,
-        "llm_config": routing.config,
-        "source": routing.source,
-        "pinned_model": agent_pin,
-    });
-    routing.add_granted(&mut body);
-    ApiResponse::ok(body, "Agent LLM config updated successfully").into_response()
+    let (config, source) = resolve_agent_config(&state.db, attached, owner).await;
+    ApiResponse::ok(
+        json!({
+            "agent_id": agent_id,
+            "llm_config_id": attached,
+            "llm_config": config,
+            "source": source,
+            "pinned_model": agent_pin,
+        }),
+        "Agent LLM config updated successfully",
+    )
+    .into_response()
 }
 
 // ─── PATCH /llm-config (several agents) ───────────────────────────────────────

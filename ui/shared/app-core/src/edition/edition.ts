@@ -110,6 +110,9 @@ interface ConnectorGranteeKind {
   Section: ComponentType<{ connectorId: string }>
 }
 
+/** What a Settings section asks of the caller: the creator alone, or any workspace admin (`canManageUsers`). */
+export type SettingsCapability = 'superuser' | 'manage_users'
+
 /** A section a layer adds to Settings' in-page nav (EE: Single sign-on), at `/settings?section=<key>`. */
 export interface SettingsSection {
   /** A later layer's section with the same key replaces this one, where it stands. */
@@ -119,7 +122,9 @@ export interface SettingsSection {
   group: 'workspace' | 'security'
   /** The row it follows in its group (e.g. `general`); the end of the group when absent. */
   after?: string
-  /** Admin-only, like the core's workspace sections. It draws its own page header (its words load with it). */
+  /** Who may open it, matching its API's gate; `superuser` when absent. */
+  requires?: SettingsCapability
+  /** It draws its own page header (its words load with it). */
   Section: ComponentType
   /** The layer's own check that the section exists on this server; listed once it answers true. Always listed when absent. */
   available?: (userId: string) => SlotQuery<boolean>
@@ -127,7 +132,7 @@ export interface SettingsSection {
 
 /**
  * A layer's own personal (non-admin) settings row. Unlike
- * `SettingsSection` — which renders at `/settings?section=<key>`, a page the core redirects every non-superuser
+ * `SettingsSection` — which renders at `/settings?section=<key>`, a page the core redirects every non-admin
  * away from — this is a plain nav link to the layer's own dedicated route (its own file under `routes/_app/`,
  * same as the core's Chat context), so every user, admin or not, can reach it. Placed in the Security group,
  * after Chat context: a data preference, the same bucket as that one, not an Account (UI/auth) one.

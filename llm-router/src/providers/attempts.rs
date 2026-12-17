@@ -9,7 +9,6 @@
 use tokio::time::Instant;
 
 use super::ProviderError;
-use crate::resolver::GrantOnCall;
 use crate::usage::{CallFailure, FailedAttempt};
 
 /// The class a usage row records for a provider error, or `None` when the request was refused
@@ -41,7 +40,6 @@ struct InFlight {
     provider: String,
     model: String,
     platform_paid: bool,
-    key_grant: Option<GrantOnCall>,
     started: Instant,
 }
 
@@ -54,18 +52,11 @@ pub struct AttemptLog {
 
 impl AttemptLog {
     /// An attempt is about to be sent to `provider`/`model`.
-    pub fn start(
-        &mut self,
-        provider: &str,
-        model: &str,
-        platform_paid: bool,
-        key_grant: Option<&GrantOnCall>,
-    ) {
+    pub fn start(&mut self, provider: &str, model: &str, platform_paid: bool) {
         self.in_flight = Some(InFlight {
             provider: provider.to_string(),
             model: model.to_string(),
             platform_paid,
-            key_grant: key_grant.cloned(),
             started: Instant::now(),
         });
     }
@@ -89,7 +80,6 @@ impl AttemptLog {
                 provider: attempt.provider,
                 model: attempt.model,
                 platform_paid: attempt.platform_paid,
-                key_grant: attempt.key_grant,
                 latency_ms: attempt.started.elapsed().as_millis() as i64,
                 failure,
             });
@@ -113,14 +103,13 @@ mod tests {
             status: code,
             message: "upstream".into(),
             retryable: true,
-            headers: Default::default(),
         }
     }
 
     #[test]
     fn a_failed_attempt_is_recorded_with_its_class_and_status() {
         let mut log = AttemptLog::default();
-        log.start("openai", "gpt-4o", true, None);
+        log.start("openai", "gpt-4o", true);
         log.fail(&status(503));
         let failed = log.take_failed();
         assert_eq!(failed.len(), 1);
@@ -135,9 +124,9 @@ mod tests {
     #[test]
     fn a_success_and_a_parameter_fix_retry_record_nothing() {
         let mut log = AttemptLog::default();
-        log.start("openai", "o3", false, None);
+        log.start("openai", "o3", false);
         log.settle();
-        log.start("openai", "o3", false, None);
+        log.start("openai", "o3", false);
         log.settle();
         assert!(log.take_failed().is_empty());
     }
@@ -145,7 +134,7 @@ mod tests {
     #[test]
     fn a_request_refused_before_sending_is_not_a_call() {
         let mut log = AttemptLog::default();
-        log.start("anthropic", "claude", true, None);
+        log.start("anthropic", "claude", true);
         log.fail(&ProviderError::Rejected("audio part".into()));
         assert!(log.take_failed().is_empty());
     }
@@ -153,9 +142,9 @@ mod tests {
     #[test]
     fn an_attempt_cut_off_by_the_deadline_is_a_timed_out_call() {
         let mut log = AttemptLog::default();
-        log.start("openai", "gpt-4o", true, None);
+        log.start("openai", "gpt-4o", true);
         log.fail(&status(429));
-        log.start("anthropic", "claude", true, None);
+        log.start("anthropic", "claude", true);
         let failed = log.take_failed();
         assert_eq!(
             failed.iter().map(|f| f.failure).collect::<Vec<_>>(),

@@ -578,9 +578,10 @@ pub async fn stop_agent(state: &AppState, agent_id: Uuid, name: &str) -> Result<
     let id = ContainerId::from_uuid(agent_id);
     match state.runtime.scale(&id, 0).await {
         Ok(()) => {}
-        // An agent parked before parking scaled workloads to zero has none to stop.
-        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_))
-            if is_parked(state, agent_id).await => {}
+        // No workload to scale down is a stopped agent whatever its row says: one parked before
+        // parking scaled workloads to zero, or one whose workload is gone while its row still
+        // says running. Refusing would leave it unstoppable, and every later stop failing the same.
+        Err(nasiko_runtime::RuntimeError::ContainerNotFound(_)) => {}
         Err(e) => return Err(StopError::Runtime(e)),
     }
     // By id: names are unique per owner only, so a name could record another user's agent.
@@ -691,7 +692,46 @@ struct RestartQuery {
     refresh: bool,
 }
 
+/// Restarts an agent, then puts the restart in the caller's activity (`crate::activity`).
 async fn restart(
+    State(state): State<AppState>,
+    claims: Claims,
+    Path(name): Path<String>,
+    Query(query): Query<RestartQuery>,
+) -> axum::response::Response {
+    let response = restart_agent(
+        State(state.clone()),
+        claims.clone(),
+        Path(name.clone()),
+        Query(query),
+    )
+    .await
+    .into_response();
+    if response.status().is_success() {
+        // `name` is a UUID or a display name, as `restart_agent` takes it.
+        let agent: Option<(Uuid, String)> = sqlx::query_as(
+            "SELECT id, name FROM agents \
+              WHERE (id::text = $1 OR name = $1) AND deleted_at IS NULL \
+              ORDER BY (id::text = $1) DESC LIMIT 1",
+        )
+        .bind(&name)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+        if let Some((id, agent_name)) = agent {
+            let entry = crate::activity::Entry {
+                kind: crate::activity::Kind::AgentRestarted,
+                subject_id: &id.to_string(),
+                subject: &agent_name,
+            };
+            crate::activity::record(&state.db, &claims, entry).await;
+        }
+    }
+    response
+}
+
+async fn restart_agent(
     State(state): State<AppState>,
     claims: Claims,
     Path(name): Path<String>,

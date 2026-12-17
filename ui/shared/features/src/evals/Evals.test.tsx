@@ -36,6 +36,24 @@ describe('Evals (docs/superpowers/specs/2026-11-27-evals-redesign.md)', () => {
     expect(screen.queryByRole('link', { name: copy.settings })).toBeNull()
   })
 
+  it('home: sort and filters live in the URL, and a filter no eval matches shows them all', async () => {
+    const { data } = (await (await fetch(new URL('/api/evals', location.origin))).json()) as {
+      data: { evals: { name: string; repo: string; status: string }[] }
+    }
+    const done = data.evals.filter((e) => e.status !== 'building')
+    const repo = done.find((e) => done.some((o) => o.repo !== e.repo))!.repo
+    const names = (r: string) => done.filter((e) => e.repo === r).map((e) => e.name)
+    const { router } = renderApp(`/evals?repo=${encodeURIComponent(repo)}`)
+    const cards = await screen.findAllByRole('link', { name: /^Open results for / }, T)
+    expect(cards).toHaveLength(names(repo).length)
+    await userEvent.click(screen.getByRole('radio', { name: copy.home.oldest }))
+    await waitFor(() => expect(router.state.location.search).toMatchObject({ repo, sort: 'old' }))
+    await router.navigate({ to: '/evals', search: { repo: 'Nasiko-Labs/no-such-repo' } })
+    await waitFor(() =>
+      expect(screen.getAllByRole('link', { name: /^Open results for / })).toHaveLength(done.length),
+    )
+  })
+
   it('picks sessions, builds tasks in the background, runs them, and shows the results', async () => {
     let clock = now()
     configureMocks({ now: () => clock })

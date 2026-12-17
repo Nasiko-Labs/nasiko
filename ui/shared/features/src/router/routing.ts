@@ -40,7 +40,7 @@ export function configPin(c: RoutingConfig): string | null {
   return c.pinned_model || c.model || null
 }
 
-type SentenceKind = 'granted' | 'override' | 'pinned' | 'tiered' | 'single' | 'none'
+type SentenceKind = 'override' | 'pinned' | 'tiered' | 'single' | 'none'
 
 export interface Sentence {
   kind: SentenceKind
@@ -52,16 +52,8 @@ export interface Sentence {
   tiers: string[]
 }
 
-/** The key grant that covers an agent (`AgentRouting.granted`): it runs instead of any config or pin. */
-export type GrantedKey = NonNullable<AgentRouting['granted']>
-
 /** The one routing sentence rows, sheets and the agent card share (plan §4.7). */
-export function routingSentence(
-  config: RoutingConfig | null,
-  agentPin: string | null,
-  granted: GrantedKey | null = null,
-): Sentence {
-  if (granted) return one('granted', copy.provided(granted.provider, granted.model))
+export function routingSentence(config: RoutingConfig | null, agentPin: string | null): Sentence {
   if (agentPin) return one('override', copy.overridden(agentPin))
   if (!config) return one('none', copy.noConfig)
   const pin = configPin(config)
@@ -86,15 +78,10 @@ const one = (kind: SentenceKind, text: string): Sentence => ({
 
 // ─── keys and fallbacks ─────────────────────────────────────────────────────
 
-export type KeySource =
-  { kind: 'user'; secret: string } | { kind: 'platform' } | { kind: 'granted' }
+export type KeySource = { kind: 'user'; secret: string } | { kind: 'platform' }
 
-/** A config with a saved key pays with it; no config, or no key name, uses the platform key; a grant pays instead of both. */
-export function keySource(
-  config: RoutingConfig | null,
-  granted: GrantedKey | null = null,
-): KeySource {
-  if (granted) return { kind: 'granted' }
+/** A config with a saved key pays with it; no config, or no key name, uses the platform key. */
+export function keySource(config: RoutingConfig | null): KeySource {
   return config?.api_key_secret_name
     ? { kind: 'user', secret: config.api_key_secret_name }
     : { kind: 'platform' }
@@ -188,10 +175,6 @@ export interface Summary {
   defaultConfig: RoutingConfig | null
 }
 
-/** A row on a key grant has source 'none' but is not "not set up": its key is provided. */
-export const isNotSetUp = (r: RowRead) =>
-  r.state === 'ok' && r.routing.source === 'none' && !r.routing.granted
-
 export function summarize(rows: readonly RowRead[]): Summary {
   const unknown = rows.some((r) => r.state !== 'ok')
   const count = (source: AgentRouting['source']) => ({
@@ -203,7 +186,7 @@ export function summarize(rows: readonly RowRead[]): Summary {
     total: rows.length,
     attached: count('attached'),
     onDefault: count('owner-default'),
-    none: { n: rows.filter(isNotSetUp).length, atLeast: unknown },
+    none: count('none'),
     defaultConfig: def && def.state === 'ok' ? def.routing.llm_config : null,
   }
 }
@@ -224,7 +207,7 @@ export function affects(
   const ok = rows.flatMap((r) => (r.state === 'ok' ? [r.routing] : []))
   const attached = ok.filter((r) => r.source === 'attached' && r.llm_config_id === config.id).length
   const onDefault = ok.filter((r) => r.source === 'owner-default').length
-  const none = ok.filter((r) => r.source === 'none' && !r.granted).length
+  const none = ok.filter((r) => r.source === 'none').length
   const n =
     kind === 'edit'
       ? attached + (config.is_default ? onDefault : 0)

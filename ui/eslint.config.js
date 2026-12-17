@@ -500,7 +500,10 @@ export default tseslint.config(
       ],
     },
   },
-  { files: ['shared/app-core/src/env.ts'], rules: { 'no-restricted-syntax': 'off' } },
+  {
+    files: ['shared/app-core/src/env.ts', '**/mobile/app/src/env.ts'],
+    rules: { 'no-restricted-syntax': 'off' },
+  },
   {
     files: ['shared/app-shell/src/routes/**', '*/*/src/routes/**', '*/*/*/src/routes/**'],
     rules: { 'react-refresh/only-export-components': 'off' },

@@ -151,6 +151,46 @@ static CODEX: HarnessModes = HarnessModes {
     withheld: CODEX_WITHHELD,
 };
 
+/// Nasiko's own harness has no modes of its own and never asks, so each row is a level alone
+/// (`native: None`, no switch): what holds it to the session's level is the gateway, which runs a
+/// tool only as that level allows.
+static NASIKO_ROWS: [HarnessMode; 4] = [
+    HarnessMode {
+        id: "plan",
+        name: "Plan",
+        description: "Read only; no tool that changes anything",
+        level: SessionMode::Plan,
+        native: None,
+    },
+    HarnessMode {
+        id: "ask",
+        name: "Ask",
+        description: "Ask before every tool that changes anything",
+        level: SessionMode::Ask,
+        native: None,
+    },
+    HarnessMode {
+        id: "auto_edit",
+        name: "Auto edit",
+        description: "Edit without asking; ask before anything else",
+        level: SessionMode::AutoEdit,
+        native: None,
+    },
+    HarnessMode {
+        id: "auto",
+        name: "Auto",
+        description: "Run every tool without asking",
+        level: SessionMode::Auto,
+        native: None,
+    },
+];
+
+static NASIKO: HarnessModes = HarnessModes {
+    rows: &NASIKO_ROWS,
+    default: &NASIKO_ROWS[1],
+    withheld: &[],
+};
+
 impl HarnessModes {
     /// The modes of a harness of `kind`.
     pub fn of(kind: CodingAgentKind) -> &'static Self {
@@ -158,6 +198,7 @@ impl HarnessModes {
             CodingAgentKind::ClaudeCode => &CLAUDE_CODE,
             CodingAgentKind::OpenCode => &OPENCODE,
             CodingAgentKind::Codex => &CODEX,
+            CodingAgentKind::Nasiko => &NASIKO,
         }
     }
 

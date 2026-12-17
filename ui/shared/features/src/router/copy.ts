@@ -83,7 +83,12 @@ export const copy = {
   /** Beside a disabled Change routing on a Cursor agent (the CLI's `llm-config attach` refuses it the same way). */
   routingUnsupported:
     "The LLM router doesn't support Cursor. Claude Code, Codex and OpenCode can be routed.",
-  codingHarness: 'Coding harness',
+  /**
+   * Under a coding agent's name, where it runs (user 2026-12-07): one the CLI connected from someone's machine
+   * (`isHarness`), or the user's own agent for coding sessions in Nasiko's sandbox (`isSessionAgent`).
+   */
+  codingHarness: 'Coding harness · your machine',
+  codingSessions: 'Coding sessions · in Nasiko',
   readingRouting: 'Reading routing…',
   couldntRead: 'Couldn’t read routing',
   retry: 'Retry',
@@ -132,7 +137,6 @@ export const copy = {
   defaultBadge: 'Default',
   yourKey: (name: string) => `Your key · ${name}`,
   platformKey: 'Platform key',
-  providedKey: 'Provided by your organization',
 
   // Routing sentence (plan §4.7)
   overridden: (model: string) => `Overridden to ${model} (agent) · tiers and fallbacks off`,
@@ -142,8 +146,6 @@ export const copy = {
   single: (provider: string, model: string, fallbacks: string) =>
     `${provider} · ${model} · ${fallbacks}`,
   noConfig: 'Not set up: the model the agent asks for, platform key',
-  provided: (provider: string, model: string) =>
-    `Provided by your organization: ${provider} · ${model}`,
   fallsBack: (n: number) =>
     n === 0 ? 'no fallbacks' : n === 1 ? 'falls back to 1 model' : `falls back to ${n} models`,
 
@@ -265,7 +267,7 @@ export const copy = {
   priceUnit: { audio_minute: 'audio min', '1m_characters': '1M chars' } as Record<string, string>,
   noModels: 'No models listed yet',
   registryTitle: 'Models used when a config picks by difficulty',
-  registryWayOut: 'Superusers change these with nasiko model-registry set.',
+  registryWayOut: 'Workspace admins change these with nasiko model-registry set.',
   registryEmpty: 'None set',
   tierLabels: ['Hard requests', 'Everyday requests', 'Quick requests'] as const,
   catalogFailed: 'Couldn’t load the model list',

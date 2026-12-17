@@ -14,6 +14,8 @@ members = [
     "react-agent",
     "acp-client",
     "harness-shim",
+    "harness-tools",
+    "harness-rs",
     "session-token",
     "orchestrator",
     "types",
@@ -23,11 +25,13 @@ members = [
     "coding-policy",
     "oci",
     "flow",
+    "step-dag",
     "redis",
     "leader",
     "hitl",
     "agent-proxy",
     "llm-router",
+    "content-guardrail",
     "tool-compact",
     "mcp-gateway",
     "cli",
@@ -50,6 +54,7 @@ nasiko-pricing = { path = "pricing" }
 nasiko-event-store = { path = "event-store" }
 nasiko-savings = { path = "savings" }
 nasiko-flow = { path = "flow" }
+nasiko-step-dag = { path = "step-dag" }
 nasiko-redis = { path = "redis" }
 nasiko-leader = { path = "leader" }
 nasiko-hitl = { path = "hitl" }
@@ -62,6 +67,7 @@ nasiko-runtime = { path = "runtime", default-features = false }
 nasiko-react-agent = { path = "react-agent" }
 nasiko-acp-client = { path = "acp-client" }
 nasiko-harness-shim = { path = "harness-shim" }
+nasiko-harness-tools = { path = "harness-tools" }
 nasiko-session-token = { path = "session-token" }
 nasiko-orchestrator = { path = "orchestrator" }
 nasiko-types = { path = "types" }
@@ -71,6 +77,7 @@ nasiko-spa = { path = "spa" }
 nasiko-coding-policy = { path = "coding-policy" }
 nasiko-oci = { path = "oci" }
 nasiko-llm-router = { path = "llm-router" }
+nasiko-content-guardrail = { path = "content-guardrail" }
 nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }

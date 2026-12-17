@@ -179,7 +179,7 @@ function ReadOnly({
   const [s1, s2, s3] = copy.ready.funnel(ev.funnel.sessions, ev.funnel.became, ev.funnel.ready)
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">{ev.name}</h1>
+      <h1 className="text-xl font-semibold">{ev.name}</h1>
       {banner}
       <p className="flex flex-wrap items-center gap-2 text-[15px]">
         <span>{s1}</span>
@@ -280,7 +280,7 @@ function Building({
   const rows = ev.build_rows
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">{copy.newEval}</h1>
+      <h1 className="text-xl font-semibold">{copy.newEval}</h1>
       <EvalSteps
         scoped={scoped}
         active={scoped ? 2 : 1}
@@ -315,7 +315,7 @@ function Building({
         </Label>
       </Callout>
 
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         <Panel title={copy.build.tasks} hint={copy.build.stagesHint}>
           <ul aria-live="polite">
             {rows.map((r) => (
@@ -460,7 +460,7 @@ function Ready({
 
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">{copy.newEval}</h1>
+      <h1 className="text-xl font-semibold">{copy.newEval}</h1>
       <EvalSteps
         scoped={scoped}
         active={scoped ? 2 : 1}
@@ -516,7 +516,7 @@ function Ready({
         <b className="font-semibold">{s3}</b>
       </p>
 
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         <Panel title={copy.build.tasks} hint={copy.ready.tasksHint}>
           <SectionLabel>{copy.ready.readyToRun}</SectionLabel>
           {usable.length ? (

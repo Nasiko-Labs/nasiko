@@ -9,6 +9,7 @@
 import {
   Bot,
   CodeXml,
+  Cloud,
   DollarSign,
   FlaskConical,
   Gauge,
@@ -50,6 +51,7 @@ export interface NavItem {
     | '/chat'
     | '/code'
     | '/agents'
+    | '/providers'
     | '/router'
     | '/mcp'
     | '/workflows'
@@ -110,7 +112,9 @@ export const NAV_ITEMS: readonly NavItem[] = [
     shared: true,
     also: ['/settings/optimization'],
   },
-  // What agents can call: models (plans/feat-llm-router.md §4), then tools (plans/feat-mcp.md §1).
+  // What agents can call: models, then tools (plans/feat-mcp.md §1). Models in the order they are set up: connect a
+  // provider, then use it in a config on the LLM router (plans/feat-llm-router.md §4).
+  { to: '/providers', label: copy.nav.providers, icon: Cloud, group: 'connect', shared: false },
   { to: '/router', label: copy.nav.router, icon: Waypoints, group: 'connect', shared: false },
   { to: '/mcp', label: copy.nav.mcp, icon: Plug, group: 'connect', shared: false },
   // Workspace and Security settings; the account's own (Appearance, Password) are /account, from the account menu.

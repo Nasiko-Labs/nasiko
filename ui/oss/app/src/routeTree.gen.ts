@@ -17,6 +17,7 @@ import { Route as AppCliRouteImport } from './../../../shared/app-shell/src/rout
 import { Route as AppDeployRouteImport } from './../../../shared/app-shell/src/routes/_app/deploy'
 import { Route as AppHarnessesRouteImport } from './../../../shared/app-shell/src/routes/_app/harnesses'
 import { Route as AppOptimizationRouteImport } from './../../../shared/app-shell/src/routes/_app/optimization'
+import { Route as AppProvidersRouteImport } from './../../../shared/app-shell/src/routes/_app/providers'
 import { Route as AppRouterRouteImport } from './../../../shared/app-shell/src/routes/_app/router'
 import { Route as AppStatusRouteImport } from './../../../shared/app-shell/src/routes/_app/status'
 import { Route as AppTokenopsRouteImport } from './../../../shared/app-shell/src/routes/_app/tokenops'
@@ -93,6 +94,11 @@ const AppHarnessesRoute = AppHarnessesRouteImport.update({
 const AppOptimizationRoute = AppOptimizationRouteImport.update({
   id: '/optimization',
   path: '/optimization',
+  getParentRoute: () => AppRoute,
+} as any)
+const AppProvidersRoute = AppProvidersRouteImport.update({
+  id: '/providers',
+  path: '/providers',
   getParentRoute: () => AppRoute,
 } as any)
 const AppRouterRoute = AppRouterRouteImport.update({
@@ -295,6 +301,7 @@ export interface FileRoutesByFullPath {
   '/deploy': typeof AppDeployRoute
   '/harnesses': typeof AppHarnessesRoute
   '/optimization': typeof AppOptimizationRoute
+  '/providers': typeof AppProvidersRoute
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
   '/tokenops': typeof AppTokenopsRoute
@@ -341,6 +348,7 @@ export interface FileRoutesByTo {
   '/deploy': typeof AppDeployRoute
   '/harnesses': typeof AppHarnessesRoute
   '/optimization': typeof AppOptimizationRoute
+  '/providers': typeof AppProvidersRoute
   '/router': typeof AppRouterRoute
   '/status': typeof AppStatusRoute
   '/tokenops': typeof AppTokenopsRoute
@@ -390,6 +398,7 @@ export interface FileRoutesById {
   '/_app/deploy': typeof AppDeployRoute
   '/_app/harnesses': typeof AppHarnessesRoute
   '/_app/optimization': typeof AppOptimizationRoute
+  '/_app/providers': typeof AppProvidersRoute
   '/_app/router': typeof AppRouterRoute
   '/_app/status': typeof AppStatusRoute
   '/_app/tokenops': typeof AppTokenopsRoute
@@ -440,6 +449,7 @@ export interface FileRouteTypes {
     | '/deploy'
     | '/harnesses'
     | '/optimization'
+    | '/providers'
     | '/router'
     | '/status'
     | '/tokenops'
@@ -486,6 +496,7 @@ export interface FileRouteTypes {
     | '/deploy'
     | '/harnesses'
     | '/optimization'
+    | '/providers'
     | '/router'
     | '/status'
     | '/tokenops'
@@ -534,6 +545,7 @@ export interface FileRouteTypes {
     | '/_app/deploy'
     | '/_app/harnesses'
     | '/_app/optimization'
+    | '/_app/providers'
     | '/_app/router'
     | '/_app/status'
     | '/_app/tokenops'
@@ -636,6 +648,13 @@ declare module '@tanstack/react-router' {
       path: '/optimization'
       fullPath: '/optimization'
       preLoaderRoute: typeof AppOptimizationRouteImport
+      parentRoute: typeof AppRoute
+    }
+    '/_app/providers': {
+      id: '/_app/providers'
+      path: '/providers'
+      fullPath: '/providers'
+      preLoaderRoute: typeof AppProvidersRouteImport
       parentRoute: typeof AppRoute
     }
     '/_app/router': {
@@ -913,6 +932,7 @@ interface AppRouteChildren {
   AppDeployRoute: typeof AppDeployRoute
   AppHarnessesRoute: typeof AppHarnessesRoute
   AppOptimizationRoute: typeof AppOptimizationRoute
+  AppProvidersRoute: typeof AppProvidersRoute
   AppRouterRoute: typeof AppRouterRoute
   AppStatusRoute: typeof AppStatusRoute
   AppTokenopsRoute: typeof AppTokenopsRoute
@@ -960,6 +980,7 @@ const AppRouteChildren: AppRouteChildren = {
   AppDeployRoute: AppDeployRoute,
   AppHarnessesRoute: AppHarnessesRoute,
   AppOptimizationRoute: AppOptimizationRoute,
+  AppProvidersRoute: AppProvidersRoute,
   AppRouterRoute: AppRouterRoute,
   AppStatusRoute: AppStatusRoute,
   AppTokenopsRoute: AppTokenopsRoute,

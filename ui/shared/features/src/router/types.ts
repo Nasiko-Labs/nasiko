@@ -46,8 +46,6 @@ export interface AgentRouting {
   source: RoutingSource
   inbound_format: string
   pinned_model: string | null
-  /** The key grant that covers the agent, when one does: it runs instead of any config, so `llm_config` is null. */
-  granted?: { provider: string; model: string } | null
 }
 
 /** GET and PUT /api/agents/{id}/my-llm-config `data`; both config fields are null with no choice (or a deleted one). */

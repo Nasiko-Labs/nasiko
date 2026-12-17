@@ -16,27 +16,41 @@ import { recordRequestBodies, recordRequests, server } from '@nasiko/testing/set
 import { copy } from './copy'
 
 setupPinnedSeed()
-afterEach(() => configureMocks({ seed, now, loggedIn: true, superuser: null, routerVariants: [] }))
+afterEach(() =>
+  configureMocks({
+    seed,
+    now,
+    loggedIn: true,
+    superuser: null,
+    routerVariants: [],
+    routerFirstRun: false,
+  }),
+)
 
 const ready = async () => {
   await screen.findByRole('heading', { level: 1, name: copy.title })
   await screen.findByRole('table', { name: copy.agentsTitle })
   await waitFor(() => expect(screen.queryAllByText(copy.readingRouting)).toHaveLength(0))
 }
+/** The table's rows for the viewer's own agents (and its header): shared agents' rows come after them. */
 const agentRows = () =>
-  within(screen.getByRole('table', { name: copy.agentsTitle })).getAllByRole('row')
+  within(screen.getByRole('table', { name: copy.agentsTitle }))
+    .getAllByRole('row')
+    .filter((r) => !r.hasAttribute('data-shared'))
 const rowFor = (name: string) => screen.getByRole('link', { name }).closest('tr') as HTMLElement
+/** The providers list on the Model providers page. */
+const providers = () => screen.getByRole('region', { name: copy.providersTitle })
 const strip = () => screen.getByRole('tablist', { name: copy.summaryLabel })
-/** The summary tiles' names, which carry the strip's sentences ("5 attached"). */
+/** The summary tiles' names, which carry the strip's sentences ("5 with their own config"). */
 const stripText = () =>
   within(strip())
     .getAllByRole('tab')
     .map((b) => b.getAttribute('aria-label'))
     .join(' · ')
-/** The page shows one tab at a time (Agents first). */
-const showTab = async (name: string) => {
-  const tab = await screen.findByRole('tab', { name })
-  if (tab.getAttribute('aria-selected') !== 'true') await userEvent.click(tab)
+/** The Model providers page, once its list is drawn. */
+const providersReady = async () => {
+  await screen.findByRole('heading', { level: 1, name: copy.providersPageTitle })
+  await screen.findByRole('region', { name: copy.providersTitle })
 }
 /** Picks an option from a shadcn Select (it opens a listbox; there is no native select to target). */
 const choose = async (combobox: HTMLElement, option: string) => {
@@ -47,28 +61,23 @@ const configsList = () => screen.getByRole('list', { name: copy.configsTitle })
 const configItem = (name: string) =>
   within(configsList()).getByText(name, { exact: true }).closest('li') as HTMLElement
 const openMenu = async (name: string) => {
-  await showTab(copy.anchors.configs)
   await userEvent.click(screen.getByRole('button', { name: copy.configActions(name) }))
 }
 
 describe('layout', () => {
-  it('shows the tabs in order, with filter tabs that count the rows', async () => {
+  it('shows your configs, then the agents, with filter tabs that count the rows', async () => {
     renderApp('/router')
     await ready()
-    // Budgets are Enterprise only: the EE suite covers the tab appearing once its probe answers (F11).
-    await waitFor(() =>
-      expect(
-        within(screen.getByRole('tablist', { name: copy.anchorsLabel }))
-          .getAllByRole('tab')
-          .map((t) => t.textContent),
-      ).toEqual([copy.anchors.agents, copy.anchors.configs, copy.anchors.providers]),
-    )
-    // One tab at a time: Your agents first.
-    expect(screen.queryByRole('heading', { name: copy.configsTitle })).toBeNull()
-    expect(stripText()).toContain('19 agents')
+    // No tabs to pick between: both sections are on the page, configs first. Budgets are Enterprise only.
+    const headings = screen.getAllByRole('heading', { level: 2 }).map((h) => h.textContent)
+    expect(headings.indexOf(copy.configsTitle)).toBeGreaterThan(-1)
+    expect(headings.indexOf(copy.agentsTitle)).toBeGreaterThan(headings.indexOf(copy.configsTitle))
+    // All counts the viewer's 19 and the 119 shared with them; the four tabs after it split that.
+    expect(stripText()).toContain('138 agents')
+    expect(stripText()).toContain('119 shared with you')
     expect(stripText()).toContain('14 on your default (anthropic, your key)')
-    expect(stripText()).toContain('5 attached')
-    expect(stripText()).toContain('0 no config (platform key)')
+    expect(stripText()).toContain('5 with their own config')
+    expect(stripText()).toContain('0 not set up (platform key)')
   })
 
   it('opens "How routing works" on a first visit with no configs and remembers a choice', async () => {
@@ -82,15 +91,21 @@ describe('layout', () => {
   })
 
   it('rows show source, the routing sentence and the key source', async () => {
-    renderApp('/router')
+    renderApp('/router?source=attached')
     await ready()
     const research = rowFor('Research Agent')
-    expect(research).toHaveTextContent(copy.source.attached)
-    expect(research).toHaveTextContent(copy.overridden('gpt-4o'))
-    expect(research).toHaveTextContent(copy.yourKey('OPENAI_API_KEY'))
+    // One line per agent: the config, the model (tagged when an override fixes it) and whose key pays.
+    expect(research).toHaveTextContent('research-tiers')
+    expect(research).toHaveTextContent(`gpt-4o${copy.rowOverride}`)
+    expect(within(research).getByText(copy.paidYourKey).closest('[title]')).toHaveAttribute(
+      'title',
+      'OPENAI_API_KEY',
+    )
     const reviewer = rowFor('Code Reviewer')
-    expect(reviewer).toHaveTextContent(copy.pinnedConfig('gpt-4o-mini'))
+    expect(reviewer).toHaveTextContent(`gpt-4o-mini${copy.rowPinned}`)
     expect(reviewer).toHaveTextContent(copy.platformKey)
+    // A provider someone added pays with the key saved with it, not the platform's.
+    expect(rowFor('SQL Analyst')).toHaveTextContent(copy.providersKey)
     expect(rowFor('Claude Code (admin@example.com)')).toHaveTextContent(copy.codingHarness)
   })
 
@@ -170,20 +185,20 @@ describe('agents section states', () => {
   it('filter tabs narrow the rows and All clears them', async () => {
     const { router } = renderApp('/router')
     await ready()
-    await userEvent.click(within(strip()).getByRole('tab', { name: /5 attached/ }))
+    await userEvent.click(within(strip()).getByRole('tab', { name: /5 with their own config/ }))
     expect(router.state.location.search).toEqual({ source: 'attached' })
     expect(agentRows()).toHaveLength(1 + 5)
-    await userEvent.click(within(strip()).getByRole('tab', { name: /no config/ }))
+    await userEvent.click(within(strip()).getByRole('tab', { name: /not set up/ }))
     expect(await screen.findByText(copy.noneInFilter)).toBeInTheDocument()
     await userEvent.click(within(strip()).getByRole('tab', { name: /^\d+ agents$/ }))
     await waitFor(() => expect(router.state.location.search).toEqual({}))
   })
 
-  it('an unknown ?source falls back to all rows (the 14 on the default folded into one)', async () => {
+  it('an unknown ?source falls back to all rows', async () => {
     renderApp('/router?source=bogus')
     await ready()
-    expect(agentRows()).toHaveLength(1 + 5 + 1)
-    expect(document.querySelector('[data-folded]')).toHaveTextContent(copy.foldedTitle('14'))
+    // The header and the first page of the viewer's 19.
+    expect(agentRows()).toHaveLength(1 + 10)
   })
 
   it('no owned agents shows the empty state with a way to Agents', async () => {
@@ -194,14 +209,128 @@ describe('agents section states', () => {
   })
 })
 
+describe('the default config', () => {
+  it('"Edit default config" sits beside New config and opens the default', async () => {
+    renderApp('/router')
+    await ready()
+    const config = routerMockState().configs.find((c) => c.is_default && !c.deleted)!
+    const configs = screen.getByRole('heading', { name: copy.configsTitle }).closest('section')!
+    expect(within(configs).getByRole('button', { name: copy.newConfig })).toBeInTheDocument()
+    await userEvent.click(within(configs).getByRole('button', { name: copy.editDefault }))
+    expect(
+      await screen.findByRole('dialog', { name: copy.editorEdit(config.name) }),
+    ).toBeInTheDocument()
+  })
+
+  it('with no configs there is no default to edit, only a way to make the first', async () => {
+    configureMocks({ seed, now, loggedIn: true, superuser: null, routerVariants: ['router-empty'] })
+    renderApp('/router')
+    await ready()
+    expect(screen.queryByRole('button', { name: copy.editDefault })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: copy.createFirst }))
+    expect(await screen.findByRole('dialog', { name: copy.editorNew })).toBeInTheDocument()
+  })
+
+  it('a provider and model in the URL open a new config on them, and leave the URL', async () => {
+    const { router } = renderApp('/router?provider=openai&model=gpt-4o-mini')
+    const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
+    expect(await within(sheet).findByLabelText(copy.fieldModel)).toHaveValue('gpt-4o-mini')
+    await waitFor(() => expect(router.state.location.search).toEqual({}))
+  })
+})
+
+describe('several agents at once', () => {
+  it('ticked agents get one config in a single request, and the bar goes away', async () => {
+    const rec = recordRequestBodies()
+    renderApp('/router?source=attached')
+    await ready()
+    expect(screen.queryByRole('region', { name: copy.bulkLabel })).not.toBeInTheDocument()
+    await userEvent.click(
+      screen.getByRole('checkbox', { name: copy.selectAgent('Research Agent') }),
+    )
+    await userEvent.click(screen.getByRole('checkbox', { name: copy.selectAgent('Code Reviewer') }))
+    const bar = screen.getByRole('region', { name: copy.bulkLabel })
+    expect(bar).toHaveTextContent(copy.bulkCount(2))
+    // Nothing to apply until a config is chosen.
+    expect(within(bar).getByRole('button', { name: copy.bulkApply(2) })).toBeDisabled()
+    await choose(within(bar).getByRole('combobox', { name: copy.bulkPick }), copy.bulkDefault)
+    await userEvent.click(within(bar).getByRole('button', { name: copy.bulkApply(2) }))
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: copy.bulkLabel })).not.toBeInTheDocument(),
+    )
+    await rec.flush()
+    const writes = rec.requests.filter((r) => r.method === 'PATCH')
+    expect(writes.map((r) => r.url.pathname)).toEqual(['/api/agents/llm-config'])
+    const body = writes[0]?.body as { agent_ids: string[]; llm_config_id: string | null }
+    expect(body.llm_config_id).toBeNull()
+    expect(body.agent_ids).toHaveLength(2)
+    // Both now follow the default, so they left the Attached filter.
+    await waitFor(() => expect(stripText()).toMatch(/3 with their own config/))
+  })
+
+  it('"Select all" ticks every agent on the page that can change', async () => {
+    renderApp('/router')
+    await ready()
+    await userEvent.click(screen.getByRole('checkbox', { name: copy.selectAll }))
+    // Every row on the page but the harness the router can't route.
+    const boxes = screen.getAllByRole('checkbox', { name: /^Select (?!all )/ })
+    const counted = Number(
+      /(\d+) agents selected/.exec(
+        screen.getByRole('region', { name: copy.bulkLabel }).textContent ?? '',
+      )?.[1],
+    )
+    expect(counted).toBe(boxes.filter((b) => b.getAttribute('aria-checked') === 'true').length)
+    expect(counted).toBe(boxes.filter((b) => !b.hasAttribute('disabled')).length)
+    expect(boxes.some((b) => b.hasAttribute('disabled'))).toBe(true)
+    expect(counted).toBeGreaterThan(5)
+    await userEvent.click(screen.getByRole('button', { name: copy.bulkClear }))
+    expect(screen.queryByRole('region', { name: copy.bulkLabel })).not.toBeInTheDocument()
+  })
+
+  it('an agent of the viewer’s and one shared with them change in the same single request', async () => {
+    const rec = recordRequestBodies()
+    renderApp('/router')
+    await ready()
+    // The second page ends the viewer's agents and starts the shared ones.
+    await userEvent.click(screen.getByRole('link', { name: 'Go to next page' }))
+    const table = screen.getByRole('table', { name: copy.agentsTitle })
+    const shared = await waitFor(() => {
+      const row = table.querySelector<HTMLElement>('tr[data-shared]')
+      expect(row).not.toBeNull()
+      return row!
+    })
+    const mine = table.querySelector<HTMLElement>('tr[data-agent]:not([data-shared])')!
+    await userEvent.click(within(mine).getByRole('checkbox'))
+    await userEvent.click(within(shared).getByRole('checkbox'))
+    const bar = screen.getByRole('region', { name: copy.bulkLabel })
+    await choose(within(bar).getByRole('combobox', { name: copy.bulkPick }), 'research-tiers')
+    await userEvent.click(within(bar).getByRole('button', { name: copy.bulkApply(2) }))
+    await waitFor(() =>
+      expect(screen.queryByRole('region', { name: copy.bulkLabel })).not.toBeInTheDocument(),
+    )
+    await rec.flush()
+    const writes = rec.requests.filter((r) => r.method === 'PATCH' || r.method === 'PUT')
+    expect(writes.map((r) => [r.method, r.url.pathname])).toEqual([
+      ['PATCH', '/api/agents/llm-config'],
+    ])
+    const sharedId = shared.getAttribute('data-agent')!
+    expect((writes[0]?.body as { agent_ids: string[] }).agent_ids.sort()).toEqual(
+      [mine.getAttribute('data-agent')!, sharedId].sort(),
+    )
+    // The shared agent took it as the viewer's own choice, and its row says so.
+    const config = routerMockState().configs.find((c) => c.name === 'research-tiers')!
+    expect(routerMockState().mine.get(sharedId)).toBe(config.id)
+    await waitFor(() => expect(shared).toHaveTextContent('research-tiers'))
+    rec.stop()
+  })
+})
+
 describe('spend', () => {
   it('shows 30-day router spend, "No routed calls" and the dropped-calls note', async () => {
     const calls = recordRequests()
     renderApp('/router')
     await ready()
-    await waitFor(() =>
-      expect(rowFor('Code Reviewer')).toHaveTextContent(/\$[\d.,]+ · [\d,]+ calls/),
-    )
+    await waitFor(() => expect(rowFor('Code Reviewer')).toHaveTextContent(/\$[\d.,]+/))
     expect(rowFor('Claude Code (admin@example.com)')).toHaveTextContent(copy.spendNone)
     expect(screen.getByText(/calls from deleted or other agents not shown/)).toBeInTheDocument()
     const usage = calls.urls.filter((u) => u.pathname === '/api/usage/by-agent')
@@ -233,7 +362,6 @@ describe('configs', () => {
   it('lists configs with the Default badge and Used by counts', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     const def = configItem('anthropic-default')
     expect(def).toHaveTextContent(copy.defaultBadge)
     await waitFor(() => expect(def).toHaveTextContent(copy.usedBy('15')))
@@ -244,12 +372,11 @@ describe('configs', () => {
     configureMocks({ routerVariants: ['router-empty'] })
     const rec = recordRequestBodies()
     renderApp('/router')
-    await showTab(copy.anchors.configs)
     await screen.findByText(copy.noConfigs)
     await userEvent.click(screen.getByRole('button', { name: copy.createFirst }))
     const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
     await userEvent.type(within(sheet).getByLabelText(copy.fieldName), 'my-default')
-    await choose(within(sheet).getByLabelText(copy.fieldProvider), 'anthropic')
+    await choose(within(sheet).getByLabelText(copy.fieldProvider), 'Anthropic')
     await userEvent.type(within(sheet).getByLabelText(copy.fieldModel), 'claude-sonnet-4{Tab}')
     expect(within(sheet).getByRole('checkbox', { name: copy.useAsDefault })).toBeChecked()
     const save = within(sheet).getByRole('button', { name: copy.save })
@@ -268,7 +395,6 @@ describe('configs', () => {
       is_default: true,
     })
     // The counts are the Agents table's filter tabs.
-    await showTab(copy.anchors.agents)
     await waitFor(() =>
       expect(stripText()).toContain('19 on your default (anthropic, platform key)'),
     )
@@ -278,7 +404,6 @@ describe('configs', () => {
     const rec = recordRequestBodies()
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await openMenu('research-tiers')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.edit }))
     const sheet = await screen.findByRole('dialog', { name: copy.editorEdit('research-tiers') })
@@ -302,7 +427,6 @@ describe('configs', () => {
     const rec = recordRequestBodies()
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await openMenu('anthropic-default')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.edit }))
     const sheet = await screen.findByRole('dialog', { name: copy.editorEdit('anthropic-default') })
@@ -318,7 +442,6 @@ describe('configs', () => {
   it('set and remove the default', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await openMenu('research-tiers')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.setDefault }))
     await waitFor(() => expect(configItem('research-tiers')).toHaveTextContent(copy.defaultBadge))
@@ -328,15 +451,13 @@ describe('configs', () => {
     await waitFor(() =>
       expect(configItem('research-tiers')).not.toHaveTextContent(copy.defaultBadge),
     )
-    await showTab(copy.anchors.agents)
-    await waitFor(() => expect(stripText()).toContain('14 no config (platform key)'))
+    await waitFor(() => expect(stripText()).toContain('14 not set up (platform key)'))
   })
 
   it('duplicate prefills a unique name and saves a new config', async () => {
     const rec = recordRequestBodies()
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await openMenu('fast-openai')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.duplicate }))
     const sheet = await screen.findByRole('dialog', { name: copy.editorDuplicate('fast-openai') })
@@ -359,7 +480,6 @@ describe('configs', () => {
   it('deletes an unused config', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     // Detach both research-tiers agents first through the mock, so this one is unused.
     for (const [id, r] of routerMockState().routing)
       if (r.llm_config_id === configId(2))
@@ -374,7 +494,6 @@ describe('configs', () => {
   it('an in-use delete lists the attached agents with Change routing', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await openMenu('research-tiers')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.delete }))
     const dialog = await screen.findByRole('alertdialog')
@@ -390,7 +509,6 @@ describe('configs', () => {
   it('deleting the default warns what it moves', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await openMenu('anthropic-default')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.delete }))
     const dialog = await screen.findByRole('alertdialog')
@@ -401,7 +519,6 @@ describe('configs', () => {
     configureMocks({ routerVariants: ['router-legacy'] })
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await waitFor(() => expect(configItem('cli-openrouter')).toHaveTextContent(copy.notInCatalog))
     expect(configItem('lost-key')).toHaveTextContent(copy.missingKey('DELETED_KEY'))
     expect(configItem('old-endpoint')).toHaveTextContent(copy.providerGone)
@@ -414,29 +531,271 @@ describe('configs', () => {
     )
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     const configs = screen.getByRole('heading', { name: copy.configsTitle }).closest('section')!
     expect(await within(configs).findByRole('button', { name: copy.retry })).toBeInTheDocument()
   })
 })
 
+describe('models', () => {
+  const modelRows = () =>
+    within(screen.getByRole('table', { name: copy.modelsTitle }))
+      .getAllByRole('row')
+      .slice(1)
+
+  it('lists every provider\u2019s models in one table, cheapest input first, and narrows by provider', async () => {
+    renderApp('/providers')
+    await providersReady()
+    await screen.findByRole('heading', { name: copy.modelsTitle })
+    const prices = modelRows()
+      .map((r) => /\$(\d+\.\d+)/.exec(r.textContent ?? '')?.[1])
+      .filter(Boolean)
+      .map(Number)
+    expect(prices.length).toBeGreaterThan(2)
+    expect(prices).toEqual([...prices].sort((x, y) => x - y))
+    const all = modelRows().length
+    const filter = screen.getByRole('tablist', { name: copy.modelsProviderFilter })
+    await userEvent.click(within(filter).getByRole('tab', { name: /^OpenAI/ }))
+    expect(modelRows().length).toBeLessThan(all)
+    for (const row of modelRows()) expect(row).toHaveTextContent('OpenAI')
+  })
+
+  it('"Use in a config" opens a new config on that provider and model', async () => {
+    const { router } = renderApp('/providers')
+    await providersReady()
+    await userEvent.type(
+      await screen.findByRole('searchbox', { name: copy.modelsSearch }),
+      'gpt-4o-mini',
+    )
+    await userEvent.click(
+      await screen.findByRole('button', { name: `${copy.modelsUse}: gpt-4o-mini` }),
+    )
+    // The config is made on the LLM router page: the editor opens there.
+    const sheet = await screen.findByRole('dialog', { name: copy.editorNew })
+    expect(router.state.location.pathname).toBe('/router')
+    expect(within(sheet).getByLabelText(copy.fieldProvider)).toHaveTextContent('OpenAI')
+    expect(within(sheet).getByLabelText(copy.fieldModel)).toHaveValue('gpt-4o-mini')
+    // The pick shows what it costs before it is saved.
+    expect(sheet).toHaveTextContent(/\$\d+\.\d\d in \/ \$\d+\.\d\d out per 1M tokens/)
+  })
+
+  it('lists a model with no confirmed price, and marks one that can’t use tools', async () => {
+    configureMocks({
+      seed,
+      now,
+      loggedIn: true,
+      superuser: null,
+      routerVariants: ['router-price-gate'],
+    })
+    renderApp('/providers')
+    await providersReady()
+    // Every model a provider serves is listed, priced or not: the custom provider's has no price.
+    const table = await screen.findByRole('table', { name: copy.modelsTitle })
+    const row = within(table).getByText('custom-local').closest('tr')!
+    expect(row).toHaveTextContent(copy.modelsNoPrice)
+    expect(within(row).getByText(copy.modelsNoTools)).toBeInTheDocument()
+    expect(
+      within(row).getByRole('button', { name: `${copy.modelsUse}: custom-local` }),
+    ).toBeEnabled()
+  })
+})
+
 describe('providers', () => {
-  it('lists the catalog, marks google as not routable and shows the registry', async () => {
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+  it('lists what the platform includes, leaves out what the router can’t call, and shows the registry', async () => {
+    const model = (name: string) => ({ model: name, pricing_available: true, is_voice: false })
+    server.use(
+      http.get('/api/llm-router/providers', () =>
+        HttpResponse.json({
+          data: [
+            { provider: 'gemini', models: [model('gemini-2.0-flash')] },
+            // A price row kept for spend reports (the MAF branch classifier), not a provider a config can use.
+            { provider: 'typesafe', models: [model('jev-1.13.0')] },
+          ],
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/providers')
+    await providersReady()
     const providers = screen.getByRole('heading', { name: copy.providersTitle }).closest('section')!
-    expect(within(providers).getByText(copy.notRoutable('google'))).toBeInTheDocument()
+    const included = await within(providers).findByRole('list', { name: copy.groups.builtIn })
+    expect(within(included).getByText('Google Gemini')).toBeInTheDocument()
+    expect(within(providers).queryByText(/typesafe/i)).toBeNull()
     expect(within(providers).getByText(copy.registryTitle)).toBeInTheDocument()
     expect(within(providers).getByText(copy.registryWayOut)).toBeInTheDocument()
   })
 
+  it('explains a provider: models with no price, a speech model, a failed price update, a model without tools', async () => {
+    const together = {
+      id: '00000000-0000-4000-8000-0000000000aa',
+      label: 'together',
+      display_name: 'Together AI',
+      base_url: 'https://api.together.xyz/v1',
+      default_model: null,
+      catalog_sync_enabled: true,
+      api_key_set: true,
+      last_sync_at: null,
+      last_sync_status: null,
+      last_sync_error: null,
+      last_pricing_sync_at: new Date(now()).toISOString(),
+      last_pricing_sync_status: 'failed',
+      last_pricing_sync_error: 'price book unreachable',
+      last_pricing_success_at: null,
+      last_pricing_success_models: null,
+      created_at: new Date(now()).toISOString(),
+    }
+    const entry = (model: string, supports_tools?: boolean) => ({
+      model,
+      input_price_per_1m: 1,
+      output_price_per_1m: 2,
+      pricing_available: true,
+      is_voice: false,
+      supports_tools,
+    })
+    server.use(
+      http.get('/api/custom-providers', () =>
+        HttpResponse.json({ data: [together], status_code: 200, message: 'ok' }),
+      ),
+      http.get('/api/llm-router/providers', () =>
+        HttpResponse.json({
+          data: [
+            {
+              provider: 'together',
+              provider_id: together.id,
+              display_name: 'Together AI',
+              models: [
+                entry('with-tools', true),
+                entry('chat-only', false),
+                { model: 'never-priced', pricing_available: false, is_voice: false },
+                {
+                  model: 'whisper-v3',
+                  pricing_available: false,
+                  is_voice: true,
+                  unit_price: 0.0015,
+                  price_unit: 'audio_minute',
+                },
+              ],
+            },
+          ],
+          status_code: 200,
+          message: 'ok',
+        }),
+      ),
+    )
+    renderApp('/providers')
+    await providersReady()
+    // A provider that needs the viewer starts open.
+    const row = (await within(providers()).findByText('Together AI')).closest('li')!
+    expect(row).toHaveTextContent(copy.needsAttention)
+    // Everything the provider serves is listed; the two with no token price are counted and explained.
+    expect(row).toHaveTextContent(copy.providerModels(4, 2))
+    expect(row).toHaveTextContent(copy.unpricedModels(2))
+    expect(row).toHaveTextContent(copy.unpricedWhy)
+    const speech = within(row).getByText('whisper-v3').closest('tr')!
+    expect(speech).toHaveTextContent(copy.voice)
+    expect(speech).toHaveTextContent(`$0.0015 / ${copy.priceUnit.audio_minute}`)
+    expect(within(row).getByText('never-priced').closest('tr')).toHaveTextContent(copy.noPrice)
+    expect(row).toHaveTextContent(copy.prices.failedNone('price book unreachable'))
+    expect(within(row).getAllByText(copy.noTools)).toHaveLength(1)
+  })
+
+  it('a preset fills the name and the base URL the server recognises', async () => {
+    renderApp('/providers')
+    await providersReady()
+    await userEvent.click(screen.getByRole('button', { name: copy.addCustom }))
+    await userEvent.click(await screen.findByRole('combobox', { name: copy.cpPresets }))
+    await userEvent.click(await screen.findByRole('option', { name: /^Fireworks/ }))
+    expect(screen.getByLabelText(copy.cpBaseUrl)).toHaveValue(
+      'https://api.fireworks.ai/inference/v1',
+    )
+    expect(screen.getByLabelText(copy.cpName)).toHaveValue('Fireworks')
+    // A preset's name and address fold into a summary until asked for.
+    expect(screen.getByLabelText(copy.cpName)).not.toBeVisible()
+    expect(screen.getByText(copy.cpFilled)).toBeVisible()
+    await userEvent.click(screen.getByRole('button', { name: copy.cpChangeFilled }))
+    expect(screen.getByLabelText(copy.cpName)).toBeVisible()
+    // Other is the blank form: it clears what the preset filled.
+    await userEvent.click(screen.getByRole('combobox', { name: copy.cpPresets }))
+    await userEvent.click(
+      await screen.findByRole('option', { name: new RegExp(`^${copy.cpPresetOther}`) }),
+    )
+    expect(screen.getByLabelText(copy.cpBaseUrl)).toHaveValue('')
+    expect(screen.getByLabelText(copy.cpName)).toHaveValue('')
+  })
+
+  it('groups providers, and offers a config for one of yours that nothing uses', async () => {
+    renderApp('/providers')
+    await providersReady()
+    const list = await screen.findByRole('region', { name: copy.providersTitle })
+    expect(await within(list).findByText(copy.groups.builtIn)).toBeInTheDocument()
+    // The seeded custom provider is the viewer's own, and no seeded config names it... or one does.
+    const state = routerMockState()
+    const mine = state.custom.find((c) => !c.deleted)!
+    const used = state.configs.some((c) => !c.deleted && c.provider === mine.label)
+    const row = within(list).getByText(mine.display_name).closest('li')!
+    // One line until opened, unless it needs the viewer.
+    const toggle = row.querySelector<HTMLElement>('button[aria-expanded]')!
+    if (toggle.getAttribute('aria-expanded') !== 'true') await userEvent.click(toggle)
+    expect(row).toHaveTextContent(new URL(mine.base_url).host)
+    if (used) {
+      expect(within(row).queryByRole('button', { name: copy.cpReadyUse })).toBeNull()
+      return
+    }
+    await userEvent.click(within(row).getByRole('button', { name: copy.cpReadyUse }))
+    const editor = await screen.findByRole('dialog', { name: copy.editorNew })
+    expect(within(editor).getByLabelText(copy.fieldProvider)).toHaveTextContent(mine.display_name)
+  })
+
+  it('with no added provider, says so where Yours would be and offers to add the first', async () => {
+    configureMocks({ routerVariants: ['router-no-custom'] })
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText(copy.noProvidersTitle)).toBeInTheDocument()
+    // Only the built-in providers are listed, and no group of anyone's own.
+    expect(within(providers()).getByRole('list', { name: copy.groups.builtIn })).toBeInTheDocument()
+    expect(within(providers()).queryByRole('list', { name: copy.groups.shared })).toBeNull()
+    await userEvent.click(within(providers()).getByRole('button', { name: copy.noProvidersAdd }))
+    expect(await screen.findByRole('dialog', { name: copy.cpNew })).toBeInTheDocument()
+  })
+
+  it('the browser’s mock starts with no added provider, and one added there is then listed', async () => {
+    configureMocks({ routerFirstRun: true })
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText(copy.noProvidersTitle)).toBeInTheDocument()
+    await userEvent.click(within(providers()).getByRole('button', { name: copy.noProvidersAdd }))
+    const sheet = await screen.findByRole('dialog', { name: copy.cpNew })
+    await userEvent.type(within(sheet).getByLabelText(copy.cpName), 'Team vLLM')
+    await userEvent.type(within(sheet).getByLabelText(copy.cpBaseUrl), 'https://llm.example.com/v1')
+    await userEvent.type(within(sheet).getByLabelText(copy.cpKey), 'sk-test-0123456789abcdef')
+    await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
+    await userEvent.click(await within(sheet).findByRole('button', { name: copy.done }))
+    // It is the viewer's own now, and the first-run note is gone.
+    const mine = await within(providers()).findByRole('list', { name: copy.groups.yours })
+    expect(within(mine).getByText('Team vLLM')).toBeInTheDocument()
+    expect(within(providers()).queryByText(copy.noProvidersTitle)).toBeNull()
+  })
+
+  it('from that start, a variant about the seed’s added provider brings it back', async () => {
+    configureMocks({ routerFirstRun: true, routerVariants: ['router-custom'] })
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText('Custom')).toBeInTheDocument()
+    expect(within(providers()).queryByText(copy.noProvidersTitle)).toBeNull()
+  })
+
+  it('with an added provider to show, there is no such note', async () => {
+    renderApp('/providers')
+    await providersReady()
+    await within(providers()).findByRole('list', { name: copy.groups.builtIn })
+    expect(within(providers()).queryByText(copy.noProvidersTitle)).toBeNull()
+  })
+
   it('a failed catalog read shows its error without breaking the page', async () => {
     configureMocks({ routerVariants: ['router-catalog-fail'] })
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
-    expect(await screen.findByText(copy.catalogFailed)).toBeInTheDocument()
+    renderApp('/providers')
+    await providersReady()
+    expect(await within(providers()).findByText(copy.catalogFailed)).toBeInTheDocument()
   })
 })
 
@@ -467,8 +826,8 @@ describe('axe', () => {
     await ready()
     await check()
   })
-  it('the routing sheet, the custom provider sheet and the delete dialog', async () => {
-    renderApp('/router')
+  it('the routing sheet and the delete dialog', async () => {
+    renderApp('/router?source=attached')
     await ready()
     await userEvent.click(
       screen.getByRole('button', { name: `${copy.changeRouting}: Research Agent` }),
@@ -477,21 +836,22 @@ describe('axe', () => {
     await check()
     await userEvent.keyboard('{Escape}')
     await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
-    await showTab(copy.anchors.providers)
-    await userEvent.click(screen.getByRole('button', { name: copy.addCustom }))
-    await screen.findByRole('dialog', { name: copy.cpNew })
-    await check()
-    await userEvent.keyboard('{Escape}')
-    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
     await openMenu('research-tiers')
     await userEvent.click(await screen.findByRole('menuitem', { name: copy.delete }))
     await screen.findByRole('alertdialog')
     await check()
   })
+  it('the Model providers page and its add-a-provider sheet', async () => {
+    renderApp('/providers')
+    await providersReady()
+    await check()
+    await userEvent.click(screen.getByRole('button', { name: copy.addCustom }))
+    await screen.findByRole('dialog', { name: copy.cpNew })
+    await check()
+  })
   it('the config editor', async () => {
     renderApp('/router')
     await ready()
-    await showTab(copy.anchors.configs)
     await userEvent.click(screen.getByRole('button', { name: copy.newConfig }))
     await screen.findByRole('dialog', { name: copy.editorNew })
     await check()
@@ -533,9 +893,11 @@ describe('review fixes', () => {
         HttpResponse.json({ data: [], status_code: 200, message: 'ok' }),
       ),
     )
-    renderApp('/router')
-    await ready()
-    await showTab(copy.anchors.providers)
+    renderApp('/providers')
+    await providersReady()
+    await userEvent.click(
+      await screen.findByRole('button', { name: new RegExp(copy.registryTitle) }),
+    )
     expect(await screen.findByText(copy.registryEmpty)).toBeInTheDocument()
   })
 
@@ -568,5 +930,50 @@ describe('How routing works', () => {
     const how = await screen.findByRole('region', { name: copy.howTitle })
     expect(how).toHaveTextContent(copy.howSteps[0]!.title)
     expect(how).not.toHaveTextContent(/of your 19 agents use your default/)
+  })
+})
+
+describe('the custom-provider sheet from a link (?custom=)', () => {
+  const theirs = {
+    id: '00000000-0000-4000-8000-0000000000bb',
+    label: 'acme',
+    display_name: 'Acme LLM',
+    base_url: 'https://llm.acme.test/v1',
+    default_model: null,
+    catalog_sync_enabled: false,
+    api_key_set: true,
+    last_sync_at: null,
+    last_sync_status: null,
+    created_by: '00000000-0000-4000-8000-00000000beef',
+    created_at: new Date(now()).toISOString(),
+  }
+  const serveTheirs = () =>
+    server.use(
+      http.get('/api/custom-providers', () =>
+        HttpResponse.json({ data: [theirs], status_code: 200, message: 'ok' }),
+      ),
+    )
+
+  it('?custom=new opens Add a provider, and closing it drops the param', async () => {
+    const { router } = renderApp('/providers?custom=new')
+    expect(await screen.findByRole('dialog', { name: copy.cpNew })).toBeInTheDocument()
+    await userEvent.keyboard('{Escape}')
+    await waitFor(() => expect(screen.queryByRole('dialog')).toBeNull())
+    expect(router.state.location.search).not.toHaveProperty('custom')
+  })
+
+  it('?custom=<id> opens that provider for a superuser', async () => {
+    serveTheirs()
+    renderApp(`/providers?custom=${theirs.id}`)
+    expect(await screen.findByRole('dialog', { name: copy.cpEdit('Acme LLM') })).toBeInTheDocument()
+  })
+
+  it("?custom=<id> doesn't open someone else's provider for a member", async () => {
+    configureMocks({ superuser: false })
+    serveTheirs()
+    renderApp(`/providers?custom=${theirs.id}`)
+    await providersReady()
+    expect(await within(providers()).findByText('Acme LLM')).toBeInTheDocument()
+    expect(screen.queryByRole('dialog')).toBeNull()
   })
 })

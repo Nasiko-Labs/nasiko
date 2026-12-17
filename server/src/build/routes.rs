@@ -138,12 +138,60 @@ pub(crate) async fn download_github_tarball(
 
     // Extract the tarball. GitHub tarballs have a top-level directory
     // ({owner}-{repo}-{sha}/), so we strip the first path component.
+    // Reject symlinks/hardlinks, `..`/absolute paths, and tar bombs.
     let dest_path = dest.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let decoder = flate2::read::GzDecoder::new(&bytes[..]);
+        const MAX_TAR_FILES: usize = 5_000;
+        const MAX_TAR_UNCOMPRESSED: u64 = 500 * 1024 * 1024; // 500 MiB
+
+        struct BoundedReader<R> {
+            inner: R,
+            read: u64,
+            limit: u64,
+        }
+        impl<R: std::io::Read> std::io::Read for BoundedReader<R> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let n = self.inner.read(buf)?;
+                self.read = self.read.saturating_add(n as u64);
+                if self.read > self.limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "tar uncompressed size exceeds {} bytes — possible tar bomb",
+                            self.limit
+                        ),
+                    ));
+                }
+                Ok(n)
+            }
+        }
+
+        let decoder = BoundedReader {
+            inner: flate2::read::GzDecoder::new(&bytes[..]),
+            read: 0,
+            limit: MAX_TAR_UNCOMPRESSED,
+        };
         let mut archive = tar::Archive::new(decoder);
+        let mut count: usize = 0;
+        let mut uncompressed_total: u64 = 0;
+
         for entry in archive.entries().map_err(|e| format!("tar entries: {e}"))? {
             let mut entry = entry.map_err(|e| format!("tar entry: {e}"))?;
+            count += 1;
+            if count > MAX_TAR_FILES {
+                return Err(format!("tar contains more than {MAX_TAR_FILES} entries"));
+            }
+
+            let etype = entry.header().entry_type();
+
+            if etype.is_symlink() || etype.is_hard_link() {
+                let p = entry.path().map(|p| p.into_owned()).unwrap_or_default();
+                return Err(format!(
+                    "tar contains a link entry which is not allowed: {}",
+                    p.display()
+                ));
+            }
+
             let path = entry
                 .path()
                 .map_err(|e| format!("tar path: {e}"))?
@@ -153,7 +201,40 @@ pub(crate) async fn download_github_tarball(
             if stripped.as_os_str().is_empty() {
                 continue;
             }
+
+            if stripped.is_absolute()
+                || stripped
+                    .components()
+                    .any(|c| matches!(c, std::path::Component::ParentDir))
+            {
+                return Err(format!("tar traversal attempt: {}", stripped.display()));
+            }
+
             let full_path = dest_path.join(&stripped);
+            if !full_path.starts_with(&dest_path) {
+                return Err(format!(
+                    "tar traversal attempt (join escaped dest): {}",
+                    stripped.display()
+                ));
+            }
+
+            if etype.is_dir() {
+                std::fs::create_dir_all(&full_path)
+                    .map_err(|e| format!("create dir {}: {e}", full_path.display()))?;
+                continue;
+            }
+
+            if !etype.is_file() {
+                continue;
+            }
+
+            uncompressed_total = uncompressed_total.saturating_add(entry.size());
+            if uncompressed_total > MAX_TAR_UNCOMPRESSED {
+                return Err(format!(
+                    "tar uncompressed size exceeds {MAX_TAR_UNCOMPRESSED} bytes — possible tar bomb"
+                ));
+            }
+
             if let Some(parent) = full_path.parent() {
                 std::fs::create_dir_all(parent)
                     .map_err(|e| format!("create dir {}: {e}", parent.display()))?;

@@ -510,32 +510,6 @@ pub fn prepare(
     })
 }
 
-/// Whether a key grant covers the routing agent `connect` would use for the coding agent
-/// `integration_id` (the one [`prepare`] picks, read the way [`configure_agent_for_install`]
-/// reads it). A grant runs instead of any LLM config, so a person it covers needs none.
-pub fn grant_covers_routing_agent(
-    integration_id: &str,
-    agent_reference: Option<&str>,
-) -> Result<bool> {
-    let (_, entry, principal_id) = require_current_login()?;
-    let client = Client::from_cluster_entry(&entry);
-    let (agent_id, _) = match agent_reference {
-        Some(reference) => resolve_owned_agent(&client, reference, &principal_id, integration_id)?,
-        None => {
-            let spec = AgentSpec {
-                id: integration_id,
-                display_name: integration_id,
-                default_name: integration_id,
-            };
-            ensure_local_agent(&client, &spec, &principal_id)?
-        }
-    };
-    let current: Value = client.get_json(&format!("/agents/{agent_id}/llm-config"))?;
-    Ok(current
-        .pointer("/data/granted")
-        .is_some_and(|granted| !granted.is_null()))
-}
-
 pub fn require_current_login() -> Result<(String, ClusterEntry, String)> {
     let (cluster, entry) = config::active_cluster()?;
     let token = usable_login_token(&entry)?;
@@ -776,15 +750,10 @@ fn configure_agent_for_install(
     } else {
         (current, None)
     };
-    // A key grant runs instead of any config, and carries the `provider` and `model` fields
-    // every caller reads from one.
     let resolved = response
         .get("data")
-        .and_then(|data| {
-            data.get("llm_config")
-                .filter(|value| !value.is_null())
-                .or_else(|| data.get("granted"))
-        })
+        .and_then(|data| data.get("llm_config"))
+        .filter(|value| !value.is_null())
         .cloned();
     let Some(resolved) = resolved else {
         let error = anyhow::anyhow!(

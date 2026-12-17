@@ -71,7 +71,7 @@ export function ScopeFlow({
 
   return (
     <>
-      <h1 className="text-2xl font-semibold tracking-tight">{copy.newEval}</h1>
+      <h1 className="text-xl font-semibold">{copy.newEval}</h1>
       <EvalSteps
         scoped
         active={step}
@@ -190,7 +190,7 @@ function ScopeStep({
   const [people, setPeople] = useState('everyone')
   return (
     <>
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         <div className="flex flex-col gap-5 rounded-xl border border-border bg-card px-5 py-4">
           <div>
             <h2 className="text-base font-semibold">{copy.admin.scopeTitle}</h2>
@@ -408,7 +408,7 @@ function SampleStep({
   const [bold, rest] = copy.admin.sampleBar(size, time)
   return (
     <>
-      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
+      <div className="grid grid-cols-1 items-start gap-4 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)]">
         <div className="flex flex-col gap-5 rounded-xl border border-border bg-card px-5 py-4">
           <Field label={copy.admin.size}>
             <div className="flex items-center gap-4">

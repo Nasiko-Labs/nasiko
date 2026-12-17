@@ -3,6 +3,7 @@
  * Copy, the live waiting line, and the error notice with its one primary action.
  */
 import { Check, ChevronRight, CircleAlert, Copy, Info, Loader2 } from 'lucide-react'
+import { useRouter } from '@tanstack/react-router'
 import { useEffect, useRef, useState, type RefObject } from 'react'
 import { Button } from '@nasiko/ui/primitives/button'
 import {
@@ -149,6 +150,24 @@ export function WaitingLine({
 /** Copy on a reply's footer. */
 export function CopyReply({ text }: { text: string }) {
   return <CopyText text={text} label={copy.copyReply} size="xs" variant="ghost" />
+}
+
+/** Copy link on a saved reply's footer: `/chat/<id>?turn=<user message id>`, which opens the chat at this turn. */
+export function CopyTurnLink({ sessionId, turnId }: { sessionId: string; turnId: string }) {
+  const router = useRouter()
+  const { href } = router.buildLocation({
+    to: '/chat/$sessionId',
+    params: { sessionId },
+    search: { turn: turnId },
+  })
+  return (
+    <CopyText
+      text={new URL(href, window.location.origin).toString()}
+      label={copy.copyLink}
+      size="xs"
+      variant="ghost"
+    />
+  )
 }
 
 export type NoticeAction = { label: string; onClick: () => void; primary?: boolean }

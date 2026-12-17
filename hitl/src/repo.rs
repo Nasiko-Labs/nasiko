@@ -982,6 +982,65 @@ pub async fn skip_resume_for_mirrored_row(db: &PgPool, id: Uuid) -> Result<()> {
     Ok(())
 }
 
+/// Closes the direct-chat questions a person answered by typing instead of using the card. A
+/// direct chat that paused `input_required` leaves a pending `direct_chat` row; when the same
+/// person sends the next message to the same agent on the same context, that message is the
+/// answer, and it reaches the agent as an ordinary turn. Left alone, the row stayed `pending`
+/// forever and kept a stale card in `GET /api/hitl/pending`.
+///
+/// Each matching row is resolved with `{"answer": <typed text>, "answered_in_chat": true}` and
+/// its resume marked `skipped` in the same statement, so `claim_for_resume` can never deliver the
+/// answer a second time: the typed message was the delivery. Deliberately narrow: only
+/// `input_required` rows of origin `direct_chat`, and never a mirror of an `mcp_tool` row
+/// (`question.metadata.hitl_request_id` set), whose real decision is the tool approval itself.
+/// Returns the closed rows, so the caller can close the flows they paused.
+pub async fn resolve_direct_chat_answered_in_chat(
+    db: &PgPool,
+    owner_user_id: Uuid,
+    agent_id: Uuid,
+    context_id: &str,
+    answer: &str,
+) -> Result<Vec<HitlRequest>> {
+    let human_response = serde_json::json!({ "answer": answer, "answered_in_chat": true });
+    let mut tx = db.begin().await?;
+    let rows = sqlx::query_as::<_, HitlRequestRow>(
+        r#"
+        UPDATE hitl_requests
+           SET status = $5, human_response = $4, resolved_by = $1, resolved_at = now(),
+               resume_status = $6, resume_claimed_at = now()
+         WHERE owner_user_id = $1 AND agent_id = $2 AND context_id = $3
+           AND origin = 'direct_chat' AND kind = 'input_required' AND status = 'pending'
+           AND resume_status = 'not_started' AND resume_claimed_at IS NULL
+           AND question->'metadata'->>'hitl_request_id' IS NULL
+        RETURNING *
+        "#,
+    )
+    .bind(owner_user_id)
+    .bind(agent_id)
+    .bind(context_id)
+    .bind(human_response)
+    .bind(HitlStatus::Resolved.as_str())
+    .bind(ResumeStatus::Skipped.as_str())
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut closed = Vec::with_capacity(rows.len());
+    for row in rows {
+        let row = HitlRequest::try_from(row)?;
+        // The person answered, through a message rather than a card: the platform records it.
+        chain::append(
+            &mut tx,
+            &row,
+            ChainDecision::Answer,
+            owner_user_id,
+            &DecisionProvenance::system(),
+        )
+        .await?;
+        closed.push(row);
+    }
+    tx.commit().await?;
+    Ok(closed)
+}
+
 /// Quarantine claims whose lease looks abandoned: claimed
 /// (`resume_claimed_at` set) more than `lease_minutes` ago, but still
 /// `resume_status = 'not_started'` — meaning `finish_resume` was never

@@ -1,15 +1,16 @@
 /**
  * The MCP catalog (plans/feat-mcp.md §2): custom servers ∪ platform toolkits in one grid, laid out like the Agents
  * catalog. One toolbar row: connection tabs with counts (`?tab=`), then a source select (`?view=`) and search (`?q=`),
- * all replacing history. The page's actions sit in the shell's top bar.
+ * all replacing history; Upload and Register open their dialogs from `?add=`. The page's actions sit in the shell's
+ * top bar.
  * A custom server's name links to its page; its Connect control sits beside the link, never inside it.
  */
 import { useQuery } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { CheckCircle2, Plug, Plus, RotateCw, SearchX, Settings, Upload } from 'lucide-react'
-import { memo, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
-import { meQuery } from '@nasiko/data-access/auth'
+import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
@@ -54,9 +55,10 @@ export function CatalogPage({
 }) {
   const servers = useConnectors()
   const toolkits = useToolkits()
-  const admin = useQuery(meQuery).data?.is_superuser === true
+  const admin = canManageUsers(useQuery(meQuery).data)
   const openPopup = useOAuthPopup()
-  const [dialog, setDialog] = useState<'register' | 'upload' | null>(null)
+  const dialog = search.add
+  const setDialog = (add: CatalogSearch['add']) => setSearch({ add })
   const inputRef = useRef<HTMLInputElement>(null)
 
   // "/" focuses search unless the user is already typing somewhere (as in Agents).
@@ -86,11 +88,18 @@ export function CatalogPage({
   )
   // The empty card repeats both header actions, so the header drops them (legacy: never each button twice).
   const scopeEmpty =
-    !!servers.data && !scoped.length && search.view !== 'shared' && search.view !== 'toolkits'
+    !!servers.data &&
+    !scoped.length &&
+    search.view !== 'shared' &&
+    search.view !== 'external' &&
+    search.view !== 'toolkits'
   // No toolkit yet: how to get some, in every view that would list them. Seeded servers (SEED_CONNECTORS) keep "All"
   // from ever being empty, so this can't wait for the empty card. In "Toolkits" it is the empty card.
   const noToolkits =
-    toolkits.data?.toolkits.length === 0 && search.view !== 'yours' && search.view !== 'shared'
+    toolkits.data?.toolkits.length === 0 &&
+    search.view !== 'yours' &&
+    search.view !== 'shared' &&
+    search.view !== 'external'
 
   const actions = (
     <>
@@ -109,9 +118,9 @@ export function CatalogPage({
   )
   const dialogs =
     dialog === 'register' ? (
-      <RegisterDialog onClose={() => setDialog(null)} />
+      <RegisterDialog onClose={() => setDialog(undefined)} />
     ) : dialog === 'upload' ? (
-      <UploadDialog onClose={() => setDialog(null)} />
+      <UploadDialog onClose={() => setDialog(undefined)} />
     ) : null
   // Extra space below: the header stands apart from the toolbar it introduces.
   const header = (
@@ -209,7 +218,6 @@ export function CatalogPage({
           }
         />
       ) : null}
-      {noToolkits ? <ToolkitSetup admin={admin} /> : null}
       {!scoped.length ? (
         noToolkits && search.view === 'toolkits' ? null : (
           <ScopeEmpty view={search.view} actions={scopeEmpty ? actions : null} />
@@ -251,6 +259,7 @@ export function CatalogPage({
           {copy.allConnectedDesc}
         </EmptyState>
       )}
+      {noToolkits ? <ToolkitSetup admin={admin} /> : null}
       {dialogs}
     </div>
   )
@@ -327,10 +336,6 @@ const ServiceCard = memo(function ServiceCard({
           {title}
           <span className="truncate font-mono text-xs text-muted-foreground">{s.name}</span>
         </div>
-        {s.status && s.status !== 'active' ? <ServerStatusBadge status={s.status} /> : null}
-        {canConnect(s) ? (
-          <ConnectControl target={s} openPopup={openPopup} className="relative z-10" />
-        ) : null}
       </div>
       {building ? (
         <div className="text-sm">
@@ -360,13 +365,30 @@ const ServiceCard = memo(function ServiceCard({
           </Badge>
         ) : null}
         <Badge variant="outline" className="font-normal">
-          {s.kind === 'toolkit' ? copy.toolkit : s.shared ? copy.sharedBy(s.owner) : copy.yours}
+          {s.kind === 'toolkit'
+            ? copy.toolkit
+            : s.builtin
+              ? copy.external
+              : s.shared
+                ? copy.sharedBy(s.owner)
+                : copy.yours}
         </Badge>
-        {s.kind === 'server' && s.shared ? (
+        {s.kind === 'server' && (s.shared || s.builtin) ? (
           <Badge variant={s.official ? 'success' : 'muted'} className="font-normal">
             {s.official ? copy.official : copy.community}
           </Badge>
         ) : null}
+        {s.privateNetwork ? (
+          <Badge variant="outline" className="font-normal" title={copy.privateNetworkHint}>
+            {copy.privateNetwork}
+          </Badge>
+        ) : null}
+        <div className="ml-auto flex items-center gap-1.5">
+          {s.status && s.status !== 'active' ? <ServerStatusBadge status={s.status} /> : null}
+          {canConnect(s) ? (
+            <ConnectControl target={s} openPopup={openPopup} className="relative z-10" />
+          ) : null}
+        </div>
       </div>
     </Card>
   )

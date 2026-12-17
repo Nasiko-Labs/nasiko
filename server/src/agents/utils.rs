@@ -20,7 +20,7 @@ pub(crate) fn declined_message(error: &RuntimeError) -> Option<String> {
 const ANSWER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Where an agent at `agent_url` serves its card: the current well-known name, then the older one.
-pub(crate) fn agent_card_urls(agent_url: &str) -> [String; 2] {
+fn agent_card_urls(agent_url: &str) -> [String; 2] {
     let base = agent_url.trim_end_matches('/');
     [
         format!("{base}/.well-known/agent-card.json"),
@@ -197,35 +197,7 @@ async fn embed_updated_agent(
     };
 
     let result = match (saved_key, backend) {
-        // The owner's own key, behind the same embedding fallback as platform calls.
-        (Some(key), Some(backend)) => {
-            let direct_model: String =
-                nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
-            let direct: nasiko_orchestrator::llm_backend::SharedLlmBackend = std::sync::Arc::new(
-                nasiko_orchestrator::direct_backend::DirectOpenAiBackend::new(
-                    reqwest::Client::new(),
-                    key,
-                    base_url,
-                ),
-            );
-            let routed = nasiko_orchestrator::vector_store::RoutedEmbedder {
-                backend: backend.wrap_embeddings(direct),
-                call: nasiko_orchestrator::llm_backend::LlmCallContext {
-                    user_id: owner_id,
-                    component: nasiko_orchestrator::llm_backend::PlatformComponent::AgentEmbedding
-                        .to_string(),
-                    session_id: None,
-                },
-            };
-            nasiko_orchestrator::vector_store::embed_and_store_agent_routed(
-                db,
-                &agent,
-                &routed,
-                &direct_model,
-            )
-            .await
-        }
-        (Some(key), None) => {
+        (Some(key), _) => {
             let direct_model: String =
                 nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
             nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &direct_model)
@@ -335,8 +307,7 @@ pub(crate) async fn ensure_deployment_tracked(
 /// How long a card fetch waits for a freshly deployed agent to become reachable. A bulk
 /// deploy queues an agent's pod behind thousands of others on Kubernetes: at 15,000 agents
 /// the last pods started over an hour after their deploy was accepted.
-pub(crate) const CARD_ROUTABLE_WAIT: std::time::Duration =
-    std::time::Duration::from_secs(2 * 60 * 60);
+const CARD_ROUTABLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
 
 /// Retry wrapper around [`fetch_and_apply_agent_card`] for freshly deployed
 /// containers that need a few seconds to become healthy. With no `agent_url` (an agent

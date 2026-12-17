@@ -39,16 +39,20 @@ export const connectorDtoSchema = z.looseObject({
   updated_at: nullableString,
   oauth_scopes: nullableString,
   oauth_send_resource: z.boolean().nullable().optional(),
+  /** Its URL is on an allowed private network (`MCP_PRIVATE_NETWORKS`): only an admin can add or change it. */
+  private_network: z.boolean().optional(),
 })
 export type ConnectorDto = z.infer<typeof connectorDtoSchema>
 
 /**
- * The list and detail views add `is_owner`, `version`, `tool_count`, `is_connected`, `owner_username` and `official`
- * (a superuser owns it: the platform's own; anything else is community-made).
+ * The list and detail views add `is_owner`, `version`, `tool_count`, `is_connected`, `owner_username`, `official`
+ * (a superuser owns it: the platform's own; anything else is community-made) and `builtin` (the platform's copy of
+ * one of its built-in vendor servers, `oss/mcp-gateway/src/builtin_catalog.rs`).
  */
 const connectorSchema = connectorDtoSchema.extend({
   is_owner: z.boolean(),
   official: z.boolean().optional(),
+  builtin: z.boolean().optional(),
   version: nullableString,
   tool_count: z.number(),
   is_connected: z.boolean(),
@@ -113,6 +117,8 @@ export const probeSchema = z.looseObject({
   hint: nullableString,
   supports_dcr: z.boolean().optional(),
   public_client: z.boolean().nullable().optional(),
+  /** The URL is on an allowed private network; a non-admin's probe of one is refused like any disallowed address. */
+  private_network: z.boolean().optional(),
 })
 export type Probe = z.infer<typeof probeSchema>
 

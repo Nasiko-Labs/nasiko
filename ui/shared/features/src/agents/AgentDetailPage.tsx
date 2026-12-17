@@ -29,7 +29,7 @@ import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
 import { PrevNext } from '@nasiko/ui/composites/prev-next'
 import { ErrorState, StateCard } from '@nasiko/features/observability/StateCard'
-import { meQuery } from '@nasiko/data-access/auth'
+import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
 import { ApiError } from '@nasiko/data-access/client'
 import { useSiblings } from '@nasiko/app-core/siblings'
 import {
@@ -224,7 +224,7 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
       status: status.display,
     })
   }, [agent, me, status.display])
-  const users = useUsers(!!me?.is_superuser)
+  const users = useUsers(canManageUsers(me))
   const grants = useGrants(id, !!agent?.canManage && !agent.isHarness)
   const errors = useErrorLogs(id, !!agent && !agent.isHarness)
   const [tailOpen, setTailOpen] = useState(false)
