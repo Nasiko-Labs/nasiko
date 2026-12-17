@@ -60,6 +60,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         delegation_audience: "nasiko-cp-test".to_string(),
         delegation_enabled: true,
         database_url,
+        database_migration_policy: nasiko_config::MigrationPolicy::Compatible,
         redis_url: redis_url(),
         agent_runtime: "simulated".into(),
         observability_enabled: false,

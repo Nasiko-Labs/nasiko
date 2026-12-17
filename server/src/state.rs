@@ -323,15 +323,18 @@ impl AppState {
 
     /// Runs under [`MIGRATIONS_LOCK`], so replicas starting together migrate one at a time.
     pub async fn run_migrations(db: &PgPool) {
+        Self::run_migrations_with_policy(db, nasiko_config::MigrationPolicy::Compatible).await;
+    }
+
+    /// Strict mode refuses a database containing migrations this binary does not know.
+    pub async fn run_migrations_with_policy(db: &PgPool, policy: nasiko_config::MigrationPolicy) {
         let held = nasiko_leader::lock(db, MIGRATIONS_LOCK, MIGRATIONS_LOCK_POLL)
             .await
             .expect("could not take the migrations lock");
         ensure_pg_extensions(db).await;
-        sqlx::migrate!("../migrations")
-            .set_ignore_missing(true)
-            .run(db)
+        crate::migration_policy::run(db, sqlx::migrate!("../migrations"), policy)
             .await
-            .expect("database migration failed");
+            .expect("database migration failed; startup refused");
         // Offline pricing baseline: gap-filling upsert, so operator-set prices
         // and pricing-sync history always win. Code (not a migration) so price
         // updates ship with the binary.

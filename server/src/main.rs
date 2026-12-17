@@ -114,6 +114,10 @@ async fn main() {
             config.storage_provider
         );
     }
+    // Reject incompatible schemas before constructing workload providers.
+    nasiko_server::state::AppState::run_migrations_with_policy(&db, config.database_migration_policy)
+        .await;
+
     let oci_storage: Arc<dyn nasiko_runtime::BlobStore> =
         Arc::new(nasiko_oci::storage::S3Storage::from_env(config.oci_storage_bucket.clone()).await);
 
@@ -139,7 +143,6 @@ async fn main() {
         nasiko_server::sandbox_wiring::connect_docker_sandbox(&config, Some(image_source)).await;
     let sandbox = nasiko_server::sandbox_wiring::build_sandbox_provider(&config, docker_sandbox);
 
-    nasiko_server::state::AppState::run_migrations(&db).await;
     let agent_scaling = Arc::new(nasiko_server::agent_scaling::SingleReplica::new(
         runtime.clone(),
         db.clone(),

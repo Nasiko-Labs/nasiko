@@ -4,10 +4,12 @@ use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
 mod evals;
+mod migration_policy;
 pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
 pub use evals::EvalsConfig;
+pub use migration_policy::MigrationPolicy;
 pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
@@ -114,6 +116,7 @@ pub struct Config {
     /// delegated tokens die within `DELEGATION_MAX_TTL_SECS` anyway.
     pub delegation_enabled: bool,
     pub database_url: String,
+    pub database_migration_policy: MigrationPolicy,
     pub redis_url: String,
     pub agent_runtime: String,
     pub k8s_namespace: String,
@@ -887,6 +890,9 @@ impl Config {
                 .map(|v| !matches!(v.trim(), "0" | "false" | "no" | "off"))
                 .unwrap_or(true),
             database_url: required_env("DATABASE_URL")?,
+            database_migration_policy: MigrationPolicy::from_env(std::env::var(
+                "DATABASE_MIGRATION_POLICY",
+            ))?,
             redis_url: required_env("REDIS_URL")?,
             agent_runtime: env_or("AGENT_RUNTIME", "local"),
             k8s_namespace: env_or("K8S_NAMESPACE", "nasiko-agents"),

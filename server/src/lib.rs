@@ -81,6 +81,7 @@ pub use nasiko_spa as spa;
 pub mod account_notices;
 pub mod spend_gate;
 pub mod state;
+pub mod migration_policy;
 pub mod telemetry;
 pub mod titling;
 pub mod transcribe;

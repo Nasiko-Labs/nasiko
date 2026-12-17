@@ -1028,6 +1028,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         delegation_audience: "nasiko-cp-test".to_string(),
         delegation_enabled: true,
         database_url: db_url,
+        database_migration_policy: nasiko_config::MigrationPolicy::Compatible,
         redis_url,
         agent_runtime: "local".into(),
         k8s_namespace: "nasiko-test".into(),
