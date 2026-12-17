@@ -49,6 +49,7 @@ use nasiko_embedder::{
     Breaker, EmbedFailure, EmbedFailureKind, EmbedRole, EmbeddingAssets, LocalModel, ProviderSpace,
     SearchEmbeddings, StoredEmbeddings, TwoStepSearchEmbeddings,
 };
+use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 /// Most users' keys whose breakers are kept between requests. When the map is full, keys whose
@@ -99,6 +100,9 @@ pub enum KeyOwner<'a> {
 pub struct EmbeddingFallback {
     assets: EmbeddingAssets,
     local_model: Arc<dyn LocalModel>,
+    /// Local-model runs at once, one per CPU: in an outage every search lands on the model, and
+    /// more runs than cores only queue on the blocking pool, crowding out its other work.
+    local_runs: Arc<Semaphore>,
     /// The platform provider's breakers. A user's own key has its own, kept in `key_breakers`, so
     /// one failing key never sends everyone else's calls to the local model.
     breakers: Breakers,
@@ -151,9 +155,11 @@ impl EmbeddingFallback {
         provider_timeout: Duration,
         breaker_open: Duration,
     ) -> Self {
+        let cpus = std::thread::available_parallelism().map_or(1, |cpus| cpus.get());
         Self {
             assets,
             local_model,
+            local_runs: Arc::new(Semaphore::new(cpus)),
             breakers: Breakers::new(breaker_open),
             key_breakers: Mutex::new(HashMap::new()),
             max_key_breakers: MAX_KEY_BREAKERS,
@@ -167,6 +173,13 @@ impl EmbeddingFallback {
     #[doc(hidden)]
     pub fn with_max_key_breakers(mut self, max: usize) -> Self {
         self.max_key_breakers = max;
+        self
+    }
+
+    /// Runs the local model at most `runs` at once, for tests of the cap.
+    #[doc(hidden)]
+    pub fn with_local_runs(mut self, runs: usize) -> Self {
+        self.local_runs = Arc::new(Semaphore::new(runs));
         self
     }
 
@@ -254,17 +267,26 @@ impl EmbeddingFallback {
     }
 
     /// The local model's vectors, run on a blocking thread: a text takes milliseconds of CPU.
+    /// Waits for a free slot (one per CPU), held until the run ends, even if the caller stops
+    /// waiting for it.
     pub async fn local_vectors(
         &self,
         texts: &[String],
         role: EmbedRole,
     ) -> Result<Vec<Vec<f32>>, String> {
+        let slot = Arc::clone(&self.local_runs)
+            .acquire_owned()
+            .await
+            .map_err(|error| format!("local embedding unavailable: {error}"))?;
         let model = Arc::clone(&self.local_model);
         let texts = texts.to_vec();
-        tokio::task::spawn_blocking(move || model.embed(&texts, role))
-            .await
-            .map_err(|error| format!("local embedding task failed: {error}"))?
-            .map_err(|error| error.to_string())
+        tokio::task::spawn_blocking(move || {
+            let _slot = slot;
+            model.embed(&texts, role)
+        })
+        .await
+        .map_err(|error| format!("local embedding task failed: {error}"))?
+        .map_err(|error| error.to_string())
     }
 
     /// The space for `identity`, or an error for one the assets don't cover.
@@ -502,4 +524,58 @@ fn each<E: std::fmt::Display>(
         .iter()
         .map(|vector| operation(vector).map_err(|error| error.to_string()))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use nasiko_embedder::LocalModelError;
+    use nasiko_embedder::testing::tiny_assets;
+
+    use super::*;
+
+    /// A local model that takes a while per call and records how many calls ran at once.
+    #[derive(Default)]
+    struct Slow {
+        running: AtomicUsize,
+        most_at_once: AtomicUsize,
+    }
+
+    impl LocalModel for Slow {
+        fn embed(&self, texts: &[String], _: EmbedRole) -> Result<Vec<Vec<f32>>, LocalModelError> {
+            let now = self.running.fetch_add(1, Ordering::SeqCst) + 1;
+            self.most_at_once.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(50));
+            self.running.fetch_sub(1, Ordering::SeqCst);
+            Ok(texts.iter().map(|_| vec![1.0]).collect())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_local_model_runs_at_most_its_slots_at_once() {
+        let model = Arc::new(Slow::default());
+        let fallback = Arc::new(
+            EmbeddingFallback::with_timings(
+                tiny_assets(),
+                Arc::clone(&model) as Arc<dyn LocalModel>,
+                Duration::from_secs(1),
+                Duration::from_secs(1),
+            )
+            .with_local_runs(2),
+        );
+        let mut calls = tokio::task::JoinSet::new();
+        for _ in 0..8 {
+            let fallback = Arc::clone(&fallback);
+            calls.spawn(async move {
+                fallback
+                    .local_vectors(&["a text".to_owned()], EmbedRole::Item)
+                    .await
+            });
+        }
+        while let Some(call) = calls.join_next().await {
+            assert_eq!(call.expect("joins").expect("embeds"), vec![vec![1.0]]);
+        }
+        assert_eq!(model.most_at_once.load(Ordering::SeqCst), 2);
+    }
 }
