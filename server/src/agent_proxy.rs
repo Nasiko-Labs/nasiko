@@ -129,7 +129,7 @@ pub async fn agent_proxy(
         .and_then(crate::telemetry::remote_context_from_traceparent)
     {
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        let _ = proxy_span.set_parent(cx);
+        proxy_span.set_parent(cx);
     }
     let flow_ctx = crate::telemetry::flow_context_from_span(&proxy_span)
         .or_else(|| {

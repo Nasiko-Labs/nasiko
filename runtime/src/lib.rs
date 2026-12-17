@@ -578,12 +578,6 @@ pub enum BlobStoreError {
     Backend(String),
 }
 
-/// Keys of objects the platform keeps for itself in the blob store (`private:<what>:<id>`), such
-/// as an upload's source kept until its owner decides what to do with it. They share the store's
-/// key space with registry blobs but are never blobs: the registry refuses to claim, mount or
-/// serve one, so no manifest can name it.
-pub const PRIVATE_KEY_PREFIX: &str = "private:";
-
 /// Content-addressed object storage for the platform's artifacts: OCI image
 /// blobs, uploaded source archives, chat file attachments.
 ///
@@ -591,10 +585,10 @@ pub const PRIVATE_KEY_PREFIX: &str = "private:";
 /// root and handed to `AppState` — exactly as [`ContainerRuntime`] is. This
 /// crate and `nasiko-oci` provide the S3-compatible one (RustFS/MinIO/AWS/any
 /// S3 API); an edition that offers more wires its own. Keys are digests, plus
-/// the OCI registry's staged upload chunks (`uploads:<upload>:<part>`) and the
-/// platform's own objects ([`PRIVATE_KEY_PREFIX`]); the store never interprets
-/// them beyond a shared prefix, so the same bucket layout is readable by either
-/// backend and a migration is a plain object copy.
+/// the OCI registry's staged upload chunks (`uploads:<upload>:<part>`); the
+/// store never interprets them beyond a shared prefix, so the same bucket
+/// layout is readable by either backend and a migration is a plain object
+/// copy.
 #[async_trait]
 pub trait BlobStore: Send + Sync {
     /// Stores `data` under `digest`, returning the stored size in bytes.

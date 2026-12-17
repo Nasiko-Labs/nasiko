@@ -105,11 +105,11 @@ async-trait = { workspace = true }
 rand = { workspace = true }
 
 # OpenTelemetry
-opentelemetry = { workspace = true }
-opentelemetry_sdk = { workspace = true, features = ["metrics"] }
-opentelemetry-otlp = { workspace = true, features = ["metrics"] }
-tracing-opentelemetry = { workspace = true }
-tonic = { workspace = true }
+opentelemetry = { version = "0.28", features = ["metrics"] }
+opentelemetry_sdk = { version = "0.28", features = ["rt-tokio", "metrics"] }
+opentelemetry-otlp = { version = "0.28", default-features = false, features = ["grpc-tonic", "metrics", "trace"] }
+tracing-opentelemetry = "0.29"
+tonic = "0.12"
 sentry = { workspace = true }
 
 [dev-dependencies]
@@ -138,8 +138,6 @@ nasiko-harness-shim = { workspace = true }
 p256 = { workspace = true }
 # mcp_private_networks runs its "private" MCP servers on loopback.
 nasiko-mcp-gateway = { workspace = true, features = ["test-support"] }
-# agent_request_metrics reads the server's instruments through the SDK's in-memory exporter.
-opentelemetry_sdk = { workspace = true, features = ["metrics", "testing"] }
 
 [[bench]]
 name = "control_plane"

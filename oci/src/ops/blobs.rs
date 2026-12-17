@@ -120,11 +120,8 @@ pub(crate) async fn claim_blob(
     digest: &str,
     absent_code: OciCode,
 ) -> Result<i64> {
-    // Staged upload chunks and the platform's own objects share the store's key
-    // space but are not blobs.
-    if digest.starts_with(UPLOAD_PART_PREFIX)
-        || digest.starts_with(nasiko_runtime::PRIVATE_KEY_PREFIX)
-    {
+    // Staged upload chunks share the store's key space but are not blobs.
+    if digest.starts_with(UPLOAD_PART_PREFIX) {
         return Err(OciError::Oci(
             absent_code,
             format!("blob {digest} is not present in the registry"),
