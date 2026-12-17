@@ -130,12 +130,16 @@ CREATE VIEW insights.flow_participants AS
       JOIN public.flows f ON f.flow_id = fp.flow_id
      WHERE insights.visible(f.user_id);
 
+-- chat_messages carries no user_id of its own; it is copied from the message's session
+-- at tiering (nasiko_event_store::chat_messages joins chat_sessions for it). Scope it
+-- through the session's row, as flow_participants is scoped through its flow.
 CREATE VIEW insights.chat_messages AS
-    SELECT id, session_id, user_id, role, has_file_parts, timestamp, input_tokens,
-           output_tokens, model, duration_ms, cost_usd, usage_estimated, trace_id,
-           cache_read_tokens, cache_creation_tokens
-      FROM public.chat_messages
-     WHERE insights.visible(user_id);
+    SELECT m.id, m.session_id, s.user_id, m.role, m.has_file_parts, m.timestamp,
+           m.input_tokens, m.output_tokens, m.model, m.duration_ms, m.cost_usd,
+           m.usage_estimated, m.trace_id, m.cache_read_tokens, m.cache_creation_tokens
+      FROM public.chat_messages m
+      JOIN public.chat_sessions s ON s.session_id = m.session_id
+     WHERE insights.visible(s.user_id);
 
 -- ── daily rollup ─────────────────────────────────────────────────────────────
 CREATE VIEW insights.token_savings_daily AS

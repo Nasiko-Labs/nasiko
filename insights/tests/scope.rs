@@ -50,6 +50,25 @@ async fn add_trace(db: &PgPool, trace_id: &str, user_id: Option<Uuid>) {
     .unwrap();
 }
 
+/// One chat message in a session owned by `user_id`. chat_messages has no user_id of its
+/// own, so this exercises the view's join to chat_sessions.
+async fn add_chat(db: &PgPool, session_id: &str, user_id: Uuid) {
+    sqlx::query(
+        "INSERT INTO chat_sessions (session_id, user_id, title) VALUES ($1, $2, 't') \
+         ON CONFLICT (session_id) DO NOTHING",
+    )
+    .bind(session_id)
+    .bind(user_id)
+    .execute(db)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO chat_messages (session_id, role, content) VALUES ($1, 'user', 'hi')")
+        .bind(session_id)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// Count rows of `relation` as `insights_ro` would, with the given scope GUCs set for the
 /// read transaction. Returns the SQL error (e.g. permission denied) when the read is refused.
 async fn count_as_ro(
@@ -150,6 +169,18 @@ async fn unscoped_session_sees_nothing() {
         .await
         .unwrap();
     assert_eq!(n, 0, "no scope set must fail closed");
+}
+
+#[tokio::test]
+async fn chat_messages_scopes_through_its_session() {
+    let db = fresh_db().await;
+    let (a, b) = seed(&db).await;
+    add_chat(&db, "sess-a", a).await;
+    add_chat(&db, "sess-b", b).await;
+    let n = count_as_ro(&db, "insights.chat_messages", &a.to_string(), false, false)
+        .await
+        .unwrap();
+    assert_eq!(n, 1, "member A sees only their own session's message");
 }
 
 #[tokio::test]
