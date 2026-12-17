@@ -60,6 +60,9 @@ pub struct EmbeddingAssets {
 impl EmbeddingAssets {
     /// Checks every file against `manifest_json` (size, sha256, shape, encoding), pairs each
     /// shrink matrix with the rotation fitted on it and the local model, and builds the spaces.
+    ///
+    /// Blocking, about a second of CPU (the model's sha256 and each space's lift): call it once
+    /// at startup, from a blocking thread in async code, never while serving a request.
     pub fn from_bytes<'a>(
         manifest_json: &str,
         files: impl IntoIterator<Item = (&'a str, &'static [u8])>,

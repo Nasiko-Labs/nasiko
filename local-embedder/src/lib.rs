@@ -6,9 +6,14 @@
 
 use std::sync::Arc;
 
-use nasiko_embedder::{EmbedRole, LocalModel, LocalModelError, LocalModelSettings};
+use nasiko_embedder::{EmbedRole, LocalModel, LocalModelError, LocalModelSettings, normalize};
 use tokenizers::{Encoding, Tokenizer, TruncationParams};
 use tract_onnx::prelude::*;
+
+/// Characters kept per token of the limit before a text is tokenized. Tokenizing costs time in
+/// the length of the whole text, though only `max_tokens` are kept, so a long text is cut first;
+/// no token is this long, so the cut never changes which tokens are kept.
+const MAX_CHARS_PER_TOKEN: usize = 16;
 
 /// An encoder input, matched by its name in the model.
 #[derive(Debug, Clone, Copy)]
@@ -88,11 +93,19 @@ impl TractLocalModel {
 
     /// The first token's output (CLS pooling), scaled to length 1.
     fn embed_one(&self, text: &str) -> Result<Vec<f32>, LocalModelError> {
+        let text = first_chars(text, self.settings.max_tokens * MAX_CHARS_PER_TOKEN);
         let encoding = self
             .tokenizer
             .encode(text, true)
             .map_err(failed("tokenize a text"))?;
         let length = encoding.get_ids().len();
+        // A text that tokenizes to nothing (a tokenizer that adds no [CLS]) has no first token to
+        // pool, and the engine panics on an empty sequence.
+        if length == 0 {
+            return Err(LocalModelError(
+                "the text has no tokens for the model to read".into(),
+            ));
+        }
         let tensors = self
             .inputs
             .iter()
@@ -122,7 +135,18 @@ impl TractLocalModel {
         let values = view
             .as_slice::<f32>()
             .map_err(failed("read the model's output"))?;
-        Ok(normalize(&values[..self.settings.dim]))
+        let first_token = values
+            .get(..self.settings.dim)
+            .ok_or_else(|| LocalModelError("the model returned no token".into()))?;
+        Ok(normalize(first_token.to_vec()))
+    }
+}
+
+/// `text` cut to its first `limit` characters, on a character boundary.
+fn first_chars(text: &str, limit: usize) -> &str {
+    match text.char_indices().nth(limit) {
+        Some((end, _)) => &text[..end],
+        None => text,
     }
 }
 
@@ -150,15 +174,6 @@ fn load_tokenizer(json: &[u8], max_tokens: usize) -> Result<Tokenizer, LocalMode
         .map_err(failed("set the token limit"))?;
     tokenizer.with_padding(None);
     Ok(tokenizer)
-}
-
-fn normalize(values: &[f32]) -> Vec<f32> {
-    let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
-    if norm > 0.0 {
-        values.iter().map(|v| v / norm).collect()
-    } else {
-        values.to_vec()
-    }
 }
 
 fn failed<E: std::fmt::Display>(step: &'static str) -> impl Fn(E) -> LocalModelError {
@@ -200,9 +215,10 @@ mod tests {
     }
 
     #[test]
-    fn normalize_scales_to_length_one_and_keeps_zero() {
-        let unit = normalize(&[3.0, 4.0]);
-        assert_eq!(unit, vec![0.6, 0.8]);
-        assert_eq!(normalize(&[0.0, 0.0]), vec![0.0, 0.0]);
+    fn a_long_text_is_cut_on_a_character_boundary() {
+        assert_eq!(first_chars("héllo", 2), "hé");
+        assert_eq!(first_chars("héllo", 5), "héllo");
+        assert_eq!(first_chars("héllo", 9), "héllo");
+        assert_eq!(first_chars("", 3), "");
     }
 }

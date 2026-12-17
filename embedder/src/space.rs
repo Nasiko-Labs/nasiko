@@ -156,6 +156,10 @@ impl ProviderSpace {
 
     /// `P⁺ · R · a`: a local vector at the stored width, to be saved under
     /// [`Self::lifted_identity`]. [`Self::shrink`] gives back [`Self::rotate`] of it.
+    ///
+    /// It is not a provider vector and is not of length 1, so it is only searched after
+    /// [`Self::shrink`]: a search at the provider's full width (the fallback switched off) must
+    /// leave out or re-embed every row stored under [`Self::lifted_identity`].
     pub fn lift(&self, local: &[f32]) -> Result<Vec<f32>, VectorLengthError> {
         check_length(local, self.dim())?;
         Ok(self.lift.apply(local))

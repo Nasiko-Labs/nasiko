@@ -21,7 +21,8 @@ const BREAKER_OPEN_SECS_RANGE: RangeInclusive<u64> = 1..=3600;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingFallbackConfig {
     /// Whether search shrinks to 384 numbers and falls back to the local model.
-    /// `EMBEDDING_FALLBACK`, default `true`; `false` keeps today's behaviour (the rollback switch).
+    /// `EMBEDDING_FALLBACK`, default `false` (today's behaviour), so an install takes it on only
+    /// when its operator sets `true`.
     pub enabled: bool,
     /// How long an embedding call waits for the provider before it falls back.
     /// `EMBEDDING_PROVIDER_TIMEOUT_SECS`, default 10, clamped to 1-120.
@@ -34,7 +35,7 @@ pub struct EmbeddingFallbackConfig {
 impl Default for EmbeddingFallbackConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             provider_timeout: Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS),
             breaker_open: Duration::from_secs(DEFAULT_BREAKER_OPEN_SECS),
         }
@@ -44,7 +45,7 @@ impl Default for EmbeddingFallbackConfig {
 impl EmbeddingFallbackConfig {
     pub fn from_env() -> Self {
         Self {
-            enabled: env_bool("EMBEDDING_FALLBACK", true),
+            enabled: env_bool("EMBEDDING_FALLBACK", false),
             provider_timeout: seconds_within(
                 env_parse(
                     "EMBEDDING_PROVIDER_TIMEOUT_SECS",
@@ -69,9 +70,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_are_on_ten_seconds_and_a_minute() {
+    fn defaults_are_off_ten_seconds_and_a_minute() {
         let config = EmbeddingFallbackConfig::default();
-        assert!(config.enabled);
+        assert!(!config.enabled);
         assert_eq!(config.provider_timeout, Duration::from_secs(10));
         assert_eq!(config.breaker_open, Duration::from_secs(60));
     }

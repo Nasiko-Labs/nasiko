@@ -43,7 +43,7 @@ pub(crate) fn dot(a: &[f32], b: &[f32]) -> f32 {
 }
 
 /// `x / ‖x‖`; a zero vector stays zero.
-pub(crate) fn normalize(mut x: Vec<f32>) -> Vec<f32> {
+pub fn normalize(mut x: Vec<f32>) -> Vec<f32> {
     let norm = dot(&x, &x).sqrt();
     if norm > 0.0 {
         x.iter_mut().for_each(|v| *v /= norm);
@@ -205,6 +205,12 @@ fn solve_columns(factor: &[f64], k: usize, r: &Matrix) -> Vec<f64> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn normalize_scales_to_length_one_and_keeps_zero() {
+        assert_eq!(normalize(vec![3.0, 4.0]), vec![0.6, 0.8]);
+        assert_eq!(normalize(vec![0.0, 0.0]), vec![0.0, 0.0]);
+    }
 
     /// Packs integer weights (`-7..=7`) with one scale per group of 32, in the exporter's layout.
     pub(crate) fn encode_int4(q: &[Vec<i8>], scale_bits: u16) -> Vec<u8> {

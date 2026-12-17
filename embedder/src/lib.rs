@@ -19,4 +19,5 @@ mod space;
 pub use assets::{AssetError, EmbeddingAssets};
 pub use breaker::Breaker;
 pub use local::{EmbedRole, LocalModel, LocalModelError, LocalModelSettings};
+pub use matrix::normalize;
 pub use space::{ProviderSpace, VectorLengthError};
