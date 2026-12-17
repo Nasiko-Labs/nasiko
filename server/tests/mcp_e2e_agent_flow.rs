@@ -67,13 +67,28 @@ async fn seed_agent(server: &common::TestServer, owner: Uuid, name: &str) -> Uui
     .unwrap()
 }
 
-fn allow_private_urls() {
-    // SAFETY: serialized by `#[serial]` — same convention as mcp_connectors.rs.
-    unsafe { std::env::set_var("MCP_ALLOW_PRIVATE_URLS", "true") };
+struct PrivateUrls(Option<std::ffi::OsString>);
+
+impl PrivateUrls {
+    fn allow() -> Self {
+        let previous = std::env::var_os("MCP_ALLOW_PRIVATE_URLS");
+        // SAFETY: this test is serialized, following mcp_connectors.rs.
+        unsafe { std::env::set_var("MCP_ALLOW_PRIVATE_URLS", "true") };
+        Self(previous)
+    }
 }
-fn disallow_private_urls() {
-    // SAFETY: serialized by `#[serial]`.
-    unsafe { std::env::remove_var("MCP_ALLOW_PRIVATE_URLS") };
+
+impl Drop for PrivateUrls {
+    fn drop(&mut self) {
+        // SAFETY: the serialized test's HTTP calls have completed. Restore the
+        // previous value on success or panic rather than leaking the bypass.
+        unsafe {
+            match self.0.take() {
+                Some(value) => std::env::set_var("MCP_ALLOW_PRIVATE_URLS", value),
+                None => std::env::remove_var("MCP_ALLOW_PRIVATE_URLS"),
+            }
+        }
+    }
 }
 
 /// Names of the two tools the stub backend advertises.
@@ -151,12 +166,18 @@ async fn start_stub_mcp_backend() -> (String, CallLog) {
 #[tokio::test]
 #[serial]
 async fn agent_calls_mcp_gateway_end_to_end_with_permission_enforcement() {
-    let server = common::TestServer::start().await;
+    // This test asserts the complete eager manifest. Search mode deliberately
+    // exposes discovery/meta-tools instead; its contract is exercised by
+    // mcp_system_connector::nasiko_call_tool_runs_a_found_system_tool_identically_to_the_direct_call.
+    let server = common::TestServer::start_with(|config| {
+        config.mcp_tool_search_mode = "none".into();
+    })
+    .await;
     let (owner_id, owner_uuid) = init_admin(&server).await;
     let agent_id = seed_agent(&server, owner_uuid, "e2e-mcp-agent").await;
 
     // ── Register the stub as a real connector, exactly the way an operator would ──
-    allow_private_urls();
+    let _private_urls = PrivateUrls::allow();
     let (backend_url, backend_calls) = start_stub_mcp_backend().await;
 
     let res = common::as_superuser(
@@ -172,7 +193,21 @@ async fn agent_calls_mcp_gateway_end_to_end_with_permission_enforcement() {
     let connector: Value = res.json().await.unwrap();
     let connector_id =
         Uuid::parse_str(connector["data"]["connector_id"].as_str().unwrap()).unwrap();
-    disallow_private_urls();
+
+    // Registration and per-tool rules do not enable a connector on an agent.
+    // Exercise the same explicit owner operation used by the product.
+    let res = common::as_superuser(
+        server.client.put(server.url(&format!(
+            "/api/mcp/agents/{agent_id}/connectors/{connector_id}"
+        ))),
+        &owner_id,
+        "admin",
+    )
+    .json(&json!({"enabled": true}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(res.status(), 200, "owner must enable the agent connector");
 
     // ── Grant the agent an explicit permission: block one tool, leave the other on default-allow ──
     let res = common::as_superuser(
