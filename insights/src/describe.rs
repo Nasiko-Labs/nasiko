@@ -158,8 +158,10 @@ fn lance_query_text() -> String {
         format!(
             "Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and \
              EXPLAIN) without running it.\n\
-             Limits: {} s timeout; at most {} rows scanned; at most {} rows returned, a longer \
-             result is cut and marked truncated; {} calls at once per workspace.\n{}",
+             Limits: {} s timeout with a bounded-memory engine that spills to disk, and a \
+             required time filter so scans stay pruned — keep scans under {} rows; at most {} \
+             rows returned, a longer result is cut and marked truncated; {} calls at once per \
+             workspace.\n{}",
             LIMITS.lance_timeout_ms / 1000,
             LIMITS.lance_max_scanned_rows,
             LIMITS.max_rows,

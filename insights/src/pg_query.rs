@@ -34,7 +34,7 @@ use std::ops::ControlFlow;
 use uuid::Uuid;
 
 use crate::limits::LIMITS;
-use crate::spec::PG_VIEWS;
+use crate::spec::{PG_VIEWS, PgView};
 
 /// The read-only role the migration creates; `run` drops to it for the query itself.
 pub const READONLY_ROLE: &str = "insights_ro";
@@ -489,7 +489,10 @@ pub async fn run(
     if truncated {
         rows.truncate(cap as usize);
     }
-    let columns = rows.first().map(row_columns).unwrap_or_default();
+    let columns = rows
+        .first()
+        .map(|r| row_columns(r, &guarded))
+        .unwrap_or_default();
     let json_rows = rows.iter().map(row_to_json).collect();
     Ok(PgQueryResult {
         rows: json_rows,
@@ -568,22 +571,38 @@ async fn explain(tx: &mut sqlx::PgConnection, sql: &str) -> Result<Plan, QueryEr
     })
 }
 
-fn row_columns(row: &PgRow) -> Vec<ColumnMeta> {
+fn row_columns(row: &PgRow, guarded: &Guarded) -> Vec<ColumnMeta> {
     row.columns()
         .iter()
         .map(|c| {
             let name = c.name().to_string();
             ColumnMeta {
                 ty: c.type_info().name().to_ascii_lowercase(),
-                unit: unit_for(&name),
+                unit: unit_for(&name, guarded),
                 name,
             }
         })
         .collect()
 }
 
-fn unit_for(name: &str) -> Option<String> {
-    (name.ends_with("_usd") || name.contains("cost")).then(|| "currency".to_string())
+/// A column's declared unit, matched by exact name against the views the query reads, so the
+/// result's units are the catalog's own (`usd`, `tokens`, `ms`, `bytes`, `count`) and match the
+/// Lance tool. An aliased or computed column (e.g. `sum(cost_usd) AS total`) has no declared unit.
+fn unit_for(name: &str, guarded: &Guarded) -> Option<String> {
+    let views: Vec<&PgView> = if guarded.views.is_empty() {
+        PG_VIEWS.iter().collect()
+    } else {
+        guarded
+            .views
+            .iter()
+            .filter_map(|v| PG_VIEWS.iter().find(|pv| pv.name == v.as_str()))
+            .collect()
+    };
+    views
+        .iter()
+        .find_map(|v| v.columns.iter().find(|c| c.doc.name == name))
+        .and_then(|c| c.doc.unit)
+        .map(|u| u.as_str().to_string())
 }
 
 fn row_to_json(row: &PgRow) -> Value {

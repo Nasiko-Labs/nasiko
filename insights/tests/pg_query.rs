@@ -99,14 +99,20 @@ async fn result_carries_typed_columns_and_a_source() {
     let (a, _b) = seed(&db).await;
     let result = pg_query::run(
         &db,
-        &query("SELECT agent_name, sum(cost_usd) AS cost FROM insights.trace_spend GROUP BY 1"),
+        &query("SELECT agent_name, sum(cost_usd) AS cost_usd FROM insights.trace_spend GROUP BY 1"),
         &Scope::member(a),
     )
     .await
     .unwrap();
-    assert_eq!(result.rows[0]["cost"].as_f64(), Some(3.0));
-    let cost_col = result.columns.iter().find(|c| c.name == "cost").unwrap();
-    assert_eq!(cost_col.unit.as_deref(), Some("currency"));
+    assert_eq!(result.rows[0]["cost_usd"].as_f64(), Some(3.0));
+    // The unit comes from the view's own column, matched by name — the catalog's `usd`, the same
+    // string the Lance tool returns (TECH-2026-050).
+    let cost_col = result
+        .columns
+        .iter()
+        .find(|c| c.name == "cost_usd")
+        .unwrap();
+    assert_eq!(cost_col.unit.as_deref(), Some("usd"));
     assert!(
         result.meta.source.contains("insights.trace_spend"),
         "{}",
