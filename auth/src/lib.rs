@@ -216,8 +216,8 @@ pub trait AuthService: Send + Sync + 'static {
     // authorized per-resource, not by role, and both surfaces already do it:
     // `/api/secrets` is scoped to `user_secrets.user_id` and encrypted under a
     // key derived from that id, and `/api/agents/{id}/secrets` goes through
-    // `acl::can_manage_agent` (owner or superuser — an invoke grant or a public
-    // flag must not confer secret-write). A role threshold would be strictly
+    // `acl::can_manage_agent` (an invoke grant or a public flag must not confer
+    // secret-write). A role threshold would be strictly
     // wider than either. One existed here for a while, called by nothing, which
     // is worse than absent: it reads as protection while protecting nothing.
 
@@ -229,6 +229,12 @@ pub trait AuthService: Send + Sync + 'static {
     /// non-superuser account.
     async fn can_manage_users(&self, identity: &Identity) -> bool {
         identity.is_superuser
+    }
+    /// May the identity manage every user's agents, MCP servers, model providers and
+    /// clusters as their owner would? Never reaches a harness agent, a superuser's
+    /// resource, a code change, or anything owner-only; callers enforce those.
+    async fn manages_all_resources(&self, identity: &Identity) -> bool {
+        self.can_manage_users(identity).await
     }
     /// May the identity manage the VM pool / scaling? (EE: ≥ admin)
     async fn can_manage_pool(&self, identity: &Identity) -> bool {
@@ -629,5 +635,28 @@ impl AuthService for SimpleJwtAuth {
 
     async fn can_access_agent(&self, _identity: &Identity, _agent_id: &str) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn identity(is_superuser: bool) -> Identity {
+        Identity {
+            user_id: "00000000-0000-0000-0000-000000000001".into(),
+            username: "u".into(),
+            is_superuser,
+        }
+    }
+
+    #[tokio::test]
+    async fn manages_all_resources_defaults_to_can_manage_users() {
+        let auth = SimpleJwtAuth {
+            secret: "test-secret".into(),
+            expiry_secs: 60,
+        };
+        assert!(auth.manages_all_resources(&identity(true)).await);
+        assert!(!auth.manages_all_resources(&identity(false)).await);
     }
 }

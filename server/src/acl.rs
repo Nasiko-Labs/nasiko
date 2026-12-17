@@ -56,14 +56,120 @@ pub async fn can_manage_agent(
     let Ok(user_id) = claims.user_uuid() else {
         return false;
     };
+    owns_live_agent(&state.db, agent_id, user_id).await
+}
+
+/// Whether the caller manages every user's resources: a superuser, or whoever
+/// `AuthService::manages_all_resources` admits (read live, never from the token).
+pub async fn manages_all(state: &crate::state::AppState, claims: &crate::auth::Claims) -> bool {
+    if claims.is_superuser {
+        return true;
+    }
+    let identity: nasiko_auth::Identity = claims.clone().into();
+    state.auth.manages_all_resources(&identity).await
+}
+
+/// SQL true for an agent a workspace manager may manage besides their own: live,
+/// not a harness agent, and not owned by a superuser.
+pub fn workspace_reach_sql(agent_ref: &str) -> String {
+    format!(
+        "({agent_ref}.deleted_at IS NULL AND {reach} AND NOT EXISTS \
+         (SELECT 1 FROM users su WHERE su.id = {agent_ref}.owner_id AND su.is_superuser))",
+        reach = nasiko_auth::sharing::grants_reach_sql(agent_ref),
+    )
+}
+
+/// Why the caller may manage an agent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManageReach {
+    Owner,
+    Superuser,
+    /// A workspace manager on someone else's agent ([`workspace_reach_sql`]).
+    Workspace,
+}
+
+/// How the caller reaches `agent_id` for management, or `None`. The owner check
+/// runs first, so an owner costs one query and no role read.
+pub async fn manage_reach(
+    state: &crate::state::AppState,
+    claims: &crate::auth::Claims,
+    agent_id: Uuid,
+) -> Option<ManageReach> {
+    if claims.is_superuser {
+        return Some(ManageReach::Superuser);
+    }
+    let user_id = claims.user_uuid().ok()?;
+    if owns_live_agent(&state.db, agent_id, user_id).await {
+        return Some(ManageReach::Owner);
+    }
+    if !manages_all(state, claims).await {
+        return None;
+    }
+    let in_reach = sqlx::query_scalar::<_, bool>(&format!(
+        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND {})",
+        workspace_reach_sql("agents"),
+    ))
+    .bind(agent_id)
+    .fetch_one(&state.db)
+    .await
+    .unwrap_or(false);
+    in_reach.then_some(ManageReach::Workspace)
+}
+
+/// Owner-or-superuser check for changing an agent's code: a new version, an
+/// image, a rollback or its URL. A workspace manager may redeploy the image an
+/// agent already runs, never another one.
+pub async fn can_change_agent_code(
+    state: &crate::state::AppState,
+    claims: &crate::auth::Claims,
+    agent_id: Uuid,
+) -> bool {
+    if claims.is_superuser {
+        return true;
+    }
+    let Ok(user_id) = claims.user_uuid() else {
+        return false;
+    };
+    owns_live_agent(&state.db, agent_id, user_id).await
+}
+
+async fn owns_live_agent(db: &PgPool, agent_id: Uuid, user_id: Uuid) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL)",
     )
     .bind(agent_id)
     .bind(user_id)
-    .fetch_one(&state.db)
+    .fetch_one(db)
     .await
     .unwrap_or(false)
+}
+
+/// Records a change the caller made to a resource they do not own (superusers
+/// included). Call it after the change succeeded; an owner's own change records nothing.
+pub async fn audit_change(
+    state: &crate::state::AppState,
+    claims: &crate::auth::Claims,
+    kind: crate::resource_audit::ResourceKind,
+    resource_id: Uuid,
+    owner_id: Option<Uuid>,
+    action: &'static str,
+) {
+    let Ok(actor) = claims.user_uuid() else {
+        return;
+    };
+    if owner_id == Some(actor) {
+        return;
+    }
+    state
+        .resource_audit
+        .changed(crate::resource_audit::ResourceChange {
+            actor,
+            kind,
+            resource_id,
+            owner_id,
+            action,
+        })
+        .await;
 }
 
 /// True if the caller can manage `connector_id`'s per-agent state on
@@ -439,5 +545,21 @@ impl AgentCallHandle for ResolvedCall {
 
     fn target(&self) -> Option<CallTarget> {
         Some(self.target.clone())
+    }
+}
+
+#[cfg(test)]
+mod reach_tests {
+    use super::workspace_reach_sql;
+
+    #[test]
+    fn workspace_reach_excludes_deleted_harness_and_superuser_owned_agents() {
+        let sql = workspace_reach_sql("a");
+        assert!(sql.contains("a.deleted_at IS NULL"), "{sql}");
+        assert!(sql.contains("a.workload_kind <> 'harness'"), "{sql}");
+        assert!(
+            sql.contains("su.id = a.owner_id AND su.is_superuser"),
+            "{sql}"
+        );
     }
 }

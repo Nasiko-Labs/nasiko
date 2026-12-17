@@ -84,6 +84,9 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
+    /// Where a change to a resource by someone other than its owner is recorded. OSS wires
+    /// `NoResourceAudit`; a distribution with an audit trail replaces it.
+    pub resource_audit: Arc<dyn crate::resource_audit::ResourceAudit>,
     /// Where a push to a person's paired phones is handed (`push/`). OSS wires `NoPush`, which
     /// sends nothing; a distribution with a relay to the app's publisher replaces it before the
     /// app is built, since `build_app_with_user_router` starts the sweeper with this sender.
@@ -638,6 +641,7 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
+            resource_audit: Arc::new(crate::resource_audit::NoResourceAudit),
             push_sender: Arc::new(crate::push::NoPush),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             content_guardrail,
