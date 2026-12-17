@@ -424,11 +424,9 @@ function Row({
               >
                 {copy.routingUnsupported}
               </span>
-            ) : harness ? (
-              <span className="sr-only">{copy.codingHarness}</span>
-            ) : isSessionAgent(agent) ? (
+            ) : harness || isSessionAgent(agent) ? (
               <span className="block truncate text-xs text-muted-foreground">
-                {copy.codingSessions}
+                {harness ? copy.codingHarness : copy.codingSessions}
               </span>
             ) : null}
           </div>
