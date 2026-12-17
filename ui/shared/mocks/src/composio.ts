@@ -103,17 +103,20 @@ function view() {
   }
 }
 
-export function composioHandlers(session: { loggedIn: () => boolean; superuser: () => boolean }) {
+export function composioHandlers(session: {
+  loggedIn: () => boolean
+  workspaceAdmin: () => boolean
+}) {
   const denied = () =>
     session.loggedIn()
-      ? new HttpResponse('requires superuser', { status: 403 })
+      ? new HttpResponse('requires a workspace admin', { status: 403 })
       : HttpResponse.json({ error: 'missing or invalid token' }, { status: 401 })
   return [
     http.get('/api/settings/mcp-catalog', () =>
-      session.loggedIn() && session.superuser() ? HttpResponse.json(state.builtin) : denied(),
+      session.loggedIn() && session.workspaceAdmin() ? HttpResponse.json(state.builtin) : denied(),
     ),
     http.put('/api/settings/mcp-catalog/:slug', async ({ params, request }) => {
-      if (!session.loggedIn() || !session.superuser()) return denied()
+      if (!session.loggedIn() || !session.workspaceAdmin()) return denied()
       const server = state.builtin.find((s) => s.slug === params.slug)
       if (!server)
         return HttpResponse.json(
@@ -125,10 +128,10 @@ export function composioHandlers(session: { loggedIn: () => boolean; superuser: 
       return HttpResponse.json(server)
     }),
     http.get('/api/settings/composio', () =>
-      session.loggedIn() && session.superuser() ? HttpResponse.json(view()) : denied(),
+      session.loggedIn() && session.workspaceAdmin() ? HttpResponse.json(view()) : denied(),
     ),
     http.put('/api/settings/composio', async ({ request }) => {
-      if (!session.loggedIn() || !session.superuser()) return denied()
+      if (!session.loggedIn() || !session.workspaceAdmin()) return denied()
       const body = (await request.json().catch(() => ({}))) as {
         api_key?: string
         clear_api_key?: boolean

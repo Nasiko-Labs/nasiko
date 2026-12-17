@@ -5,7 +5,7 @@ use crate::auth::Claims;
 use crate::embedding_change::{self, EmbeddingTarget};
 use crate::state::AppState;
 
-pub fn router() -> Router<AppState> {
+pub fn router(state: &AppState) -> Router<AppState> {
     // Write route requires admin role — the middleware is applied here so the
     // state is available when the router is merged into the app.
     let write_settings = Router::new().route("/settings", axum::routing::put(update_settings));
@@ -18,7 +18,7 @@ pub fn router() -> Router<AppState> {
             get(get_context_tiers).put(update_context_tiers),
         )
         .merge(crate::composio_settings::router())
-        .merge(crate::builtin_mcp::router())
+        .merge(crate::builtin_mcp::router(state))
         .merge(write_settings)
 }
 
@@ -298,7 +298,7 @@ mod tests {
 /// What each optimization tier is worth in this deployment.
 ///
 /// Read by every signed-in user — the Optimization page writes "Medium ≈ 1,000 tokens" from it —
-/// and written only by a superuser. The values are environment variables with a nullable `settings`
+/// and written only by a workspace admin. The values are environment variables with a nullable `settings`
 /// override on top: a NULL column means "this workspace has not chosen", so changing the
 /// environment still moves the number.
 ///
@@ -383,7 +383,7 @@ fn tier_problems(body: &ContextTiersUpdate) -> Option<String> {
     tag = "settings",
     responses((
         status = 200,
-        description = "Tier values (env defaults unless superuser-overridden): pacms_budget, context_k, compress_history, pool_size, mandatory_recent, compress_min_bytes, updated_at"
+        description = "Tier values (env defaults unless a workspace admin overrode them): pacms_budget, context_k, compress_history, pool_size, mandatory_recent, compress_min_bytes, updated_at"
     )),
     security(("bearer_auth" = []))
 )]
@@ -430,7 +430,7 @@ pub(crate) async fn get_context_tiers(
     responses(
         (status = 200, description = "Saved; the tier values after the write"),
         (status = 400, description = "A value breaks the rules: whole numbers >= 1, low <= medium <= high, pool_size >= mandatory_recent"),
-        (status = 403, description = "requires superuser"),
+        (status = 403, description = "requires a workspace admin"),
         (status = 409, description = "expected_updated_at does not match — reload"),
     ),
     security(("bearer_auth" = []))
@@ -440,8 +440,8 @@ pub(crate) async fn update_context_tiers(
     claims: Claims,
     Json(body): Json<ContextTiersUpdate>,
 ) -> impl IntoResponse {
-    if !claims.is_superuser {
-        return (StatusCode::FORBIDDEN, "requires superuser").into_response();
+    if !crate::auth::rbac::is_workspace_admin(&state, &claims).await {
+        return (StatusCode::FORBIDDEN, "requires a workspace admin").into_response();
     }
     if let Some(problem) = tier_problems(&body) {
         return (StatusCode::BAD_REQUEST, problem).into_response();

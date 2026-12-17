@@ -329,13 +329,13 @@ where
                 auth::rbac::require_deployer,
             ));
 
-    // Operator maintenance (tiering trigger): admin only.
+    // Operator maintenance (tiering trigger): workspace admins only.
     let admin_routes =
         Router::new()
             .nest("/admin", admin::admin_router())
             .layer(middleware::from_fn_with_state(
                 state.clone(),
-                auth::rbac::require_admin,
+                auth::rbac::require_workspace_admin,
             ));
 
     // Pool/scaling: read-only stub in OSS (EE's real scaling lives at
@@ -463,8 +463,8 @@ where
         .merge(maf::router(maf_run_limiter, maf_read_limiter))
         .merge(secrets::router())
         .merge(llm_configs::router())
-        .merge(settings::router())
-        .merge(llm_router::model_registry::router())
+        .merge(settings::router(&state))
+        .merge(llm_router::model_registry::router(&state))
         .merge(llm_router::providers::router())
         .merge(llm_router::custom_providers::router())
         .merge(capabilities::router())

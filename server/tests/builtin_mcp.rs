@@ -136,13 +136,14 @@ fn entry<'a>(servers: &'a [Value], slug: &str) -> &'a Value {
 
 #[tokio::test]
 #[serial]
-async fn only_a_superuser_can_read_or_change_it() {
+async fn only_a_workspace_admin_can_read_or_change_it() {
     let (server, admin) = start().await;
+    let member = new_member(&server, "m").await;
 
     let read = common::as_member(
         server.client.get(server.url("/api/settings/mcp-catalog")),
-        &admin,
-        "admin",
+        &member,
+        "m",
     )
     .send()
     .await
@@ -153,14 +154,25 @@ async fn only_a_superuser_can_read_or_change_it() {
         server
             .client
             .put(server.url("/api/settings/mcp-catalog/linear")),
-        &admin,
-        "admin",
+        &member,
+        "m",
     )
     .json(&json!({"enabled": false}))
     .send()
     .await
     .unwrap();
     assert_eq!(write.status(), 403);
+
+    // `role = 'admin'` without the superuser flag passes.
+    let read = common::as_member(
+        server.client.get(server.url("/api/settings/mcp-catalog")),
+        &admin,
+        "admin",
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(read.status(), 200);
 
     server.cleanup().await;
 }

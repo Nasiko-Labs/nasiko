@@ -180,7 +180,7 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
     ).toEqual(['Secrets'])
   })
 
-  it('opens General for an admin who is not the creator, without the superuser-only sections', async () => {
+  it('opens General for an admin who is not the creator, with every workspace section', async () => {
     configureMocks({ superuser: false, orgAdmin: true })
     renderApp('/settings')
     expect(await screen.findByRole('heading', { level: 1, name: 'General' }, T)).toBeInTheDocument()
@@ -188,7 +188,14 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
       within(await sectionNav())
         .getAllByRole('link')
         .map((l) => l.textContent),
-    ).toEqual(['General', 'Flow limits', 'Registry', 'Secrets'])
+    ).toEqual([
+      'General',
+      'Flow limits',
+      'Optimization tiers',
+      'Registry',
+      'MCP toolkits',
+      'Secrets',
+    ])
   })
 
   it('lets an admin save the registry', async () => {
@@ -200,16 +207,19 @@ describe('Settings: workspace sections (plans/feat-settings.md §1.1)', () => {
     expect(await screen.findByText(copy.saved, {}, T)).toBeInTheDocument()
   })
 
-  it('shows an admin General for a superuser-only section asked for by URL', async () => {
+  it('opens MCP toolkits for an admin who asks for it by URL', async () => {
     configureMocks({ superuser: false, orgAdmin: true })
     renderApp('/settings?section=mcp')
-    expect(await screen.findByRole('heading', { level: 1, name: 'General' }, T)).toBeInTheDocument()
+    expect(
+      await screen.findByRole('heading', { level: 1, name: 'MCP toolkits' }, T),
+    ).toBeInTheDocument()
   })
 
-  it('sends an admin from Optimization tiers to their own settings, as before', async () => {
+  it('opens Optimization tiers for an admin who is not the creator', async () => {
     configureMocks({ superuser: false, orgAdmin: true })
     const { router } = renderApp('/settings/optimization-tiers')
-    await waitFor(() => expect(router.state.location.pathname).toBe('/optimization'), T)
+    expect(await sectionNav()).toBeInTheDocument()
+    expect(router.state.location.pathname).toBe('/settings/optimization-tiers')
   })
 
   it('the account menu’s Settings opens Account settings: Appearance, Password and Keyboard shortcuts', async () => {
