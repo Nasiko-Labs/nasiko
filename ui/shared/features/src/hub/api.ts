@@ -581,7 +581,7 @@ export function useHubNeeds(
  */
 export function useLedgerHistory(sessionId: string) {
   const q = useChatHistory(sessionId)
-  // A message sent while a turn worked (`coding_agent.steered`) is that turn's: never a turn, nor its reply's credit.
+  // A message sent while a turn worked (`coding_agent.steered`) is that turn's: never a turn, and the reply is not its.
   const pages = historyPages(q.data).map((p) => ({
     ...p,
     data: p.data.filter(
