@@ -13,7 +13,9 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::super::openapi::McpEnvelope;
-use super::super::{ApiError, ApiResponse, AppJson, AppPath, AppQuery, parse_user};
+use super::super::{
+    ApiError, ApiResponse, AppJson, AppPath, AppQuery, parse_user, share_rights as rights,
+};
 use crate::auth::Claims;
 use crate::multipart_util::{StreamUploadError, stream_field_to_fresh_temp_file};
 use crate::state::AppState;
@@ -199,7 +201,8 @@ pub async fn build_status(
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
     Ok(ApiResponse::ok(
-        crate::mcp::build::get_build_status(&state.db, caller, claims.is_superuser, id).await?,
+        crate::mcp::build::get_build_status(&state.db, caller, rights(&state, &claims).await, id)
+            .await?,
         "build status retrieved successfully",
     ))
 }
@@ -226,8 +229,13 @@ pub async fn upload_status(
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
     Ok(ApiResponse::ok(
-        crate::mcp::build::get_upload_status(&state.db, caller, claims.is_superuser, &upload_id)
-            .await?,
+        crate::mcp::build::get_upload_status(
+            &state.db,
+            caller,
+            rights(&state, &claims).await,
+            &upload_id,
+        )
+        .await?,
         "upload status retrieved successfully",
     ))
 }
@@ -256,10 +264,12 @@ pub async fn stop(
         &state.db,
         &state.runtime,
         caller,
-        claims.is_superuser,
+        rights(&state, &claims).await,
         id,
     )
     .await?;
+    let owner = super::super::connector_owner(&state, id).await;
+    super::super::audit_connector_change(&state, &claims, id, owner, "mcp_connector.stop").await;
     Ok(ApiResponse::ok(
         serde_json::Value::Null,
         "Connector stopped successfully",
@@ -301,7 +311,7 @@ pub async fn build_logs(
         &state.db,
         &state.runtime,
         caller,
-        claims.is_superuser,
+        rights(&state, &claims).await,
         id,
         q.tail,
     )
@@ -402,45 +412,31 @@ pub async fn list_my_uploads(
     // build failure deleting the connector (`delete_mcp_connector_or_mark_failed`),
     // so a failed upload still shows up here with its real error instead of
     // silently disappearing — see 0101_mcp_upload_status.sql's doc comment.
-    let rows: Result<Vec<UploadedConnectorRow>, _> = if claims.is_superuser {
-        sqlx::query_as(
-            r#"SELECT us.upload_id,
-                   us.connector_id,
-                   us.connector_name,
-                   us.status,
-                   us.error_message,
-                   c.url,
-                   us.source,
-                   us.created_at,
-                   us.updated_at
-               FROM mcp_upload_status us
-               LEFT JOIN mcp_connectors c ON c.id = us.connector_id
-               ORDER BY us.created_at DESC
-               LIMIT 50"#,
-        )
-        .fetch_all(&state.db)
-        .await
-    } else {
-        sqlx::query_as(
-            r#"SELECT us.upload_id,
-                   us.connector_id,
-                   us.connector_name,
-                   us.status,
-                   us.error_message,
-                   c.url,
-                   us.source,
-                   us.created_at,
-                   us.updated_at
-               FROM mcp_upload_status us
-               LEFT JOIN mcp_connectors c ON c.id = us.connector_id
-               WHERE us.owner_id = $1
-               ORDER BY us.created_at DESC
-               LIMIT 50"#,
-        )
-        .bind(user_id)
-        .fetch_all(&state.db)
-        .await
-    };
+    let rights = rights(&state, &claims).await;
+    let rows: Result<Vec<UploadedConnectorRow>, _> = sqlx::query_as(
+        r#"SELECT us.upload_id,
+               us.connector_id,
+               us.connector_name,
+               us.status,
+               us.error_message,
+               c.url,
+               us.source,
+               us.created_at,
+               us.updated_at
+           FROM mcp_upload_status us
+           LEFT JOIN mcp_connectors c ON c.id = us.connector_id
+           WHERE us.owner_id = $1
+              OR $2
+              OR ($3 AND NOT EXISTS (
+                    SELECT 1 FROM users u WHERE u.id = us.owner_id AND u.is_superuser))
+           ORDER BY us.created_at DESC
+           LIMIT 50"#,
+    )
+    .bind(user_id)
+    .bind(rights.reaches_superuser_owned)
+    .bind(rights.bypass_ownership)
+    .fetch_all(&state.db)
+    .await;
 
     match rows {
         Ok(rows) => {

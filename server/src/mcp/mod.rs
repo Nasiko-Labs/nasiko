@@ -525,16 +525,49 @@ where
     }
 }
 
-/// A caller's connector rights: a superuser acts on anyone's connector; a workspace admin
-/// may also make their own public and edit it once it is.
-pub(crate) async fn share_rights(
+/// A caller's connector rights: a superuser acts on anyone's connector; a workspace manager
+/// on any not owned by a superuser, never changing its URL; a workspace admin may also make
+/// their own public and edit it once it is.
+pub async fn share_rights(
     state: &AppState,
     claims: &Claims,
 ) -> nasiko_mcp_gateway::connectors::ShareRights {
     nasiko_mcp_gateway::connectors::ShareRights {
-        bypass_ownership: claims.is_superuser,
+        bypass_ownership: crate::acl::manages_all(state, claims).await,
+        reaches_superuser_owned: claims.is_superuser,
+        may_change_url: claims.is_superuser,
         may_publish: crate::auth::rbac::is_workspace_admin(state, claims).await,
     }
+}
+
+/// Audits a change to a connector by someone other than its owner.
+pub async fn audit_connector_change(
+    state: &AppState,
+    claims: &Claims,
+    connector_id: uuid::Uuid,
+    owner_id: Option<uuid::Uuid>,
+    action: &'static str,
+) {
+    crate::acl::audit_change(
+        state,
+        claims,
+        crate::resource_audit::ResourceKind::McpConnector,
+        connector_id,
+        owner_id,
+        action,
+    )
+    .await;
+}
+
+/// The connector's owner, for an audit; `None` when it is gone or the read fails.
+pub async fn connector_owner(state: &AppState, connector_id: uuid::Uuid) -> Option<uuid::Uuid> {
+    sqlx::query_scalar::<_, Option<uuid::Uuid>>("SELECT owner_id FROM mcp_connectors WHERE id = $1")
+        .bind(connector_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
 }
 
 /// Require a workspace admin for platform-wide configuration (Composio connectors).
