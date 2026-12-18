@@ -226,6 +226,20 @@ pub trait LlmBackend: Send + Sync {
         })
     }
 
+    /// Earlier messages to compare with a question: items in the space of [`Self::search_identity`]
+    /// (as [`Self::embed_for_search`] makes them), embedded as a batch, so a slow batch on a healthy
+    /// provider is not taken for the provider being down for questions. Default:
+    /// [`Self::embed_for_search`] with [`EmbedRole::Item`].
+    async fn embed_history_for_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<SearchEmbeddings, String> {
+        self.embed_for_search(call, model, texts, EmbedRole::Item)
+            .await
+    }
+
     /// `texts` as vectors for a search in two steps, from one embedding call: a first pass that
     /// compares them with stored vectors as stored, then a re-rank of its results in the search
     /// space. Default: the provider's vectors for the first pass, and no re-rank.

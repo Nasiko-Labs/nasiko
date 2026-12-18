@@ -44,8 +44,9 @@ nasiko-react-agent.workspace = true
 nasiko-savings.workspace = true
 nasiko-compress.workspace = true
 nasiko-orchestrator.workspace = true
-# The embedding fallback's spaces and breaker (llm_router::fallback_backend).
+# `EmbedRole` (a question or an item), passed to the embedding fallback.
 nasiko-embedder.workspace = true
+# The embedding fallback (llm_router::fallback_backend): the provider or the local model.
 nasiko-embedding-fallback.workspace = true
 nasiko-types.workspace = true
 nasiko-utils.workspace = true
@@ -144,6 +145,8 @@ p256 = { workspace = true }
 nasiko-mcp-gateway = { workspace = true, features = ["test-support"] }
 # Small valid embedding assets for the fallback backend's tests.
 nasiko-embedder = { workspace = true, features = ["testing"] }
+# The key-breaker map's limit and size, for the fallback backend's tests.
+nasiko-embedding-fallback = { workspace = true, features = ["testing"] }
 
 [[bench]]
 name = "control_plane"

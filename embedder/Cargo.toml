@@ -9,6 +9,7 @@ serde_json = { workspace = true }
 sha2 = { workspace = true }
 hex = { workspace = true }
 thiserror = { workspace = true }
+tokio = { workspace = true }
 
 [features]
 # `nasiko_embedder::testing`: small valid assets for other crates' tests.
