@@ -46,7 +46,7 @@ pub fn router() -> Router<AppState> {
 
 /// All grant endpoints — reading who has access as well as adding/removing grants,
 /// toggling public visibility, and transferring ownership — are management
-/// operations over an agent's access-control list. Gate them on owner-or-superuser
+/// operations over an agent's access-control list. Gate them on manage reach
 /// (`can_manage_agent`), never on mere view access: otherwise a public agent's
 /// viewer or an invoke-grantee could enumerate or rewrite its grants, or transfer
 /// its ownership (RUN-9 / AUTH-1).
@@ -178,6 +178,7 @@ async fn make_public(
             .bind(agent_id)
             .execute(&state.db)
             .await;
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.grant.public").await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
@@ -213,6 +214,7 @@ async fn make_private(
             .bind(agent_id)
             .execute(&state.db)
             .await;
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.revoke.public").await;
             StatusCode::NO_CONTENT.into_response()
         }
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
@@ -296,7 +298,10 @@ async fn add_user_grant(
     .execute(&state.db)
     .await
     {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.grant.user").await;
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => {
             tracing::error!(%e, %agent_id, "add_user_grant db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -323,7 +328,10 @@ async fn remove_user_grant(
     .execute(&state.db)
     .await
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.revoke.user").await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => {
             tracing::error!(%e, %agent_id, %user_id, "remove_user_grant db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -404,7 +412,10 @@ async fn add_agent_grant(
     .execute(&state.db)
     .await
     {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, caller_id, "agent.grant.agent").await;
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => {
             tracing::error!(%e, %caller_id, "add_agent_grant db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -429,7 +440,10 @@ async fn remove_agent_grant(
         .execute(&state.db)
         .await
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, caller_id, "agent.revoke.agent").await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => {
             tracing::error!(%e, %caller_id, %target_id, "remove_agent_grant db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -469,16 +483,30 @@ async fn transfer_owner(
         return (StatusCode::NOT_FOUND, "new owner not found").into_response();
     }
 
-    match sqlx::query(
-        "UPDATE agents SET owner_id = $2, updated_at = now() WHERE id = $1 AND deleted_at IS NULL",
+    match sqlx::query_scalar::<_, Uuid>(
+        "UPDATE agents a SET owner_id = $2, updated_at = now() \
+           FROM (SELECT id, owner_id FROM agents WHERE id = $1 FOR UPDATE) prior \
+          WHERE a.id = prior.id AND a.deleted_at IS NULL \
+          RETURNING prior.owner_id",
     )
     .bind(agent_id)
     .bind(body.new_owner_id)
-    .execute(&state.db)
+    .fetch_optional(&state.db)
     .await
     {
-        Ok(r) if r.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(previous_owner)) => {
+            crate::acl::audit_change(
+                &state,
+                &claims,
+                crate::resource_audit::ResourceKind::Agent,
+                agent_id,
+                Some(previous_owner),
+                "agent.owner.transfer",
+            )
+            .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(%e, %agent_id, "transfer_owner db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

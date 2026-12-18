@@ -253,9 +253,6 @@ pub enum BuildJobPayload {
         github_url: Option<String>,
         source_key: Option<String>,
         version_tag: String,
-        /// Who asked for the build. Absent on jobs queued before it was recorded.
-        #[serde(default)]
-        requested_by: Option<Uuid>,
     },
     /// GitHub clone-and-deploy (POST /api/github/clone).
     Clone {
@@ -1093,7 +1090,7 @@ async fn record_uploaded_version(
 
 /// Bumps `base`'s patch number until it finds a version not already used —
 /// server-side mirror of the CLI's `suggest_unused_version`.
-pub(crate) async fn suggest_next_version(db: &sqlx::PgPool, agent_id: Uuid, base: &str) -> String {
+async fn suggest_next_version(db: &sqlx::PgPool, agent_id: Uuid, base: &str) -> String {
     let used: Vec<String> =
         sqlx::query_scalar("SELECT version FROM agent_versions WHERE agent_id = $1")
             .bind(agent_id)
@@ -1163,46 +1160,26 @@ pub async fn execute_upload_and_deploy(
 
         set_upload_status(db, &upload_id, &name, owner_id, "processing", None, None).await;
 
-        // Before the Dockerfile check below, so a source that fails it still gets a report.
-        let doctor = super::xray::check_source(
-            state,
-            super::xray::SourceCheck {
-                agent_id,
-                build_id,
-                actor_id: Some(owner_id),
-                way_in: super::xray::WayIn::Upload,
-                source_dir: &tmp_dir,
-                caller_env_names: job_env.keys().cloned().collect(),
-                ports: ports.clone(),
-            },
-        )
-        .await;
+        let dockerfile_path = tmp_dir.join("Dockerfile");
+        if !dockerfile_path.exists() {
+            return Err("no Dockerfile found in source zip".into());
+        }
 
-        // Doctor works on the folder while the image builds; the build never waits for it.
-        build_logs = doctor
-            .alongside(async {
-                let dockerfile_path = tmp_dir.join("Dockerfile");
-                if !dockerfile_path.exists() {
-                    return Err("no Dockerfile found in source zip".to_string());
-                }
-
-                // Build Docker image. tar_directory walks the whole source tree and
-                // builds the archive in memory — synchronous CPU + IO, so it goes on the
-                // blocking pool. With build_concurrency > 1 running it inline would block
-                // one runtime thread per in-flight build, on the same runtime serving the
-                // HTTP API.
-                let src = tmp_dir.clone();
-                let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
-                    .await
-                    .map_err(|e| format!("spawn_blocking tar: {e}"))?
-                    .map_err(|e| format!("tar source: {e}"))?;
-                Ok(runtime
-                    .build(&tar_bytes, &image_tag)
-                    .await
-                    .map_err(|e| format!("docker build: {e}"))?
-                    .logs)
-            })
-            .await?;
+        // Build Docker image. tar_directory walks the whole source tree and
+        // builds the archive in memory — synchronous CPU + IO, so it goes on the
+        // blocking pool. With build_concurrency > 1 running it inline would block
+        // one runtime thread per in-flight build, on the same runtime serving the
+        // HTTP API.
+        let src = tmp_dir.clone();
+        let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
+            .await
+            .map_err(|e| format!("spawn_blocking tar: {e}"))?
+            .map_err(|e| format!("tar source: {e}"))?;
+        build_logs = runtime
+            .build(&tar_bytes, &image_tag)
+            .await
+            .map_err(|e| format!("docker build: {e}"))?
+            .logs;
 
         set_upload_status(
             db,
@@ -1334,7 +1311,6 @@ pub async fn execute_upload_and_deploy(
                 agent_id,
                 agent_url.clone(),
             ));
-            super::xray::spawn_live_check(state, agent_id, build_id, agent_url.clone());
             // Record the deployment. k8s_deployment_name stores the ContainerId value
             // (agent UUID string) so that restart and crash guardian can reconstruct
             // the same ContainerId. The runtime derives the actual K8s/Docker name via
@@ -1589,48 +1565,28 @@ pub async fn execute_clone_and_deploy(
             new_tag
         };
 
-        // Before the Dockerfile check below, so a source that fails it still gets a report.
-        let doctor = super::xray::check_source(
-            state,
-            super::xray::SourceCheck {
-                agent_id,
-                build_id,
-                actor_id: Some(owner_id),
-                way_in: super::xray::WayIn::Clone,
-                source_dir: &tmp_dir,
-                caller_env_names: job_env.keys().cloned().collect(),
-                ports: ports.clone(),
-            },
-        )
-        .await;
+        let dockerfile_path = tmp_dir.join("Dockerfile");
+        if !dockerfile_path.exists() {
+            return Err("no Dockerfile found in cloned repository".into());
+        }
 
-        // Doctor works on the folder while the image builds; the build never waits for it.
-        build_logs = doctor
-            .alongside(async {
-                let dockerfile_path = tmp_dir.join("Dockerfile");
-                if !dockerfile_path.exists() {
-                    return Err("no Dockerfile found in cloned repository".to_string());
-                }
-
-                // Build Docker image. Prefixed so the failure handler below can tell
-                // a real build was attempted here — everything before this point is
-                // a pre-build rejection instead (see the `Err(e)` match below).
-                // tar_directory is synchronous CPU + IO over the whole source tree, so
-                // it goes on the blocking pool: with build_concurrency > 1, running it
-                // inline would block one runtime thread per in-flight build, on the
-                // same runtime serving the HTTP API.
-                let src = tmp_dir.clone();
-                let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
-                    .await
-                    .map_err(|e| format!("spawn_blocking tar: {e}"))?
-                    .map_err(|e| format!("tar source: {e}"))?;
-                Ok(runtime
-                    .build(&tar_bytes, &image_tag)
-                    .await
-                    .map_err(|e| format!("BUILD_FAILED:docker build: {e}"))?
-                    .logs)
-            })
-            .await?;
+        // Build Docker image. Prefixed so the failure handler below can tell
+        // a real build was attempted here — everything before this point is
+        // a pre-build rejection instead (see the `Err(e)` match below).
+        // tar_directory is synchronous CPU + IO over the whole source tree, so
+        // it goes on the blocking pool: with build_concurrency > 1, running it
+        // inline would block one runtime thread per in-flight build, on the
+        // same runtime serving the HTTP API.
+        let src = tmp_dir.clone();
+        let tar_bytes = tokio::task::spawn_blocking(move || build::tar_directory(&src))
+            .await
+            .map_err(|e| format!("spawn_blocking tar: {e}"))?
+            .map_err(|e| format!("tar source: {e}"))?;
+        build_logs = runtime
+            .build(&tar_bytes, &image_tag)
+            .await
+            .map_err(|e| format!("BUILD_FAILED:docker build: {e}"))?
+            .logs;
 
         set_upload_status(
             db,
@@ -1754,7 +1710,6 @@ pub async fn execute_clone_and_deploy(
                 agent_id,
                 agent_url.clone(),
             ));
-            super::xray::spawn_live_check(state, agent_id, build_id, agent_url.clone());
             let _ = sqlx::query(
                 "INSERT INTO agent_deployments (agent_id, build_id, owner_id, status, k8s_deployment_name) \
                  VALUES ($1, $2, $3, 'running', $4)",
@@ -1913,7 +1868,25 @@ pub async fn execute_github_clone_and_deploy(
     };
 
     // Load the owner's GitHub access token from the DB.
-    let token = github_token_of(&state.db, owner_id).await;
+    let token: Option<String> = {
+        use nasiko_secrets::SecretsCrypto;
+        let row: Option<(serde_json::Value,)> = sqlx::query_as(
+            "SELECT provider_metadata FROM user_identities \
+             WHERE user_id = $1 AND provider = 'github'",
+        )
+        .bind(owner_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten();
+
+        row.and_then(|(meta,)| {
+            meta.get("access_token")
+                .and_then(|t| t.as_str())
+                .map(|s| s.to_string())
+        })
+        .and_then(|encrypted| SecretsCrypto::for_user(owner_id).decrypt(&encrypted).ok())
+    };
 
     let token = match token {
         Some(t) => t,
@@ -1963,23 +1936,6 @@ pub async fn execute_github_clone_and_deploy(
         }
     };
 
-    // Where the files came from, before the check below runs: Doctor keeps a GitHub import's files
-    // for a choice, and its pull request starts at this commit.
-    if let Err(e) = sqlx::query(
-        "INSERT INTO agent_doctor_github_sources (build_id, repo, branch, base_sha) \
-         VALUES ($1, $2, $3, $4) ON CONFLICT (build_id) DO UPDATE \
-         SET repo = EXCLUDED.repo, branch = EXCLUDED.branch, base_sha = EXCLUDED.base_sha",
-    )
-    .bind(build_id)
-    .bind(&repo_full_name)
-    .bind(&branch)
-    .bind(&archive.commit_sha)
-    .execute(&state.db)
-    .await
-    {
-        tracing::warn!(%build_id, %e, "github_clone_and_deploy: could not record the cloned commit");
-    }
-
     // Persist the archive to disk so execute_clone_and_deploy can read it.
     let tar_dir = std::env::temp_dir().join(format!("nasiko-ghclone-src-{build_id}"));
     let tar_gz_path = tar_dir.join("source.tar.gz");
@@ -2028,27 +1984,6 @@ pub async fn execute_github_clone_and_deploy(
         prior_status,
     )
     .await;
-}
-
-/// The user's GitHub access token, decrypted; `None` when they have not connected GitHub (or it
-/// cannot be read).
-pub(crate) async fn github_token_of(db: &sqlx::PgPool, user_id: Uuid) -> Option<String> {
-    use nasiko_secrets::SecretsCrypto;
-    let row: Option<(serde_json::Value,)> = sqlx::query_as(
-        "SELECT provider_metadata FROM user_identities \
-         WHERE user_id = $1 AND provider = 'github'",
-    )
-    .bind(user_id)
-    .fetch_optional(db)
-    .await
-    .ok()
-    .flatten();
-    row.and_then(|(meta,)| {
-        meta.get("access_token")
-            .and_then(|t| t.as_str())
-            .map(|s| s.to_string())
-    })
-    .and_then(|encrypted| SecretsCrypto::for_user(user_id).decrypt(&encrypted).ok())
 }
 
 /// Drive the agent and build to a terminal failed state when the clone step
@@ -2109,7 +2044,7 @@ pub(crate) async fn deploy_status_sse(
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
     }
-    match build::routes::may_read_build(&state.db, &claims, build_id).await {
+    match build::routes::may_read_build(&state, &claims, build_id).await {
         Ok(true) => {}
         Ok(false) => return build::routes::build_not_found_stream(),
         Err(e) => return build::routes::build_check_failed(&e, build_id),
@@ -2266,6 +2201,15 @@ fn row_to_status_item(row: UploadStatusRow) -> UploadStatusItem {
     }
 }
 
+/// ` OR <reach>` on the upload's agent `a` for a workspace manager, else empty.
+async fn upload_reach_sql(state: &AppState, claims: &Claims) -> String {
+    if !claims.is_superuser && crate::acl::manages_all(state, claims).await {
+        format!(" OR {}", crate::acl::workspace_reach_sql("a"))
+    } else {
+        String::new()
+    }
+}
+
 // ─── GET /upload-status/{upload_id} ─────────────────────────────────────────
 
 /// Get the status of a single upload/build (by `upload_id`, i.e. the build id
@@ -2297,6 +2241,7 @@ pub(crate) async fn get_upload_status(
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
 
+    let reach = upload_reach_sql(&state, &claims).await;
     let result = if claims.is_superuser {
         sqlx::query_as::<_, UploadStatusRow>(&format!(
             "SELECT {UPLOAD_STATUS_COLUMNS}
@@ -2312,7 +2257,7 @@ pub(crate) async fn get_upload_status(
             "SELECT {UPLOAD_STATUS_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.upload_id = $1 AND us.owner_id = $2"
+             WHERE us.upload_id = $1 AND (us.owner_id = $2{reach})"
         ))
         .bind(&upload_id)
         .bind(user_id)
@@ -2382,6 +2327,7 @@ pub(crate) async fn list_upload_status(
     let limit = q.limit.clamp(1, 100);
     let offset = q.offset.max(0);
 
+    let reach = upload_reach_sql(&state, &claims).await;
     let rows = if claims.is_superuser {
         sqlx::query_as::<_, UploadStatusRow>(&format!(
             "SELECT {UPLOAD_LIST_COLUMNS}
@@ -2398,7 +2344,7 @@ pub(crate) async fn list_upload_status(
             "SELECT {UPLOAD_LIST_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.owner_id = $1 ORDER BY us.created_at DESC LIMIT $2 OFFSET $3"
+             WHERE (us.owner_id = $1{reach}) ORDER BY us.created_at DESC LIMIT $2 OFFSET $3"
         ))
         .bind(user_id)
         .bind(limit)

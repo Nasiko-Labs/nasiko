@@ -60,9 +60,9 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-/// Resolve the agent's owner, enforcing owner-only (superuser override) access for
-/// llm-config read/write and the mcp-token DELETE. `Err` is a ready-to-return response
-/// (404 unknown / 403 not owner).
+/// Resolve the agent's owner, admitting the owner or a caller who `may_manage` it, for
+/// llm-config read/write and the token revokes. `Err` is a ready-to-return response
+/// (404 unknown / 403 neither).
 ///
 /// A lookup failure is a 500, not a 404: a DB blip must not tell the caller
 /// "no such agent" when the real answer is "couldn't check".
@@ -70,7 +70,7 @@ async fn agent_owner_or_reject(
     db: &sqlx::PgPool,
     agent_id: Uuid,
     user_id: Uuid,
-    is_superuser: bool,
+    may_manage: bool,
 ) -> Result<Uuid, axum::response::Response> {
     let owner: Option<Uuid> =
         sqlx::query_scalar("SELECT owner_id FROM agents WHERE id = $1 AND deleted_at IS NULL")
@@ -87,16 +87,16 @@ async fn agent_owner_or_reject(
             })?;
     match owner {
         None => Err((StatusCode::NOT_FOUND, "agent not found").into_response()),
-        Some(o) if o != user_id && !is_superuser => {
+        Some(o) if o != user_id && !may_manage => {
             Err((StatusCode::FORBIDDEN, "not the agent owner").into_response())
         }
         Some(o) => Ok(o),
     }
 }
 
-/// Owner-only, no superuser override: rejects every non-owner outright,
-/// including a superuser, who [`agent_owner_or_reject`] alone would let
-/// through. Credential-issuing endpoints (LLM routing token, on-demand MCP
+/// Owner-only, no manager override: rejects every non-owner outright,
+/// including a superuser or workspace manager, whom [`agent_owner_or_reject`]
+/// would let through. Credential-issuing endpoints (LLM routing token, on-demand MCP
 /// gateway token) need this: a superuser can administer the agent but must
 /// not be able to mint a credential that impersonates it.
 async fn require_owner(
@@ -382,14 +382,23 @@ pub(crate) async fn revoke_mcp_token(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    if let Err(resp) =
-        agent_owner_or_reject(&state.db, agent_id, user_id, claims.is_superuser).await
+    if let Err(resp) = agent_owner_or_reject(
+        &state.db,
+        agent_id,
+        user_id,
+        crate::acl::can_manage_agent(&state, &claims, agent_id).await,
+    )
+    .await
     {
         return resp;
     }
 
     match nasiko_mcp_gateway::agent_tokens::revoke(&state.db, agent_id).await {
-        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Ok(()) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.mcp_token.revoke")
+                .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => {
             tracing::error!(%error, %agent_id, "failed to revoke MCP gateway token");
             (
@@ -428,8 +437,13 @@ pub(crate) async fn revoke_llm_tokens(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    if let Err(resp) =
-        agent_owner_or_reject(&state.db, agent_id, user_id, claims.is_superuser).await
+    if let Err(resp) = agent_owner_or_reject(
+        &state.db,
+        agent_id,
+        user_id,
+        crate::acl::can_manage_agent(&state, &claims, agent_id).await,
+    )
+    .await
     {
         return resp;
     }
@@ -442,7 +456,11 @@ pub(crate) async fn revoke_llm_tokens(
     .execute(&state.db)
     .await;
     match revoked {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.llm_token.revoke")
+                .await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(error) => {
             tracing::error!(%error, %agent_id, "failed to revoke LLM routing tokens");
             (
@@ -541,7 +559,13 @@ pub(crate) async fn get_llm_config(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let owner = match agent_owner_or_reject(&state.db, agent_id, user_id, claims.is_superuser).await
+    let owner = match agent_owner_or_reject(
+        &state.db,
+        agent_id,
+        user_id,
+        crate::acl::can_manage_agent(&state, &claims, agent_id).await,
+    )
+    .await
     {
         Ok(owner) => owner,
         Err(resp) => return resp,
@@ -667,7 +691,13 @@ async fn apply_llm_config_update(
         Err(e) => return e.into_response(),
     };
     // Owner-only mutation (superuser may override). Read access is NOT enough to change routing.
-    let owner = match agent_owner_or_reject(&state.db, agent_id, user_id, claims.is_superuser).await
+    let owner = match agent_owner_or_reject(
+        &state.db,
+        agent_id,
+        user_id,
+        crate::acl::can_manage_agent(state, &claims, agent_id).await,
+    )
+    .await
     {
         Ok(owner) => owner,
         Err(resp) => return resp,
@@ -776,6 +806,16 @@ async fn apply_llm_config_update(
             return db_error("set inbound_format", e);
         }
     }
+
+    crate::acl::audit_change(
+        state,
+        &claims,
+        crate::resource_audit::ResourceKind::Agent,
+        agent_id,
+        Some(owner),
+        "agent.llm_config.update",
+    )
+    .await;
 
     // Return the freshly resolved config so the caller sees the effect immediately.
     let row: Option<(Option<Uuid>, Option<String>)> =
@@ -1062,8 +1102,13 @@ pub(crate) async fn delete_llm_config(
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    if let Err(resp) =
-        agent_owner_or_reject(&state.db, agent_id, user_id, claims.is_superuser).await
+    if let Err(resp) = agent_owner_or_reject(
+        &state.db,
+        agent_id,
+        user_id,
+        crate::acl::can_manage_agent(&state, &claims, agent_id).await,
+    )
+    .await
     {
         return resp;
     }
@@ -1078,6 +1123,7 @@ pub(crate) async fn delete_llm_config(
         return db_error("delete", e);
     }
     state.agent_llm_config_changed(agent_id);
+    crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.llm_config.delete").await;
     ApiResponse::ok(json!(null), "Agent LLM config removed successfully").into_response()
 }
 

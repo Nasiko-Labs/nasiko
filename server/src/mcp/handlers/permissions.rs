@@ -162,15 +162,17 @@ pub async fn set_connector_access(
 ) -> Result<ApiResponse, ApiError> {
     ensure_can_manage_agent_connector(&state, &claims, agent_id, connector_id).await?;
     let user_id = parse_user(&claims)?;
+    let data = service::permissions::set_connector_access(
+        &state,
+        user_id,
+        agent_id,
+        connector_id,
+        body.enabled,
+    )
+    .await?;
+    crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.mcp.connector_access").await;
     Ok(ApiResponse::ok(
-        service::permissions::set_connector_access(
-            &state,
-            user_id,
-            agent_id,
-            connector_id,
-            body.enabled,
-        )
-        .await?,
+        data,
         "Connector access updated successfully",
     ))
 }
@@ -339,10 +341,9 @@ pub async fn bulk_update_tools(
             stance: r.stance,
         })
         .collect();
-    Ok(ApiResponse::ok(
-        service::permissions::bulk_update_tools(&state, user_id, agent_id, &rules).await?,
-        "Tool rules updated successfully",
-    ))
+    let data = service::permissions::bulk_update_tools(&state, user_id, agent_id, &rules).await?;
+    crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.mcp.tool_rules").await;
+    Ok(ApiResponse::ok(data, "Tool rules updated successfully"))
 }
 
 /// `DELETE /api/mcp/agents/{agent_id}/permissions` — reset to all-allowed.
@@ -365,6 +366,7 @@ pub async fn reset(
     let user_id = parse_user(&claims)?;
     tracing::info!(%agent_id, caller = %claims.sub, "resetting agent tool permissions");
     let deleted = service::permissions::reset(&state, user_id, agent_id).await?;
+    crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.mcp.reset").await;
     Ok(ApiResponse::ok(
         json!({ "rows_deleted": deleted }),
         "Agent permissions reset successfully",

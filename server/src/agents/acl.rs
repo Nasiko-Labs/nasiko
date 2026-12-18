@@ -96,7 +96,10 @@ async fn add_agent_acl(
     .execute(&state.db)
     .await
     {
-        Ok(_) => StatusCode::CREATED.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.acl.add").await;
+            StatusCode::CREATED.into_response()
+        }
         Err(e) => {
             tracing::error!(%e, %agent_id, "add_agent_acl db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -121,7 +124,10 @@ async fn remove_agent_acl(
         .execute(&state.db)
         .await
     {
-        Ok(_) => StatusCode::NO_CONTENT.into_response(),
+        Ok(_) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.acl.remove").await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Err(e) => {
             tracing::error!(%e, %agent_id, %target_id, "remove_agent_acl db error");
             StatusCode::INTERNAL_SERVER_ERROR.into_response()

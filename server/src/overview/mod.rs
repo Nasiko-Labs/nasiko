@@ -210,6 +210,8 @@ pub(super) struct Scope {
     /// admin), the same rule the FinOps pages follow. Anyone else sees only their own calls.
     pub sees_everyone: bool,
     pub org_granted: Vec<String>,
+    /// The caller also sees the agents they may manage (`acl::manages_all`).
+    pub manages: bool,
     /// `None`: everyone.
     pub visible_people: Option<Vec<Uuid>>,
 }
@@ -243,6 +245,7 @@ impl Scope {
             superuser: claims.is_superuser,
             sees_everyone,
             org_granted: listing.org_granted,
+            manages: listing.manages,
             visible_people,
         })
     }

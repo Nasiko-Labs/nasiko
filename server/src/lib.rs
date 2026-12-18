@@ -202,7 +202,7 @@ where
     // `agents::router()` so a caller composing its own app can replace it
     // wholesale with a grants router at the same `/api/agents/{id}/…` paths;
     // mounting both would panic on route conflicts at startup. Handlers gate
-    // themselves on owner-or-superuser (`acl::can_manage_agent`), so the mount
+    // themselves on manage reach (`acl::can_manage_agent`), so the mount
     // needs only `require_auth`.
     let grant_routes = Router::new()
         .nest("/agents", agents::grants::router())

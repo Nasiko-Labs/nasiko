@@ -831,6 +831,7 @@ async fn deploy_agent(state: &AppState, claims: &Claims, args: Value) -> Result<
         .bind(agent_id)
         .execute(&state.db)
         .await;
+    crate::acl::audit_agent_change(state, claims, agent_id, "agent.deploy").await;
     Ok(json!({
         "agent_id": agent_id,
         "status": "running",
@@ -859,6 +860,7 @@ async fn scale_agent(
         .bind(new_status)
         .execute(&state.db)
         .await;
+    crate::acl::audit_agent_change(state, claims, agent_id, "agent.scale").await;
     Ok(json!({ "agent_id": agent_id, "status": new_status }))
 }
 

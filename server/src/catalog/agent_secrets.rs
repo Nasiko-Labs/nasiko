@@ -198,7 +198,10 @@ pub(crate) async fn set_secret(
     .await;
 
     match result {
-        Ok(r) if r.rows_affected() > 0 => StatusCode::CREATED.into_response(),
+        Ok(r) if r.rows_affected() > 0 => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.secret.set").await;
+            StatusCode::CREATED.into_response()
+        }
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(%e, %agent_id, "set_secret: db error");
@@ -243,7 +246,10 @@ pub(crate) async fn delete_secret(
     .await;
 
     match result {
-        Ok(r) if r.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(r) if r.rows_affected() > 0 => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.secret.delete").await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(_) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(%e, %agent_id, "delete_secret: db error");
@@ -283,8 +289,10 @@ pub(crate) async fn import_secrets(
     Path(agent_id): Path<Uuid>,
     Json(body): Json<ImportSecretsRequest>,
 ) -> impl IntoResponse {
-    if !can_manage_agent(&state, &claims, agent_id).await {
-        return StatusCode::FORBIDDEN.into_response();
+    // It copies the caller's own secrets, so a workspace manager may not use it on others' agents.
+    match crate::acl::manage_reach(&state, &claims, agent_id).await {
+        Some(crate::acl::ManageReach::Owner | crate::acl::ManageReach::Superuser) => {}
+        _ => return StatusCode::FORBIDDEN.into_response(),
     }
 
     let user_id = match claims.user_uuid() {
@@ -433,7 +441,7 @@ pub async fn import_user_secrets(
 }
 
 async fn can_manage_agent(state: &AppState, claims: &Claims, agent_id: Uuid) -> bool {
-    // Managing secrets is a mutation → owner-or-superuser only (NOT view-access:
+    // Managing secrets is a mutation → manage reach only (NOT view-access:
     // an invoke-grant or a public flag must not confer secret-write).
     crate::acl::can_manage_agent(state, claims, agent_id).await
 }

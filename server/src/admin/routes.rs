@@ -69,11 +69,10 @@ async fn deploy(
     // Start with env from request (inline -e flags)
     let mut env = req.env;
 
-    // Used both for secret resolution below (when this name maps to an existing
-    // catalog agent) and to namespace the `--writable` memory subpath (see
-    // DeploymentSpec::owner_id) — the caller is the closest thing to an "owner"
-    // an ad-hoc, possibly-unclaimed image deploy has.
-    let owner_id = match claims.user_uuid() {
+    // Used for secret resolution, the image namespace check and the `--writable`
+    // memory subpath (see DeploymentSpec::owner_id): the catalog agent's owner when
+    // this name maps to one, else the caller.
+    let mut owner_id = match claims.user_uuid() {
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
@@ -90,15 +89,34 @@ async fn deploy(
     // image under that agent's name and reading them back out. A name with no
     // catalog entry has no owner to check (first-deploy-wins, same reasoning as
     // the ad-hoc `restart` fallback below).
-    if let Some(agent_id) = resolved_agent_id
-        && !crate::acl::can_manage_agent(&state, &claims, agent_id).await
-    {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    if let Some(agent_id) = resolved_agent_id
-        && let Some(refusal) = refuse_harness_agent(&state, agent_id).await
-    {
-        return refusal;
+    // A workspace manager who is not the owner may only redeploy the image the agent runs.
+    let mut image_lock: Option<Option<String>> = None;
+    if let Some(agent_id) = resolved_agent_id {
+        let Some(reach) = crate::acl::manage_reach(&state, &claims, agent_id).await else {
+            return StatusCode::FORBIDDEN.into_response();
+        };
+        if let Some(refusal) = refuse_harness_agent(&state, agent_id).await {
+            return refusal;
+        }
+        match sqlx::query_as::<_, (Uuid, Option<String>)>(
+            "SELECT owner_id, image FROM agents WHERE id = $1",
+        )
+        .bind(agent_id)
+        .fetch_one(&state.db)
+        .await
+        {
+            Ok((agent_owner, image)) => {
+                owner_id = agent_owner;
+                if reach == crate::acl::ManageReach::Workspace {
+                    image_lock = Some(image);
+                }
+            }
+            Err(e) => {
+                tracing::error!(%e, %agent_id, "deploy: could not read the agent's owner");
+                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                    .into_response();
+            }
+        }
     }
 
     // Read before the deploy env is built, which may reset `state_mode` (see `AgentScaling::begin_deploy`).
@@ -217,25 +235,30 @@ async fn deploy(
     };
     let bounds = plan.bounds;
 
+    // Canonicalize (qualify) then validate - fixes R-123 unqualified-reference bypass
+    let image = match crate::agents::canonicalize_and_validate_image_ref(
+        &state.db,
+        &state.config.agent_image_registry,
+        &state.config.agent_image_registry_aliases,
+        &req.image,
+        owner_id,
+        claims.is_superuser,
+    )
+    .await
+    {
+        Ok(qualified) => qualified,
+        Err((code, msg)) => return (code, msg).into_response(),
+    };
+    if let Some(current) = &image_lock
+        && current.as_deref() != Some(image.as_str())
+    {
+        return crate::acl::code_change_not_allowed();
+    }
+
     let mut spec = DeploymentSpec {
         container_id,
         name: req.name.clone(),
-        image: {
-            // Canonicalize (qualify) then validate - fixes R-123 unqualified-reference bypass
-            match crate::agents::canonicalize_and_validate_image_ref(
-                &state.db,
-                &state.config.agent_image_registry,
-                &state.config.agent_image_registry_aliases,
-                &req.image,
-                owner_id,
-                claims.is_superuser,
-            )
-            .await
-            {
-                Ok(qualified) => qualified,
-                Err((code, msg)) => return (code, msg).into_response(),
-            }
-        },
+        image,
         ports,
         env_vars: env,
         min_replicas: bounds.min,
@@ -276,6 +299,9 @@ async fn deploy(
     };
     match outcome {
         Ok(status) => {
+            if let Some(agent_id) = resolved_agent_id {
+                crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.deploy").await;
+            }
             // Update the catalog URL + record deployment (fire-and-forget).
             if let Some(agent_id) = resolve_agent_id_by_name(&state, &req.name).await {
                 let db = state.db.clone();
@@ -286,7 +312,7 @@ async fn deploy(
                     crate::agents::resolve_agent_url(&state.runtime, &status, &spec.container_id)
                         .await;
                 let image = spec.image.clone();
-                let owner_id = claims.user_uuid().ok();
+                let deployed_by = claims.user_uuid().ok();
                 // Persist the effective writable config so it survives on the
                 // agents row. Without this, a deploy that turned an agent
                 // writable here would leave `writable=false` in the catalog, and
@@ -334,7 +360,10 @@ async fn deploy(
                     // synthesizes one so the crash-loop guardian (EE) still sees
                     // this deployment (docs/CRASH_GUARDIAN_REPORT.md §5.1/§5.3).
                     crate::agents::utils::ensure_deployment_tracked(
-                        &db, agent_id, owner_id, &image,
+                        &db,
+                        agent_id,
+                        deployed_by,
+                        &image,
                     )
                     .await;
                 });
@@ -399,12 +428,18 @@ async fn list(State(state): State<AppState>, claims: Claims) -> impl IntoRespons
         Ok(id) => id,
         Err(e) => return e.into_response(),
     };
-    let owned_ids: Vec<Uuid> =
-        sqlx::query_scalar("SELECT id FROM agents WHERE owner_id = $1 AND deleted_at IS NULL")
-            .bind(owner_id)
-            .fetch_all(&state.db)
-            .await
-            .unwrap_or_default();
+    let reach = if crate::acl::manages_all(&state, &claims).await {
+        format!(" OR {}", crate::acl::workspace_reach_sql("agents"))
+    } else {
+        String::new()
+    };
+    let owned_ids: Vec<Uuid> = sqlx::query_scalar(&format!(
+        "SELECT id FROM agents WHERE (owner_id = $1 AND deleted_at IS NULL){reach}"
+    ))
+    .bind(owner_id)
+    .fetch_all(&state.db)
+    .await
+    .unwrap_or_default();
 
     // Containers are UUID-keyed post-RUN-2b (see `agents::build_agent_spec`);
     // scope the list to the caller's own agents, matching the single-resource
@@ -473,6 +508,7 @@ async fn destroy(
     match state.runtime.destroy(&id).await {
         Ok(()) => {
             if let Some(agent_id) = resolve_agent_id_by_name(&state, &name).await {
+                crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.destroy").await;
                 let db = state.db.clone();
                 tokio::spawn(async move {
                     let _ = sqlx::query(
@@ -599,7 +635,10 @@ async fn stop(
         Err(resp) => return resp,
     };
     match stop_agent(&state, agent_id, &name).await {
-        Ok(()) => StatusCode::OK.into_response(),
+        Ok(()) => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.stop").await;
+            StatusCode::OK.into_response()
+        }
         Err(StopError::Busy) => busy_response(),
         Err(StopError::Runtime(e)) => {
             tracing::error!(%e, %name, "stop: runtime error");
@@ -631,6 +670,7 @@ async fn start(
         }
         // Still parked: no wake applies to it (a harness agent's); it is started below as before.
         if !is_parked(&state, agent_id).await {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.start").await;
             return StatusCode::OK.into_response();
         }
     }
@@ -672,6 +712,7 @@ async fn start(
     match state.runtime.scale(&id, 1).await {
         Ok(()) => {
             record_lifecycle_status(&state, &name, "running").await;
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.start").await;
             StatusCode::OK.into_response()
         }
         Err(e) => {
@@ -726,6 +767,7 @@ async fn restart(
                 subject: &agent_name,
             };
             crate::activity::record(&state.db, &claims, entry).await;
+            crate::acl::audit_agent_change(&state, &claims, id, "agent.restart").await;
         }
     }
     response
@@ -1129,6 +1171,7 @@ async fn scale(
                 "running"
             };
             record_lifecycle_status(&state, &name, status).await;
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.scale").await;
             StatusCode::OK.into_response()
         }
         Err(e) => {

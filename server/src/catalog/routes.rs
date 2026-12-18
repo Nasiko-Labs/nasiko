@@ -264,13 +264,27 @@ pub(crate) async fn register_coding_agent(
 /// Neither grant disjunct reaches a harness agent (`nasiko_auth::sharing`): a
 /// non-superuser sees one only as its owner, or when it is public (the platform's
 /// catalog rows).
-pub(crate) fn agent_access_predicate(user_bind: &str, org_bind: &str, table_ref: &str) -> String {
+///
+/// `manages` (the caller passes [`crate::acl::manages_all`]) adds every agent the caller may
+/// manage as a workspace manager ([`crate::acl::workspace_reach_sql`]).
+pub(crate) fn agent_access_predicate(
+    user_bind: &str,
+    org_bind: &str,
+    table_ref: &str,
+    manages: bool,
+) -> String {
     let grants_reach = nasiko_auth::sharing::grants_reach_sql(table_ref);
+    let managed = if manages {
+        format!("OR {}", crate::acl::workspace_reach_sql(table_ref))
+    } else {
+        String::new()
+    };
     format!(
         r#"({table_ref}.deleted_at IS NULL
            AND ({user_bind}::uuid IS NULL
              OR {table_ref}.owner_id = {user_bind}
              OR {table_ref}.is_public = TRUE
+             {managed}
              OR ({grants_reach} AND (
                  {table_ref}.id::text = ANY({org_bind})
                  OR EXISTS (
@@ -297,6 +311,7 @@ pub(crate) async fn listing_scope(
         return Ok(ListingScope {
             user: None,
             org_granted: Vec::new(),
+            manages: true,
         });
     }
     let user_id = match claims.user_uuid() {
@@ -307,12 +322,15 @@ pub(crate) async fn listing_scope(
     Ok(ListingScope {
         user: Some(user_id),
         org_granted: state.auth.org_granted_agent_ids(&identity).await,
+        manages: crate::acl::manages_all(state, claims).await,
     })
 }
 
 pub(crate) struct ListingScope {
     pub(crate) user: Option<Uuid>,
     pub(crate) org_granted: Vec<String>,
+    /// The caller also sees every agent they may manage ([`agent_access_predicate`]).
+    pub(crate) manages: bool,
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -373,7 +391,7 @@ pub(crate) async fn by_skill(
              )
            ORDER BY a.created_at DESC
            LIMIT $2 OFFSET $3"#,
-        access = agent_access_predicate("$4", "$5", "a")
+        access = agent_access_predicate("$4", "$5", "a", scope.manages)
     );
 
     let result = sqlx::query_as::<_, AgentSummary>(&sql)
@@ -647,7 +665,8 @@ pub(crate) async fn list(
         Err(e) => return e.into_response(),
     };
 
-    let scope = ListScope::of(&state, user_id, claims.is_superuser).await;
+    let manages = crate::acl::manages_all(&state, &claims).await;
+    let scope = ListScope::of(&state, user_id, claims.is_superuser, manages).await;
     let status = q.status.as_deref();
     let page = scope.page(&state, q.owner, status, q.limit, q.offset);
     let total = scope.count(&state, q.owner, status);
@@ -669,7 +688,7 @@ pub async fn list_agents(
     limit: i64,
     offset: i64,
 ) -> Result<Vec<Agent>, sqlx::Error> {
-    ListScope::of(state, user_id, is_superuser)
+    ListScope::of(state, user_id, is_superuser, false)
         .await
         .page(state, owner, status, limit, offset)
         .await
@@ -683,25 +702,28 @@ pub async fn count_agents(
     owner: Option<Uuid>,
     status: Option<&str>,
 ) -> Result<i64, sqlx::Error> {
-    ListScope::of(state, user_id, is_superuser)
+    ListScope::of(state, user_id, is_superuser, false)
         .await
         .count(state, owner, status)
         .await
 }
 
 /// Which agents a listing may show: every agent for a superuser, otherwise the caller's own, the
-/// public ones, and those granted to them (`agent_access_predicate`).
+/// public ones, those granted to them and, with `manages`, those they may manage
+/// (`agent_access_predicate`).
 struct ListScope {
     user: Option<Uuid>,
     org_granted: Vec<String>,
+    manages: bool,
 }
 
 impl ListScope {
-    async fn of(state: &AppState, user_id: Uuid, is_superuser: bool) -> Self {
+    async fn of(state: &AppState, user_id: Uuid, is_superuser: bool, manages: bool) -> Self {
         if is_superuser {
             return Self {
                 user: None,
                 org_granted: Vec::new(),
+                manages: true,
             };
         }
         let identity = nasiko_auth::Identity {
@@ -712,11 +734,12 @@ impl ListScope {
         Self {
             user: Some(user_id),
             org_granted: state.auth.org_granted_agent_ids(&identity).await,
+            manages,
         }
     }
 
     /// The listing's `FROM ... WHERE`: `$1` owner, `$2` status, `$3` caller, `$4` org grants.
-    fn filter() -> String {
+    fn filter(&self) -> String {
         format!(
             r#"FROM agents
                WHERE deleted_at IS NULL
@@ -724,7 +747,7 @@ impl ListScope {
                  AND ($1::uuid IS NULL OR owner_id = $1)
                  AND ({access})
                  AND ($2::text IS NULL OR status = $2)"#,
-            access = agent_access_predicate("$3", "$4", "agents")
+            access = agent_access_predicate("$3", "$4", "agents", self.manages)
         )
     }
 
@@ -738,7 +761,7 @@ impl ListScope {
     ) -> Result<Vec<Agent>, sqlx::Error> {
         let sql = format!(
             "SELECT * {} ORDER BY created_at DESC LIMIT $5 OFFSET $6",
-            Self::filter()
+            self.filter()
         );
         let mut agents = sqlx::query_as::<_, Agent>(&sql)
             .bind(owner)
@@ -759,7 +782,7 @@ impl ListScope {
         owner: Option<Uuid>,
         status: Option<&str>,
     ) -> Result<i64, sqlx::Error> {
-        let sql = format!("SELECT count(*) {}", Self::filter());
+        let sql = format!("SELECT count(*) {}", self.filter());
         sqlx::query_scalar(&sql)
             .bind(owner)
             .bind(status)
@@ -822,12 +845,16 @@ pub(crate) struct AgentDetailResponse {
     /// Owner's user UUID — lets the UI label the owner row in grant lists.
     #[serde(rename = "owner_id")]
     owner_id: Uuid,
-    /// True when the caller may manage this agent (owner or superuser) —
-    /// computed with the same predicate the mutating routes enforce
-    /// (`crate::acl::can_manage_agent`), so the UI can gate its management
-    /// tabs without guessing.
+    /// True when the caller may manage this agent (`crate::acl::can_manage_agent`,
+    /// the predicate the mutating routes enforce).
     #[serde(rename = "can_manage")]
     can_manage: bool,
+    /// True when the caller may change the agent's code (`crate::acl::can_change_agent_code`).
+    #[serde(rename = "can_change_code")]
+    can_change_code: bool,
+    /// True when the caller may call the agent (`crate::acl::can_access_agent`).
+    #[serde(rename = "can_invoke")]
+    can_invoke: bool,
     #[serde(rename = "is_coding_agent")]
     is_coding_agent: bool,
     #[serde(rename = "coding_agent_integration_id")]
@@ -972,11 +999,13 @@ pub(crate) async fn get_one(
         }
     };
 
-    if !crate::acl::can_access_agent(&state, &claims, agent.id).await {
+    let can_invoke = crate::acl::can_access_agent(&state, &claims, agent.id).await;
+    let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
+    if !can_invoke && !can_manage {
         return StatusCode::FORBIDDEN.into_response();
     }
-
-    let can_manage = crate::acl::can_manage_agent(&state, &claims, agent.id).await;
+    let can_change_code =
+        can_manage && crate::acl::can_change_agent_code(&state, &claims, agent.id).await;
     // Columns the shared `Agent` row does not carry, so every query mapping into it keeps working.
     let (coding_agent_integration_id, parking_policy, max_session_mode) =
         match sqlx::query_as::<_, (Option<String>, String, Option<String>)>(
@@ -1007,6 +1036,8 @@ pub(crate) async fn get_one(
         display_name: agent.display_name.clone(),
         owner_id: agent.owner_id,
         can_manage,
+        can_change_code,
+        can_invoke,
         is_coding_agent: coding_agent_integration_id.is_some(),
         coding_agent_integration_id,
         compress_enabled: agent.compress_enabled,
@@ -1267,9 +1298,13 @@ pub(crate) async fn update(
     Path(id): Path<Uuid>,
     Json(body): Json<UpdateAgent>,
 ) -> impl IntoResponse {
-    // Mutation → owner-or-superuser only (an invoke/public grant must not confer edit).
-    if !crate::acl::can_manage_agent(&state, &claims, id).await {
+    // Mutation → manage reach only (an invoke/public grant must not confer edit).
+    let Some(reach) = crate::acl::manage_reach(&state, &claims, id).await else {
         return StatusCode::FORBIDDEN.into_response();
+    };
+    let changes_code = body.image.is_some() || body.version.is_some() || body.url.is_some();
+    if changes_code && reach == crate::acl::ManageReach::Workspace {
+        return crate::acl::code_change_not_allowed();
     }
 
     // Validate workload_kind at the edge (clean 400 vs a DB CHECK violation).
@@ -1334,27 +1369,6 @@ pub(crate) async fn update(
         Ok(cap) => (cap.is_some(), cap.flatten()),
         Err(refusal) => return refusal,
     };
-
-    if body.hitl_enabled == Some(true) {
-        match crate::sessions::background::refuses_approvals_on(&state.db, id).await {
-            Ok(false) => {}
-            Ok(true) => {
-                return (
-                    StatusCode::CONFLICT,
-                    Json(serde_json::json!({
-                        "code": "background_running",
-                        "error": crate::sessions::background::TIGHTENING_REFUSED,
-                    })),
-                )
-                    .into_response();
-            }
-            Err(e) => {
-                tracing::error!(%e, %id, "update agent: background work lookup");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-                    .into_response();
-            }
-        }
-    }
 
     let mut tx = match state.db.begin().await {
         Ok(t) => t,
@@ -1518,6 +1532,15 @@ pub(crate) async fn update(
             if parking_policy.is_some() {
                 state.agent_scaling.parking_policy_changed(agent.id);
             }
+            crate::acl::audit_change(
+                &state,
+                &claims,
+                crate::resource_audit::ResourceKind::Agent,
+                agent.id,
+                Some(agent.owner_id),
+                "agent.update",
+            )
+            .await;
             Json(agent).into_response()
         }
         Err(e) => {
@@ -1593,11 +1616,11 @@ pub async fn delete_agent(
     // dropped both agents as indistinguishable).
     //
     // The status it had is kept so a harness agent's delete can be undone (below).
-    let (name, prior_status): (String, String) = match sqlx::query_as(
+    let (name, prior_status, owner_id): (String, String, Uuid) = match sqlx::query_as(
         "UPDATE agents a SET deleted_at = NOW(), status = 'stopped' \
          FROM (SELECT id, status FROM agents WHERE id = $1 AND deleted_at IS NULL FOR UPDATE) prior \
          WHERE a.id = prior.id \
-         RETURNING a.name, prior.status",
+         RETURNING a.name, prior.status, a.owner_id",
     )
     .bind(agent_id)
     .fetch_optional(&state.db)
@@ -1713,6 +1736,16 @@ pub async fn delete_agent(
     {
         tracing::error!(%e, %agent_id, "delete agent: mark deployments stopped");
     }
+
+    crate::acl::audit_change(
+        state,
+        &claims,
+        crate::resource_audit::ResourceKind::Agent,
+        agent_id,
+        Some(owner_id),
+        "agent.delete",
+    )
+    .await;
 
     // The row was already marked by the claiming UPDATE above, so reaching here
     // means this caller owns the delete — nothing left to decide.
@@ -1884,7 +1917,10 @@ pub(crate) async fn delete_version(
         .execute(&state.db)
         .await
     {
-        Ok(r) if r.rows_affected() > 0 => StatusCode::NO_CONTENT.into_response(),
+        Ok(r) if r.rows_affected() > 0 => {
+            crate::acl::audit_agent_change(&state, &claims, agent_id, "agent.version.delete").await;
+            StatusCode::NO_CONTENT.into_response()
+        }
         Ok(_) => (StatusCode::NOT_FOUND, "version not found").into_response(),
         Err(e) => {
             tracing::error!(%e, %agent_id, %version, "delete_version db error");
@@ -2064,7 +2100,7 @@ pub(crate) async fn search(
            WHERE _score > 0
            ORDER BY _score DESC, name ASC
            LIMIT $2"#,
-        access = agent_access_predicate("$3", "$4", "agents")
+        access = agent_access_predicate("$3", "$4", "agents", scope.manages)
     );
 
     let result = sqlx::query_as::<_, AgentSearchResult>(&sql)

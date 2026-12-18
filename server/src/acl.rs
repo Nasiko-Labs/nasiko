@@ -37,26 +37,22 @@ pub async fn can_access_agent(
         .await
 }
 
-/// Owner-or-superuser check for **mutating / destructive** operations (update,
-/// delete, rollback, secrets, invoke-ACL changes).
+/// Check for **mutating / destructive** operations (settings, delete, secrets,
+/// grants, invoke-ACL changes, lifecycle): the owner, a superuser, or a workspace
+/// manager on an agent in [`workspace_reach_sql`] (never a harness agent, a
+/// superuser's agent or a deleted one). A code change also needs
+/// [`can_change_agent_code`].
 ///
 /// Deliberately stricter than [`can_access_agent`]: neither a public agent nor an
 /// *invoke* grant (user/team/dept) may confer the right to modify or destroy the
 /// agent. Using view-level access here would be an IDOR on public agents (RUN-9)
-/// and would silently promote an invoke-grant into a manage-grant in EE. Mirrors
-/// Python's `can_user_manage_agent` (owner ∨ admin) and EE `require_manage_agent`.
+/// and would silently promote an invoke-grant into a manage-grant in EE.
 pub async fn can_manage_agent(
     state: &crate::state::AppState,
     claims: &crate::auth::Claims,
     agent_id: Uuid,
 ) -> bool {
-    if claims.is_superuser {
-        return true;
-    }
-    let Ok(user_id) = claims.user_uuid() else {
-        return false;
-    };
-    owns_live_agent(&state.db, agent_id, user_id).await
+    manage_reach(state, claims, agent_id).await.is_some()
 }
 
 /// Whether the caller manages every user's resources: a superuser, or whoever
@@ -133,6 +129,19 @@ pub async fn can_change_agent_code(
     owns_live_agent(&state.db, agent_id, user_id).await
 }
 
+/// The `403 code_change_not_allowed` a manager who is not the owner gets for a code change.
+pub fn code_change_not_allowed() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "only the agent's owner can change its code",
+            "code": "code_change_not_allowed",
+        })),
+    )
+        .into_response()
+}
+
 async fn owns_live_agent(db: &PgPool, agent_id: Uuid, user_id: Uuid) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL)",
@@ -170,6 +179,32 @@ pub async fn audit_change(
             action,
         })
         .await;
+}
+
+/// [`audit_change`] for an agent, reading its owner (deleted rows included).
+pub async fn audit_agent_change(
+    state: &crate::state::AppState,
+    claims: &crate::auth::Claims,
+    agent_id: Uuid,
+    action: &'static str,
+) {
+    let owner_id: Option<Uuid> = sqlx::query_scalar("SELECT owner_id FROM agents WHERE id = $1")
+        .bind(agent_id)
+        .fetch_optional(&state.db)
+        .await
+        .unwrap_or_else(|e| {
+            warn!(%e, %agent_id, "audit: agent owner lookup failed");
+            None
+        });
+    audit_change(
+        state,
+        claims,
+        crate::resource_audit::ResourceKind::Agent,
+        agent_id,
+        owner_id,
+        action,
+    )
+    .await;
 }
 
 /// True if the caller can manage `connector_id`'s per-agent state on

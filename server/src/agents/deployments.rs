@@ -154,6 +154,7 @@ pub(crate) async fn list_deployments(
         Err(e) => return e.into_response(),
     };
 
+    let manages = !claims.is_superuser && crate::acl::manages_all(&state, &claims).await;
     let rows = if claims.is_superuser {
         sqlx::query_as::<_, DeploymentRow>(
             "SELECT d.id, d.agent_id, d.build_id, d.namespace, d.replicas,
@@ -168,7 +169,12 @@ pub(crate) async fn list_deployments(
         .fetch_all(&state.db)
         .await
     } else {
-        sqlx::query_as::<_, DeploymentRow>(
+        let reach = if manages {
+            format!(" OR {}", crate::acl::workspace_reach_sql("a"))
+        } else {
+            String::new()
+        };
+        sqlx::query_as::<_, DeploymentRow>(&format!(
             "SELECT d.id, d.agent_id, d.build_id, d.namespace, d.replicas,
                     d.status::text as status, d.service_url, d.owner_id,
                     a.name as agent_name, d.created_at,
@@ -176,9 +182,9 @@ pub(crate) async fn list_deployments(
                     d.k8s_deployment_name
              FROM agent_deployments d
              JOIN agents a ON a.id = d.agent_id AND a.deleted_at IS NULL
-             WHERE d.owner_id = $1
-             ORDER BY d.created_at DESC LIMIT 50",
-        )
+             WHERE d.owner_id = $1{reach}
+             ORDER BY d.created_at DESC LIMIT 50"
+        ))
         .bind(user_id)
         .fetch_all(&state.db)
         .await
@@ -324,11 +330,13 @@ pub(crate) async fn restart_deployment(
         }
     };
 
-    // Owner or superuser only. Deliberately stricter than read access:
-    // any deployer-role user can READ a public agent, but only the owner (or a
-    // superuser/admin) may restart it — restarting causes destroy + recreate which
+    // Manage reach only. Deliberately stricter than read access:
+    // any deployer-role user can READ a public agent, but only someone who may
+    // manage it may restart it — restarting causes destroy + recreate which
     // is a denial-of-service if granted too broadly.
-    if !claims.is_superuser && info.owner_id != user_id {
+    if info.owner_id != user_id
+        && !crate::acl::can_manage_agent(&state, &claims, info.agent_id).await
+    {
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -565,5 +573,14 @@ pub(crate) async fn restart_deployment(
     if !warnings.is_empty() {
         body["warnings"] = serde_json::json!(warnings);
     }
+    crate::acl::audit_change(
+        &state,
+        &claims,
+        crate::resource_audit::ResourceKind::Agent,
+        info.agent_id,
+        Some(info.owner_id),
+        "agent.deployment.restart",
+    )
+    .await;
     (StatusCode::OK, Json(body)).into_response()
 }
