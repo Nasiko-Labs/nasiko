@@ -606,7 +606,7 @@ mod tests {
     use std::sync::atomic::AtomicUsize;
 
     use nasiko_embedder::LocalModelError;
-    use nasiko_embedder::testing::tiny_assets;
+    use nasiko_embedder::testing::{TINY_DIM, TINY_SOURCE_IDENTITY, TINY_STORED_DIM, tiny_assets};
 
     use super::*;
 
@@ -652,5 +652,276 @@ mod tests {
             assert_eq!(call.expect("joins").expect("embeds"), vec![vec![1.0]]);
         }
         assert_eq!(model.most_at_once.load(Ordering::SeqCst), 2);
+    }
+
+    const PROVIDER_TIMEOUT: Duration = Duration::from_secs(10);
+    const BREAKER_OPEN: Duration = Duration::from_secs(60);
+
+    /// A provider that answers, fails with an HTTP status, or takes a set time, on demand, and
+    /// counts its calls.
+    #[derive(Default)]
+    struct FakeProvider {
+        status: Mutex<Option<u16>>,
+        delay: Mutex<Duration>,
+        calls: AtomicUsize,
+    }
+
+    impl FakeProvider {
+        fn answer_with_status(&self, status: Option<u16>) {
+            *self.status.lock().unwrap() = status;
+        }
+
+        fn answer_after(&self, delay: Duration) {
+            *self.delay.lock().unwrap() = delay;
+        }
+
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl EmbeddingProvider for FakeProvider {
+        async fn embed(&self, texts: &[String]) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let delay = *self.delay.lock().unwrap();
+            tokio::time::sleep(delay).await;
+            if let Some(status) = *self.status.lock().unwrap() {
+                return Err(EmbedFailure::new(
+                    EmbedFailureKind::from_status(status),
+                    format!("provider returned {status}"),
+                ));
+            }
+            Ok(texts.iter().map(|_| vec![0.5; TINY_STORED_DIM]).collect())
+        }
+    }
+
+    /// A local model that answers at once and counts its calls.
+    #[derive(Default)]
+    struct CountingLocal {
+        calls: AtomicUsize,
+    }
+
+    impl LocalModel for CountingLocal {
+        fn embed(&self, texts: &[String], _: EmbedRole) -> Result<Vec<Vec<f32>>, LocalModelError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(texts.iter().map(|_| vec![0.5; TINY_DIM]).collect())
+        }
+    }
+
+    struct Setup {
+        provider: FakeProvider,
+        local: Arc<CountingLocal>,
+        fallback: EmbeddingFallback,
+    }
+
+    fn setup() -> Setup {
+        let local = Arc::new(CountingLocal::default());
+        let fallback = EmbeddingFallback::with_timings(
+            tiny_assets(),
+            Arc::clone(&local) as Arc<dyn LocalModel>,
+            PROVIDER_TIMEOUT,
+            BREAKER_OPEN,
+        );
+        Setup {
+            provider: FakeProvider::default(),
+            local,
+            fallback,
+        }
+    }
+
+    fn texts(n: usize) -> Vec<String> {
+        (0..n).map(|i| format!("text {i}")).collect()
+    }
+
+    impl Setup {
+        fn local_calls(&self) -> usize {
+            self.local.calls.load(Ordering::SeqCst)
+        }
+
+        async fn question(&self) -> Result<SearchEmbeddings, String> {
+            self.fallback
+                .embed_for_search(
+                    &self.provider,
+                    KeyOwner::Platform,
+                    TINY_SOURCE_IDENTITY,
+                    &texts(1),
+                    EmbedRole::Query,
+                )
+                .await
+        }
+
+        async fn history(&self) -> SearchEmbeddings {
+            self.fallback
+                .embed_history_for_search(
+                    &self.provider,
+                    KeyOwner::Platform,
+                    TINY_SOURCE_IDENTITY,
+                    &texts(4),
+                )
+                .await
+                .expect("a history batch is embedded")
+        }
+
+        async fn save(&self, n: usize) -> Result<StoredEmbeddings, String> {
+            self.fallback
+                .embed_for_storage(
+                    &self.provider,
+                    KeyOwner::Platform,
+                    TINY_SOURCE_IDENTITY,
+                    &texts(n),
+                )
+                .await
+        }
+
+        fn lifted_identity(&self) -> &str {
+            self.fallback
+                .space(TINY_SOURCE_IDENTITY)
+                .expect("the tiny assets cover their provider")
+                .lifted_identity()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_that_never_answers_sends_the_next_question_local_without_asking() {
+        let s = setup();
+        s.provider.answer_after(Duration::from_secs(3600));
+
+        assert!(s.question().await.unwrap().local, "local after the timeout");
+        assert_eq!(s.provider.calls(), 1);
+
+        assert!(s.question().await.unwrap().local);
+        assert_eq!(s.provider.calls(), 1, "the open breaker skips the provider");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn after_the_window_one_question_probes_the_provider_and_the_others_stay_local() {
+        let s = setup();
+        s.provider.answer_with_status(Some(503));
+        assert!(s.question().await.unwrap().local);
+        s.provider.answer_with_status(None);
+
+        tokio::time::advance(BREAKER_OPEN - Duration::from_secs(1)).await;
+        assert!(s.question().await.unwrap().local, "still inside the window");
+        assert_eq!(s.provider.calls(), 1);
+
+        tokio::time::advance(Duration::from_secs(1)).await;
+        s.provider.answer_after(Duration::from_secs(1));
+        let (a, b) = tokio::join!(s.question(), s.question());
+        let local = [a.unwrap().local, b.unwrap().local];
+        assert_eq!(
+            local.iter().filter(|&&l| l).count(),
+            1,
+            "one probes, the other stays local: {local:?}"
+        );
+        assert_eq!(s.provider.calls(), 2);
+
+        assert!(!s.question().await.unwrap().local, "the probe closed it");
+        assert_eq!(s.provider.calls(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_request_the_provider_refuses_is_the_callers_error_and_opens_no_breaker() {
+        let s = setup();
+        s.provider.answer_with_status(Some(400));
+        assert!(s.save(2).await.unwrap_err().contains("400"));
+        assert!(s.question().await.unwrap_err().contains("400"));
+        assert_eq!(s.local_calls(), 0, "nothing lifted in its place");
+
+        s.provider.answer_with_status(None);
+        assert_eq!(s.save(2).await.unwrap().identity, TINY_SOURCE_IDENTITY);
+        assert!(!s.question().await.unwrap().local);
+        assert_eq!(
+            s.provider.calls(),
+            4,
+            "the next calls still ask the provider"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_an_outage_a_save_is_the_local_vector_lifted_under_the_lifted_identity() {
+        let s = setup();
+        s.provider.answer_with_status(Some(503));
+        let saved = s.save(2).await.unwrap();
+        assert_eq!(saved.identity, s.lifted_identity());
+        assert_eq!(saved.vectors.len(), 2);
+        assert!(saved.vectors.iter().all(|v| v.len() == TINY_STORED_DIM));
+        assert_eq!(s.local_calls(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_batch_waits_for_the_provider_longer_the_more_texts_it_holds() {
+        let s = setup();
+        assert_eq!(
+            s.fallback.storage_timeout(32),
+            PROVIDER_TIMEOUT + Duration::from_millis(3200)
+        );
+        s.provider
+            .answer_after(PROVIDER_TIMEOUT + Duration::from_secs(3));
+
+        let saved = s.save(32).await.unwrap();
+        assert_eq!(saved.identity, TINY_SOURCE_IDENTITY, "32 texts wait 13.2 s");
+        assert!(s.question().await.unwrap().local, "a question waits 10 s");
+        let saved = s.save(2).await.unwrap();
+        assert_eq!(saved.identity, s.lifted_identity(), "2 texts wait 10.2 s");
+    }
+
+    #[tokio::test]
+    async fn a_history_batch_goes_local_without_asking_while_the_question_breaker_is_open() {
+        let s = setup();
+        s.provider.answer_with_status(Some(503));
+        assert!(s.question().await.unwrap().local);
+        s.provider.answer_with_status(None);
+
+        assert!(s.history().await.local);
+        assert_eq!(s.provider.calls(), 1, "the provider is known to be down");
+    }
+
+    #[tokio::test]
+    async fn a_failed_history_batch_leaves_questions_on_the_provider() {
+        let s = setup();
+        s.provider.answer_with_status(Some(503));
+        assert!(s.history().await.local);
+        s.provider.answer_with_status(None);
+
+        assert!(!s.question().await.unwrap().local);
+        assert_eq!(s.provider.calls(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_users_failing_key_leaves_the_platform_key_on_the_provider() {
+        let s = setup();
+        let users_provider = FakeProvider::default();
+        users_provider.answer_with_status(Some(503));
+        let user_question = || async {
+            let breakers = s.fallback.breakers_for_key(Some(7));
+            let owner = KeyOwner::User {
+                breakers: &breakers,
+                user_id: Uuid::nil(),
+            };
+            s.fallback
+                .embed_for_search(
+                    &users_provider,
+                    owner,
+                    TINY_SOURCE_IDENTITY,
+                    &texts(1),
+                    EmbedRole::Query,
+                )
+                .await
+                .unwrap()
+        };
+
+        assert!(user_question().await.local);
+        assert!(
+            !s.question().await.unwrap().local,
+            "the platform key is unaffected"
+        );
+
+        users_provider.answer_with_status(None);
+        assert!(
+            user_question().await.local,
+            "the user's key stays in its window"
+        );
+        assert_eq!(users_provider.calls(), 1);
     }
 }
