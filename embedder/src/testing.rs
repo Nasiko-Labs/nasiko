@@ -10,6 +10,8 @@ use crate::matrix::{INT4_GROUP, INT4_NIBBLE_OFFSET, decode_int4};
 
 /// The provider identity the tiny space shrinks.
 pub const TINY_SOURCE_IDENTITY: &str = "openai/text-embedding-3-small";
+/// The local model's identity in the sample manifest.
+pub const TINY_LOCAL_IDENTITY: &str = "local/tiny";
 /// Numbers per stored vector in the tiny space.
 pub const TINY_STORED_DIM: usize = 64;
 /// Numbers per vector in the tiny space (and from its local model).
@@ -91,7 +93,7 @@ impl TinyAssets {
             .collect();
         let manifest = json!({ "files": [
             { "name": "model.onnx", "role": "local_model", "bytes": model.len(), "sha256": sha256_hex(&model),
-              "query_prefix": "query: ", "max_tokens": 512, "pooling": "cls", "dim": TINY_DIM },
+              "identity": TINY_LOCAL_IDENTITY, "query_prefix": "query: ", "max_tokens": 512, "pooling": "cls", "dim": TINY_DIM },
             { "name": "tokenizer.json", "role": "local_model_tokenizer", "bytes": tokenizer.len(),
               "sha256": sha256_hex(&tokenizer) },
             { "name": "P_openai.bin", "role": "shrink_openai", "bytes": shrink.len(), "sha256": sha256_hex(&shrink),

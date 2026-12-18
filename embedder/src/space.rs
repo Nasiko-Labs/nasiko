@@ -37,6 +37,8 @@ pub struct ProviderSpace {
 /// name them.
 pub(crate) struct SpaceParts {
     pub(crate) source_identity: String,
+    /// The local model's `local/<name>` identity.
+    pub(crate) local_identity: String,
     pub(crate) shrink: Matrix,
     pub(crate) shrink_sha256: String,
     pub(crate) rotation: Matrix,
@@ -74,11 +76,13 @@ impl ProviderSpace {
                 parts.rotation_name,
                 short_sha(&parts.rotation_sha256)
             ),
-            // Named by the hashes of the two files it's computed from, not of the computed
-            // matrix: float results can differ in the last bit between CPUs, and every replica
-            // must give stored lifted rows the same identity.
+            // The local model it came from and the provider it was lifted into, so a lifted row
+            // can never pass for a provider's. Named by the hashes of the two files the lift is
+            // computed from, not of the computed matrix: float results can differ in the last bit
+            // between CPUs, and every replica must give stored lifted rows the same identity.
             lifted_identity: format!(
-                "{}+lift:{}",
+                "{}+lift-into:{}:{}",
+                parts.local_identity,
                 parts.source_identity,
                 short_sha(&hex::encode(Sha256::digest(format!(
                     "{}:{}",
@@ -129,7 +133,8 @@ impl ProviderSpace {
         &self.rotated_identity
     }
 
-    /// The identity a lifted vector is stored under, which tells it apart from a provider vector.
+    /// The identity a lifted vector is stored under, which tells it apart from a provider vector:
+    /// `<local model>+lift-into:<provider/model>:<hash of the shrink matrix and rotation>`.
     pub fn lifted_identity(&self) -> &str {
         &self.lifted_identity
     }
@@ -217,6 +222,7 @@ mod tests {
             .collect();
         ProviderSpace::new(SpaceParts {
             source_identity: "openai/text-embedding-3-small".into(),
+            local_identity: "local/arctic-v2".into(),
             shrink: matrix(4, 64, shrink),
             shrink_sha256: "a".repeat(64),
             rotation: matrix(4, 4, sample_rotation()),
@@ -271,10 +277,17 @@ mod tests {
             space.rotated_identity(),
             "openai/text-embedding-3-small+p4:aaaaaaaa via R_O:bbbbbbbb"
         );
-        assert!(
-            space
-                .lifted_identity()
-                .starts_with("openai/text-embedding-3-small+lift:")
+        let lift_sha = hex::encode(Sha256::digest(format!(
+            "{}:{}",
+            "a".repeat(64),
+            "b".repeat(64)
+        )));
+        assert_eq!(
+            space.lifted_identity(),
+            format!(
+                "local/arctic-v2+lift-into:openai/text-embedding-3-small:{}",
+                &lift_sha[..IDENTITY_SHA_CHARS]
+            )
         );
         assert!(space.stores("openai/text-embedding-3-small"));
         assert!(space.stores(space.lifted_identity()));
@@ -310,6 +323,7 @@ mod tests {
         values.extend((0..64).map(|j| (j % 5) as f32));
         let parts = SpaceParts {
             source_identity: "openai/text-embedding-3-small".into(),
+            local_identity: "local/arctic-v2".into(),
             shrink: matrix(4, 64, values),
             shrink_sha256: "a".repeat(64),
             rotation: matrix(4, 4, sample_rotation()),

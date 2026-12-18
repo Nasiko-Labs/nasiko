@@ -275,6 +275,19 @@ pub trait LlmBackend: Send + Sync {
         Some(stored)
     }
 
+    /// `texts` embedded by the local model behind the search space of `identity` (the space
+    /// [`Self::to_search_space`] uses), whether the provider is up or not: as the model makes them,
+    /// in no space. For comparing texts saved by different models. Default: an error, there is no
+    /// local model.
+    async fn embed_with_local_model(
+        &self,
+        _identity: &str,
+        _texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        Err("no local embedding model".into())
+    }
+
     /// The lowest best score at which a search for `model` still counts as a match, for a
     /// question from [`Self::embed_for_search`] (`local` as it returned). `None`: the caller's own
     /// floor, for vectors as the provider returns them.
