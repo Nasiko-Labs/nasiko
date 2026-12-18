@@ -194,15 +194,15 @@ impl EmbeddingFallback {
     }
 
     /// Keeps at most `max` users' keys' breakers, for tests of a full map.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn with_max_key_breakers(mut self, max: usize) -> Self {
         self.max_key_breakers = max;
         self
     }
 
     /// Runs the local model at most `runs` at once, for tests of the cap.
-    #[doc(hidden)]
-    pub fn with_local_runs(mut self, runs: usize) -> Self {
+    #[cfg(test)]
+    fn with_local_runs(mut self, runs: usize) -> Self {
         self.local_runs = Arc::new(Semaphore::new(runs));
         self
     }
@@ -236,7 +236,7 @@ impl EmbeddingFallback {
     }
 
     /// How many users' keys' breakers are kept, for tests.
-    #[doc(hidden)]
+    #[cfg(any(test, feature = "testing"))]
     pub fn kept_keys(&self) -> usize {
         self.key_breakers
             .lock()
