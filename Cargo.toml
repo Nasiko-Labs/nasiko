@@ -39,6 +39,7 @@ members = [
     "github",
     "bench",
     "bench-support",
+    "xray",
 ]
 
 [workspace.package]
@@ -81,6 +82,19 @@ nasiko-content-guardrail = { path = "content-guardrail" }
 nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }
+nasiko-xray = { path = "xray" }
+
+# ─── Static analysis (Agent X-ray) ──────────────────────────────────────────
+# tree-sitter returns a tree for files with syntax errors instead of failing,
+# so X-ray can still read uploaded source that does not fully parse.
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
+# One reader for JavaScript and TypeScript, one each for Go and Rust. Every grammar is on
+# tree-sitter-language 0.1, so all of them load in the 0.25 runtime.
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-rust = "0.24"
 
 # ─── Testing ────────────────────────────────────────────────────────────────
 serial_test = "3"
@@ -95,8 +109,8 @@ hyper-util = { version = "0.1", features = ["tokio", "server", "server-auto", "s
 tower-http = { version = "0.6", features = ["cors", "trace", "decompression-zstd"] }
 
 # ─── OpenAPI docs ───────────────────────────────────────────────────────────
-utoipa = { version = "6", features = ["axum_extras", "uuid", "chrono"] }
-utoipa-swagger-ui = { version = "10", features = ["axum"] }
+utoipa = { version = "5", features = ["axum_extras", "uuid", "chrono"] }
+utoipa-swagger-ui = { version = "9", features = ["axum"] }
 
 # ─── Serialization ──────────────────────────────────────────────────────────
 serde = { version = "1", features = ["derive"] }
@@ -114,10 +128,7 @@ redis = { version = "0.27", features = ["tokio-comp", "aio", "tokio-rustls-comp"
 rust_decimal = { version = "1.36", features = ["serde", "db-postgres"] }
 
 # ─── Auth ───────────────────────────────────────────────────────────────────
-# `rust_crypto`, not `aws_lc_rs`: from 10.0 the crate needs a crypto backend, and the pure-Rust one
-# builds for every target the CLIs and servers ship (musl, Windows) with no C toolchain; aws-lc-rs is
-# only in the server's tree (via object_store) and would add C code to the CLI builds.
-jsonwebtoken = { version = "12", default-features = false, features = ["use_pem", "rust_crypto"] }
+jsonwebtoken = "9"
 bcrypt = "0.15"
 
 # ─── HTTP client ────────────────────────────────────────────────────────────
@@ -155,7 +166,7 @@ tar = "0.4"
 flate2 = "1"
 which = "7"
 include_dir = "0.7"
-ratatui = "0.30"
+ratatui = "0.29"
 crossterm = "0.29"
 tabled = { version = "0.21", features = ["ansi"] }
 # Already pulled in transitively via console (dialoguer's dep) at this exact version; declared
@@ -178,15 +189,12 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 sentry = { version = "0.49.3", default-features = false, features = ["backtrace", "contexts", "panic", "tracing", "tower", "tower-http", "tower-axum-matched-path", "ureq", "rustls", "logs"] }
 
 # ─── AWS ────────────────────────────────────────────────────────────────────
-# Default features minus `rustls`, which selects the legacy hyper 0.14 client on rustls 0.21 / rustls-webpki 0.101
-# (GHSA-82j2-j2ch-gfr8 and the rustls advisories, NAS-1750). `default-https-client` is the SDK's current
-# client on hyper 1 and rustls 0.23.
-aws-sdk-s3 = { version = "1", default-features = false, features = ["sigv4a", "http-1x", "default-https-client", "rt-tokio"] }
+aws-sdk-s3 = "1"
 aws-config = "1"
 
 # ─── Crypto ─────────────────────────────────────────────────────────────────
 sha2 = "0.10"
-# Already resolved transitively via rustls; a direct dep for Ed25519
+# Already resolved transitively via jsonwebtoken; a direct dep for Ed25519
 # keygen (ring::signature::Ed25519KeyPair).
 ring = "0.17"
 # ECDSA P-256 verification of mobile HITL decisions signed in a phone's secure
@@ -245,16 +253,9 @@ agent-client-protocol = "2.2.0"
 
 # ─── Common utilities ───────────────────────────────────────────────────────
 chrono = { version = "0.4", features = ["serde"] }
-# OpenTelemetry moves as one line: the API, SDK, OTLP exporter, semantic conventions,
-# `tracing-opentelemetry` (which tracks the API one minor ahead) and the `tonic` the exporter's
-# gRPC transport is built on. Crates that only record metrics take the API alone; the process
-# that links a meter provider decides where they go.
-opentelemetry = { version = "0.33", features = ["metrics"] }
-opentelemetry_sdk = { version = "0.33", features = ["rt-tokio"] }
-opentelemetry-otlp = { version = "0.33", default-features = false, features = ["grpc-tonic", "trace"] }
-opentelemetry-semantic-conventions = "0.33"
-tracing-opentelemetry = "0.34"
-tonic = "0.14"
+# Metrics API only (no SDK): the process that links a meter provider decides where they go.
+# Same version `oss/server` pins for its own instruments, so both resolve to one crate.
+opentelemetry = { version = "0.28", features = ["metrics"] }
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 thiserror = "2"
 anyhow = "1"

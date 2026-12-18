@@ -44,9 +44,6 @@ nasiko-react-agent.workspace = true
 nasiko-savings.workspace = true
 nasiko-compress.workspace = true
 nasiko-orchestrator.workspace = true
-# The embedding fallback's spaces and breaker (llm_router::fallback_backend).
-nasiko-embedder.workspace = true
-nasiko-embedding-fallback.workspace = true
 nasiko-types.workspace = true
 nasiko-utils.workspace = true
 # Decodes query-string keys before log redaction (src/mcp/mod.rs).
@@ -54,6 +51,7 @@ percent-encoding = { workspace = true }
 nasiko-config.workspace = true
 nasiko-observability.workspace = true
 nasiko-llm-router.workspace = true
+nasiko-xray.workspace = true
 # Directly: `AppState.content_guardrail` names this crate's trait, not the llm-router
 # re-export, so the field's type is decoupled from the router's own guardrail adapter.
 nasiko-content-guardrail.workspace = true
@@ -123,8 +121,7 @@ serial_test = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 reqwest = { workspace = true, features = ["multipart"] }
 uuid = { workspace = true }
-# `test-util` for `tokio::time::pause`: the stream's workspace tests and the
-# embedding fallback's timeout tests run on a paused clock.
+# `test-util` for `tokio::time::pause` in the stream's workspace tests.
 tokio = { workspace = true, features = ["test-util"] }
 async-trait = { workspace = true }
 jsonwebtoken = { workspace = true }
@@ -142,8 +139,6 @@ nasiko-harness-shim = { workspace = true }
 p256 = { workspace = true }
 # mcp_private_networks runs its "private" MCP servers on loopback.
 nasiko-mcp-gateway = { workspace = true, features = ["test-support"] }
-# Small valid embedding assets for the fallback backend's tests.
-nasiko-embedder = { workspace = true, features = ["testing"] }
 
 [[bench]]
 name = "control_plane"

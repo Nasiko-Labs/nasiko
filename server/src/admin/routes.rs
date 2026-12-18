@@ -66,6 +66,8 @@ async fn deploy(
     claims: Claims,
     Json(req): Json<DeployRequest>,
 ) -> impl IntoResponse {
+    // The names X-ray treats as set by this deploy; never their values.
+    let caller_env_names: Vec<String> = req.env.keys().cloned().collect();
     // Start with env from request (inline -e flags)
     let mut env = req.env;
 
@@ -144,27 +146,32 @@ async fn deploy(
     // spec the coding-turn path builds (`coding::proxy::build_spec`). Resolving it
     // here means `nasiko deploy` of a registered coding agent brings its container
     // up correctly without the ad-hoc deploy request having to know the kind.
-    let (db_writable, db_writable_path, db_workload_kind) = match resolved_agent_id {
-        Some(agent_id) => match sqlx::query_as::<_, (bool, Option<String>, String)>(
-            "SELECT writable, writable_path, workload_kind FROM agents WHERE id = $1",
-        )
-        .bind(agent_id)
-        .fetch_optional(&state.db)
-        .await
-        {
-            // A missing row is a genuinely ad-hoc image with no catalog record —
-            // `false`/`agent` is correct there. A DB *error*, though, must NOT
-            // collapse to `false`: that would deploy a writable agent with no
-            // volume and then persist `writable=false`, the exact silent detach
-            // this block exists to prevent. Fail the deploy instead of guessing.
-            Ok(row) => row.unwrap_or((false, None, "agent".to_owned())),
-            Err(e) => {
-                tracing::error!(%e, %agent_id, "deploy: could not read writable from catalog");
-                return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
-                    .into_response();
+    // The image the agent ran before this deploy, read here because the deploy rewrites it: X-ray
+    // checks an image it has not seen, and only checks a redeploy of the same one live.
+    let (db_writable, db_writable_path, db_workload_kind, previous_image) = match resolved_agent_id
+    {
+        Some(agent_id) => {
+            match sqlx::query_as::<_, (bool, Option<String>, String, Option<String>)>(
+                "SELECT writable, writable_path, workload_kind, image FROM agents WHERE id = $1",
+            )
+            .bind(agent_id)
+            .fetch_optional(&state.db)
+            .await
+            {
+                // A missing row is a genuinely ad-hoc image with no catalog record —
+                // `false`/`agent` is correct there. A DB *error*, though, must NOT
+                // collapse to `false`: that would deploy a writable agent with no
+                // volume and then persist `writable=false`, the exact silent detach
+                // this block exists to prevent. Fail the deploy instead of guessing.
+                Ok(row) => row.unwrap_or((false, None, "agent".to_owned(), None)),
+                Err(e) => {
+                    tracing::error!(%e, %agent_id, "deploy: could not read writable from catalog");
+                    return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error")
+                        .into_response();
+                }
             }
-        },
-        None => (false, None, "agent".to_owned()),
+        }
+        None => (false, None, "agent".to_owned(), None),
     };
     // Prefer the self-describing request field (the CLI always sends it for a
     // coding agent, so a promote-then-deploy in one call is correct even before
@@ -285,6 +292,28 @@ async fn deploy(
                 let endpoint =
                     crate::agents::resolve_agent_url(&state.runtime, &status, &spec.container_id)
                         .await;
+                // Agent X-ray: the image's files (when not checked before), then the running
+                // agent. A coding agent serves no port, so there is nothing to knock on.
+                if workload_kind == nasiko_runtime::WorkloadKind::Agent {
+                    use crate::agents::xray_image::{
+                        Deployed, ImageAt, ImageCheck, spawn_deploy_check,
+                    };
+                    let check = ImageCheck {
+                        agent_id,
+                        actor_id: Some(owner_id),
+                        way_in: crate::agents::xray::WayIn::Deploy,
+                        image: ImageAt::Platform(spec.image.clone()),
+                        caller_env_names: caller_env_names.clone(),
+                        ports: spec.ports.clone(),
+                    };
+                    spawn_deploy_check(
+                        &state,
+                        check,
+                        previous_image.clone(),
+                        Deployed::now(endpoint.clone()),
+                    );
+                }
+
                 let image = spec.image.clone();
                 let owner_id = claims.user_uuid().ok();
                 // Persist the effective writable config so it survives on the

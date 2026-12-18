@@ -592,6 +592,21 @@ pub(crate) async fn create(
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response();
     }
 
+    // `nasiko push` registers its image here, already in the platform's registry. The check runs
+    // in the background; an image on another host gets no report. The deploy is a later request.
+    if let Some(image) = agent.image.as_deref().filter(|image| !image.is_empty()) {
+        use crate::agents::xray_image::{ImageAt, ImageCheck, spawn_image_check};
+        let check = ImageCheck {
+            agent_id: agent.id,
+            actor_id: Some(owner_id),
+            way_in: crate::agents::xray::WayIn::Push,
+            image: ImageAt::Platform(image.to_string()),
+            caller_env_names: Vec::new(),
+            ports: Vec::new(),
+        };
+        spawn_image_check(&state, check, None);
+    }
+
     (StatusCode::CREATED, Json(agent)).into_response()
 }
 
