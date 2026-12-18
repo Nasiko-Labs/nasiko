@@ -2,6 +2,7 @@
 name = "nasiko-xray"
 edition.workspace = true
 version.workspace = true
+publish = false
 
 [lib]
 name = "nasiko_xray"
