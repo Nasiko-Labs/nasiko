@@ -84,6 +84,10 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
+    /// Told of every stored Agent X-ray report. OSS wires `NoReportAudit`, which records
+    /// nothing; an edition with an audit trail installs its own into this cell (the build worker's
+    /// clone of the state is taken before any composition root runs).
+    pub xray_audit: Arc<crate::agents::xray::SwappableReportAudit>,
     /// Where a push to a person's paired phones is handed (`push/`). OSS wires `NoPush`, which
     /// sends nothing; a distribution with a relay to the app's publisher replaces it before the
     /// app is built, since `build_app_with_user_router` starts the sweeper with this sender.
@@ -666,6 +670,9 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
+            xray_audit: Arc::new(crate::agents::xray::SwappableReportAudit::new(Arc::new(
+                crate::agents::xray::NoReportAudit,
+            ))),
             push_sender: Arc::new(crate::push::NoPush),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             content_guardrail,
@@ -803,6 +810,13 @@ impl AppState {
                 std::time::Duration::from_secs(state.config.container_hours_poll_secs),
             ));
         }
+
+        // Doctor: deletes upload files kept for a choice once their 24 hours are up. Runs whether
+        // or not X-ray is on, so files kept before X-ray was turned off are still deleted.
+        tokio::spawn(crate::agents::doctor::run_sweeper(state.clone()));
+
+        // Agent X-ray: a new rules version re-checks every deployed agent from its image.
+        tokio::spawn(crate::agents::xray_recheck::run_at_startup(state.clone()));
 
         // Trace-usage materializer: reads recent traces from Tempo, extracts
         // FinOps metrics, and upserts into trace_usage so dashboard queries
