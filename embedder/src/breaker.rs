@@ -1,7 +1,11 @@
 //! Decides whether an embedding call tries the provider or goes straight to the local model.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// tokio's clock reads the system clock, except in a test that pauses it, so a test can run out a
+// real window without waiting for it.
+use tokio::time::Instant;
 
 /// After a provider failure, sends every call to the local model for `open_for`, so no one waits
 /// on a provider that is down. After that window one call, the first, tries the provider again

@@ -945,24 +945,23 @@ mod tests {
         assert_eq!(s.provider.calls(), 2, "one question asked, the next didn't");
     }
 
-    /// The breakers read the system clock, not tokio's, so this one waits out a short window.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn each_breaker_recovers_on_its_own_after_its_window() {
-        let window = Duration::from_millis(50);
-        let s = setup_with(Duration::from_millis(100), window);
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
         s.provider.failing.store(true, Ordering::SeqCst);
         assert_eq!(store(&s, &texts()).await.identity, lifted_identity());
 
         s.provider.failing.store(false, Ordering::SeqCst);
         assert!(!search(&s).await.local, "the search breaker never opened");
+        tokio::time::advance(BREAKER_OPEN - Duration::from_secs(1)).await;
         assert_eq!(
             store(&s, &texts()).await.identity,
             lifted_identity(),
-            "the storage breaker is still open"
+            "the storage breaker is still open a second before its window ends"
         );
         assert_eq!(s.provider.calls(), 2);
 
-        tokio::time::sleep(window + Duration::from_millis(20)).await;
+        tokio::time::advance(Duration::from_secs(1)).await;
         assert_eq!(store(&s, &texts()).await.identity, TINY_SOURCE_IDENTITY);
         assert_eq!(store(&s, &texts()).await.identity, TINY_SOURCE_IDENTITY);
         assert_eq!(s.provider.calls(), 4, "the storage breaker closed");
@@ -1325,15 +1324,14 @@ mod tests {
 
     /// Searches arriving together after a window send one probe to the provider; the others go
     /// to the local model at once instead of each waiting on a provider that may still hang.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn after_a_window_one_call_probes_and_the_others_stay_local() {
-        let window = Duration::from_millis(50);
-        let s = setup_with(Duration::from_secs(1), window);
+        let s = setup_with(PROVIDER_TIMEOUT, BREAKER_OPEN);
         s.provider.failing.store(true, Ordering::SeqCst);
         assert!(search(&s).await.local);
         assert_eq!(s.provider.calls(), 1);
 
-        tokio::time::sleep(window + Duration::from_millis(20)).await;
+        tokio::time::advance(BREAKER_OPEN).await;
         s.provider.failing.store(false, Ordering::SeqCst);
         s.provider.answer_after(Duration::from_millis(200));
         let (probe, second, third) = tokio::join!(search(&s), search(&s), search(&s));
