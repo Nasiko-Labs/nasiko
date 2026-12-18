@@ -18,11 +18,11 @@ import { PanelError } from '@nasiko/ui/composites/panel'
 import { Alert, AlertDescription } from '@nasiko/ui/primitives/alert'
 import { Button } from '@nasiko/ui/primitives/button'
 import { Input } from '@nasiko/ui/primitives/input'
-import { Switch } from '@nasiko/ui/primitives/switch'
 import {
   SettingHeading,
   SettingRow,
   SettingRows,
+  SettingSwitch,
 } from '@nasiko/features/settings/components/SettingRow'
 import { ApiError } from '@nasiko/data-access/client'
 import { tiersQuery, useSaveTiers } from './api'
@@ -376,6 +376,7 @@ function TiersForm({
         }}
         last={
           <SettingRow
+            trailing
             htmlFor={`${id}-compress`}
             label={c.compressHistory}
             hint={compressHint}
@@ -385,7 +386,7 @@ function TiersForm({
               control={form.control}
               name="compress_history"
               render={({ field }) => (
-                <Switch
+                <SettingSwitch
                   id={`${id}-compress`}
                   checked={field.value}
                   onCheckedChange={field.onChange}

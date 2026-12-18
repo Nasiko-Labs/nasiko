@@ -3,6 +3,7 @@
  * ui/common/pages/settings-page.js, secrets-page.js and features/secrets-manager.js say it, except where the legacy
  * copy was wrong about the server (marked).
  */
+import type { SettingsGroup } from '@nasiko/app-core/edition/edition'
 import type { SecretNameProblem } from './logic'
 
 export const copy = {
@@ -11,13 +12,25 @@ export const copy = {
   accountTitle: 'Account settings',
   nav: {
     label: 'Settings sections',
-    workspace: 'Workspace',
-    security: 'Security',
+    // By job (SettingsGroup): the order is the layout's.
+    groups: {
+      // Not 'General': the group's first row is General.
+      general: 'Workspace',
+      ai: 'AI behavior',
+      runtime: 'Runtime',
+      integrations: 'Integrations',
+      security: 'Security',
+      personal: 'Yours',
+    } satisfies Record<SettingsGroup, string>,
     account: 'Account',
   },
   save: 'Save changes',
   saving: 'Saving…',
   unsaved: 'Unsaved changes',
+  discard: 'Discard',
+  // SettingSwitch: a switch's state, in words beside it.
+  switchOn: 'On',
+  switchOff: 'Off',
   saved: 'Settings saved',
   saveFailed: (reason: string) => `Could not save settings: ${reason}`,
   loadWhat: 'settings',
@@ -236,7 +249,11 @@ export const copy = {
       label: 'Flow timeout (seconds)',
       hint: 'Wall-clock limit for a whole flow.',
     },
-    setByServer: 'Set by the server',
+    // ServerValues' header: said once for the block, not under every value.
+    title: 'Set by the server',
+    description:
+      'These come from the server’s environment variables, so they can’t be changed here.',
+    setBy: 'Set by',
     unknown: 'Not reported',
     notReported: 'This server doesn’t report the limits it runs.',
   },

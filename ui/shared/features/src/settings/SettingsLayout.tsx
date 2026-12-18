@@ -3,16 +3,16 @@
  * panel (`SidebarPanel`: one sidebar, never two side by side); with the sidebar collapsed they fall back as Chat's
  * rail does: the same nav in a full-height column beside the rail from 1024 px, a sheet opened from above the page
  * below that. The page scrolls in its own column (the shell fills the viewport on /settings, as on /chat). The rows
- * are nasiko-cloud-rs (`origin/development` a4853db4) `ui/oss/app/navigation.js` `MODULE_NAVS.settings` plus
- * the EE layer's `nav-ext-ee.js`:
- * - Workspace: General, (EE: Orchestrator), Flow limits, Optimization tiers (`/settings/optimization-tiers`), Registry.
- *   `/settings?section=` for the sections of the one form.
- * - Security: (EE: Single sign-on), Secrets (`/settings/secrets`), then a layer's `personalSettingsLinks` (its own
- *   routes), each listed once its own `available` check, when it has one, answers true.
- * A layer's rows come from the `settingsSections` slot, placed after the row they name. Each section is listed to
- * whoever its API lets in (`CORE_REQUIRES`, a layer section's `requires`): an admin sees General, Flow limits and
- * Registry, the creator every section too, a member Secrets only. A `personalSettingsLinks` row with `group: 'workspace'` sits
- * in Workspace, after those sections, and shows the group to a member too. This is the sidebar's Organization → Settings.
+ * are grouped by job (`SettingsGroup`, in `GROUPS` order), each group listed once it has a row the caller may open:
+ * - Workspace: General, (EE: License). AI behavior: (EE: Orchestrator, Organization policy, Content guardrails, Memory
+ *   recall). Runtime: Flow limits, Optimization tiers (`/settings/optimization-tiers`). Integrations: Registry, MCP
+ *   toolkits, (EE: Budget alerts). Security: (EE: Single sign-on). Yours: Secrets (`/settings/secrets`), then a
+ *   layer's personal pages (EE: Memory). `/settings?section=` for the sections of the one form.
+ * A layer's sections come from the `settingsSections` slot, placed after the row they name (else at their group's
+ * end); a layer's `personalSettingsLinks` (its own routes) close their group, each listed once its own `available`
+ * check, when it has one, answers true. Each section is listed to whoever its API lets in (`CORE_REQUIRES`, a layer
+ * section's `requires`): an admin sees the core's sections, the creator every section too, a member Secrets and
+ * their own links only. This is the sidebar's Organization → Settings.
  * With `account`, the same layout holds the account's own settings (the account menu's Settings): Appearance
  * (`/account/appearance`; the lab's, this browser's mode and theme) and Password (`/account/password`; Change
  * password), then a layer's `personalSettingsLinks` rows with `group: 'account'` (EE: Devices). Optimization moved to
@@ -23,7 +23,7 @@ import { Link, useRouterState } from '@tanstack/react-router'
 import { PanelLeft, Settings } from 'lucide-react'
 import { useState, type ReactNode } from 'react'
 import { useSlots } from '@nasiko/app-core/edition/edition-context'
-import type { SettingsSection } from '@nasiko/app-core/edition/edition'
+import type { SettingsGroup, SettingsSection } from '@nasiko/app-core/edition/edition'
 import { ACTIVE_ROW, ROW } from '@nasiko/app-core/shell/rowStyles'
 import { SidebarPanel } from '@nasiko/app-core/shell/SidebarPanel'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
@@ -41,7 +41,7 @@ import { useMediaQuery } from '@nasiko/ui/lib/useMediaQuery'
 import { cn } from '@nasiko/ui/lib/utils'
 import { copy } from './copy'
 import { hasCapability } from './logic'
-import { CORE_REQUIRES, CORE_SECTIONS } from './search'
+import { CORE_GROUP, CORE_REQUIRES, CORE_SECTIONS } from './search'
 
 interface Row {
   key: string
@@ -51,13 +51,24 @@ interface Row {
   to: string
   section?: string
   reloadDocument?: boolean
+  group?: SettingsGroup
 }
+
+/** The nav's groups, in order. */
+const GROUPS: readonly SettingsGroup[] = [
+  'general',
+  'ai',
+  'runtime',
+  'integrations',
+  'security',
+  'personal',
+]
 
 /** `rows` with each layer section inserted after the row it names (or appended). */
 function withLayer(rows: Row[], layer: readonly SettingsSection[]): Row[] {
   const out = [...rows]
   for (const s of layer) {
-    const row: Row = { key: s.key, label: s.label, to: '/settings', section: s.key }
+    const row: Row = { key: s.key, label: s.label, to: '/settings', section: s.key, group: s.group }
     const at = s.after ? out.findIndex((r) => r.key === s.after) : -1
     if (at < 0) out.push(row)
     else out.splice(at + 1, 0, row)
@@ -88,11 +99,11 @@ export function SettingsLayout({
     ),
   })
   const links = personalSettingsLinks.filter((l, i) => !l.available || linkChecks[i]?.data === true)
-  // Every user's own, like Secrets — never gated by a capability (personalSettingsLinks is a plain nav link to the layer's
-  // own route, not a `/settings?section=` page).
-  const linkRows = (g: 'workspace' | 'security' | 'account') =>
+  // Every user's own, like Secrets — never gated by a capability (personalSettingsLinks is a plain nav link to the
+  // layer's own route, not a `/settings?section=` page).
+  const linkRows = (g: SettingsGroup | 'account') =>
     links
-      .filter((l) => (l.group ?? 'security') === g)
+      .filter((l) => (l.group ?? 'personal') === g)
       .map((l): Row => ({ key: l.key, label: l.label, to: l.to, reloadDocument: l.reloadDocument }))
   // A layer's section with its own `available` check is listed once that answers true (EE: Memory recall, absent
   // while memory is off). Asked only of a caller the section's `requires` lets in.
@@ -107,36 +118,37 @@ export function SettingsLayout({
   const sections = settingsSections.filter(
     (s, i) => allowed(s) && (!s.available || sectionChecks[i]?.data === true),
   )
-  const inGroup = (g: 'workspace' | 'security') => sections.filter((s) => s.group === g)
-  const coreSections = CORE_SECTIONS.filter((k) => can(CORE_REQUIRES[k]))
-  const workspaceRows = [
-    ...(coreSections.length
-      ? withLayer(
-          coreSections.flatMap((k): Row[] => [
-            {
-              key: k,
-              label: copy.sections[k].label,
-              to: '/settings',
-              // General is the default: its link carries no section.
-              section: k === 'general' ? undefined : k,
-            },
-            // A sub-page after Flow limits (plans/feat-context-optimization.md F4): its own route and read,
-            // workspace admins on the API (`PUT /api/settings/context-tiers`).
-            ...(k === 'limits' && can('manage_users')
-              ? [
-                  {
-                    key: 'optimization-tiers',
-                    label: copy.optimizationTiers.label,
-                    to: '/settings/optimization-tiers' as const,
-                  },
-                ]
-              : []),
-          ]),
-          inGroup('workspace'),
-        )
-      : []),
-    ...linkRows('workspace'),
-  ]
+  // One ordered list of what the caller may open, each row tagged with its group: the core's sections, a layer's
+  // placed after the row it names, then Secrets. The nav splits it by group, in `GROUPS` order, and a layer's own
+  // links close each group.
+  const placed = withLayer(
+    [
+      ...CORE_SECTIONS.filter((k) => can(CORE_REQUIRES[k])).flatMap((k): Row[] => [
+        {
+          key: k,
+          label: copy.sections[k].label,
+          to: '/settings',
+          // General is the default: its link carries no section.
+          section: k === 'general' ? undefined : k,
+          group: CORE_GROUP[k],
+        },
+        // A sub-page after Flow limits (plans/feat-context-optimization.md F4): its own route and read,
+        // workspace admins on the API (`PUT /api/settings/context-tiers`).
+        ...(k === 'limits' && can('manage_users')
+          ? [
+              {
+                key: 'optimization-tiers',
+                label: copy.optimizationTiers.label,
+                to: '/settings/optimization-tiers',
+                group: 'runtime' as const,
+              },
+            ]
+          : []),
+      ]),
+      { key: 'secrets', label: copy.secrets.title, to: '/settings/secrets', group: 'personal' },
+    ],
+    sections,
+  )
   const groups: { key: string; label: string; rows: Row[] }[] = account
     ? [
         {
@@ -151,20 +163,11 @@ export function SettingsLayout({
           ],
         },
       ]
-    : [
-        ...(workspaceRows.length
-          ? [{ key: 'workspace', label: copy.nav.workspace, rows: workspaceRows }]
-          : []),
-        {
-          key: 'security',
-          label: copy.nav.security,
-          rows: [
-            ...withLayer([], inGroup('security')),
-            { key: 'secrets', label: copy.secrets.title, to: '/settings/secrets' },
-            ...linkRows('security'),
-          ],
-        },
-      ]
+    : GROUPS.map((g) => ({
+        key: g,
+        label: copy.nav.groups[g],
+        rows: [...placed.filter((r) => r.group === g), ...linkRows(g)],
+      })).filter((g) => g.rows.length > 0)
   const known = new Set(groups.flatMap((g) => g.rows.map((r) => r.key)))
   const raw = (location.search as { section?: unknown }).section
   // A sub-page (Secrets, Tiers, Appearance, Password, Shortcuts) is current by its path; the workspace page by `?section=`.

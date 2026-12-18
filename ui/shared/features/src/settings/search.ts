@@ -1,5 +1,5 @@
 import { z } from 'zod/mini'
-import type { SettingsCapability } from '@nasiko/app-core/edition/edition'
+import type { SettingsCapability, SettingsGroup } from '@nasiko/app-core/edition/edition'
 import { opt } from '@nasiko/ui/lib/search'
 
 /** The core's workspace sections, in nav order (legacy settings-page.js TABS); a layer adds its own keys. */
@@ -15,6 +15,14 @@ export const CORE_REQUIRES: Record<CoreSection, SettingsCapability> = {
   limits: 'manage_users',
   registry: 'manage_users',
   mcp: 'manage_users',
+}
+
+/** Each core section's nav group (`SettingsGroup`). */
+export const CORE_GROUP: Record<CoreSection, SettingsGroup> = {
+  general: 'general',
+  limits: 'runtime',
+  registry: 'integrations',
+  mcp: 'integrations',
 }
 
 /**

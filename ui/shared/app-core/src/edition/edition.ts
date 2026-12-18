@@ -113,13 +113,19 @@ interface ConnectorGranteeKind {
 /** What a Settings section asks of the caller: the creator alone, or any workspace admin (`canManageUsers`). */
 export type SettingsCapability = 'superuser' | 'manage_users'
 
+/**
+ * Organization settings' nav groups, by job, in the order they show: General, AI behavior, Runtime, Integrations,
+ * Security, then Yours (the caller's own: Secrets and a layer's personal pages).
+ */
+export type SettingsGroup = 'general' | 'ai' | 'runtime' | 'integrations' | 'security' | 'personal'
+
 /** A section a layer adds to Settings' in-page nav (EE: Single sign-on), at `/settings?section=<key>`. */
 export interface SettingsSection {
   /** A later layer's section with the same key replaces this one, where it stands. */
   key: string
   label: string
-  /** Which nav group it sits in; Security sections come before Secrets. */
-  group: 'workspace' | 'security'
+  /** Which nav group it sits in. */
+  group: SettingsGroup
   /** The row it follows in its group (e.g. `general`); the end of the group when absent. */
   after?: string
   /** Who may open it, matching its API's gate; `superuser` when absent. */
@@ -134,8 +140,8 @@ export interface SettingsSection {
  * A layer's own personal (non-admin) settings row. Unlike
  * `SettingsSection` — which renders at `/settings?section=<key>`, a page the core redirects every non-admin
  * away from — this is a plain nav link to the layer's own dedicated route (its own file under `routes/_app/`,
- * same as the core's Chat context), so every user, admin or not, can reach it. Placed in the Security group,
- * after Chat context: a data preference, the same bucket as that one, not an Account (UI/auth) one.
+ * same as the core's Chat context), so every user, admin or not, can reach it. Placed in the Yours group,
+ * after Secrets: a data preference, not an Account (UI/auth) one.
  */
 export interface PersonalSettingsLink {
   key: string
@@ -143,12 +149,12 @@ export interface PersonalSettingsLink {
   /** The layer's own route, e.g. `/settings/<name>` — not `/settings?section=`. */
   to: string
   /**
-   * Its nav group: Security (after Secrets) when absent. Workspace puts it after the admin's sections, and shows the
-   * group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so).
+   * Its nav group: Yours (after Secrets) when absent. Another group puts it after that group's sections, and shows
+   * the group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so).
    * Account puts it in Account settings instead (the account menu's), after Password: the layer's route is then
    * under `/account/` and renders `SettingsLayout account` (EE: Devices).
    */
-  group?: 'workspace' | 'security' | 'account'
+  group?: SettingsGroup | 'account'
   /**
    * The link is a full page load, not an in-app move: for a page the server serves as its own document (MT:
    * `/security`, which has a stricter Content-Security-Policy than the app's).
