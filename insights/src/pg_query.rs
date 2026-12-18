@@ -11,8 +11,9 @@
 //!     `work_mem` cap and a row cap. The role, the read-only transaction and the scoped views are
 //!     the real guarantee.
 //!
-//! The scope comes from the caller's identity, never from the SQL (§7); resolving an identity to a
-//! `Scope` is the adapter's job. This module only applies a `Scope` it is given.
+//! The scope comes from the caller's identity, never from the arguments or the SQL (§7); resolving
+//! an identity to a [`Scope`] is the adapter's job. This module only applies the `Scope` it is
+//! given, and refuses a `user_id` filter that names someone outside it ([`crate::scope`]).
 
 use std::time::Instant;
 
@@ -35,6 +36,7 @@ use uuid::Uuid;
 
 use crate::limits::LIMITS;
 use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row as ResultRow};
+use crate::scope::{self, Scope};
 use crate::spec::{PG_VIEWS, PgView};
 
 /// The read-only role the migration creates; `run` drops to it for the query itself.
@@ -141,8 +143,10 @@ pub(crate) const ALLOWED_FUNCTIONS: &[&str] = &[
     "nullif",
 ];
 
-/// What one `insights_pg_query` call takes. Scope and limits are set by the server, never here.
+/// What one `insights_pg_query` call takes. Scope and limits are set by the server, never here, so
+/// any other argument (a `user_id`, a `scope`) is refused rather than silently ignored.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct PgQueryInput {
     /// One read-only `SELECT` (or `WITH … SELECT`) over the `insights.*` views.
     pub sql: String,
@@ -151,58 +155,12 @@ pub struct PgQueryInput {
     pub validate: bool,
 }
 
-/// Which users' rows the caller may see, resolved from identity (§7). Applied as the session GUCs
-/// the views read; `run` never widens it.
-#[derive(Debug, Clone)]
-pub struct Scope {
-    pub user_ids: Vec<Uuid>,
-    /// Every row (superuser); ignores `user_ids`.
-    pub all: bool,
-    /// Also rows with no `user_id` (admins only).
-    pub unattributed: bool,
-}
-
-impl Scope {
-    /// A normal user: only the rows they triggered.
-    pub fn member(user_id: Uuid) -> Self {
-        Self {
-            user_ids: vec![user_id],
-            all: false,
-            unattributed: false,
-        }
-    }
-
-    /// A superuser: every row, unattributed included.
-    pub fn superuser() -> Self {
-        Self {
-            user_ids: Vec::new(),
-            all: true,
-            unattributed: true,
-        }
-    }
-
-    /// An org admin: the given members, plus the unattributed rows admins may see.
-    pub fn members(user_ids: Vec<Uuid>) -> Self {
-        Self {
-            user_ids,
-            all: false,
-            unattributed: true,
-        }
-    }
-
-    fn user_ids_csv(&self) -> String {
-        self.user_ids
-            .iter()
-            .map(Uuid::to_string)
-            .collect::<Vec<_>>()
-            .join(",")
-    }
-}
-
 /// What a valid query is allowed to touch, gathered while guarding so `run` can name the source.
 struct Guarded {
     /// The `insights.<view>` relations the query reads, for `meta.source`.
     views: Vec<String>,
+    /// The users its `user_id` filters name, for `run` to check against the scope.
+    named_users: Vec<Uuid>,
 }
 
 /// Parse and check the SQL. On success, the `insights.*` views it reads.
@@ -267,6 +225,7 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
 
     Ok(Guarded {
         views: views.into_iter().collect(),
+        named_users: scope::named_user_ids(statement),
     })
 }
 
@@ -383,6 +342,7 @@ pub async fn run(
     scope: &Scope,
 ) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
+    scope.refuse_outside(&guarded.named_users)?;
     let started = Instant::now();
     let mut tx = pool.begin().await.map_err(internal)?;
 
@@ -492,7 +452,10 @@ async fn exec(tx: &mut sqlx::PgConnection, sql: &str) -> Result<(), QueryError> 
 }
 
 async fn explain(tx: &mut sqlx::PgConnection, sql: &str) -> Result<Plan, QueryError> {
-    let guarded = Guarded { views: Vec::new() };
+    let guarded = Guarded {
+        views: Vec::new(),
+        named_users: Vec::new(),
+    };
     let row = sqlx::query(&format!("EXPLAIN (FORMAT JSON) {sql}"))
         .fetch_one(&mut *tx)
         .await
@@ -839,14 +802,6 @@ mod tests {
     #[test]
     fn a_syntax_error_passes_the_postgres_sqlstate() {
         assert_eq!(err("SELECT 1 FROM insights.flows WHERE").code, "42601");
-    }
-
-    #[test]
-    fn member_scope_lists_the_user() {
-        let id = Uuid::from_u128(1);
-        let scope = Scope::member(id);
-        assert_eq!(scope.user_ids_csv(), id.to_string());
-        assert!(!scope.all && !scope.unattributed);
     }
 
     #[test]

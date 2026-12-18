@@ -182,7 +182,8 @@ pub mod code {
     pub const QUERY_FAILED: &str = "query_failed";
     /// The tool's arguments do not match its input schema.
     pub const INVALID_ARGUMENTS: &str = "invalid_arguments";
-    /// The caller may not use the insights tools (an inactive account, someone else's agent).
+    /// The caller may not do this: use the insights tools at all (an inactive account, someone
+    /// else's agent), or filter on a user outside the users their account can see.
     pub const NOT_PERMITTED: &str = "not_permitted";
     pub const RATE_LIMITED: &str = "rate_limited";
     /// A failure the caller cannot fix by changing the query; try again later.

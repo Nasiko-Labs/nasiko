@@ -85,7 +85,7 @@ fn pg_query_text() -> String {
         examples_section(PG_QUERY_TOOL),
         format!(
             "Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and \
-             EXPLAIN) without running it and returns the estimated rows and cost.\n\
+             EXPLAIN) without running it and returns the estimated rows and cost. {SCOPE_RULE}\n\
              Limits: one statement; {} s timeout; at most {} rows, a longer result is cut and \
              marked truncated; {} calls at once per workspace.\n{}",
             LIMITS.pg_timeout_ms / 1000,
@@ -157,7 +157,7 @@ fn lance_query_text() -> String {
         examples_section(LANCE_QUERY_TOOL),
         format!(
             "Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and \
-             EXPLAIN) without running it.\n\
+             EXPLAIN) without running it. {SCOPE_RULE}\n\
              Limits: {} s timeout with a bounded-memory engine that spills to disk, and a \
              required time filter so scans stay pruned — keep scans under {} rows; at most {} \
              rows returned, a longer result is cut and marked truncated; {} calls at once per \
@@ -273,6 +273,12 @@ fn examples_section(tool: &str) -> String {
         .collect();
     format!("Examples:\n{}", examples.join("\n\n"))
 }
+
+/// Whose rows a query sees, for both query tools (`crate::scope`). Worded so it holds whatever the
+/// rule for admins becomes.
+const SCOPE_RULE: &str = "There is no other argument: results cover only the users your account \
+                          may see (usually just you), and a user_id filter naming anyone else is \
+                          refused.";
 
 fn result_and_retry() -> String {
     format!(

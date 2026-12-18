@@ -2,7 +2,8 @@
 //! scoped, read-only execution path. Fresh DB per test, all oss migrations.
 //! Needs Postgres at `TEST_PG_URL` (default the infra compose one).
 
-use nasiko_insights::pg_query::{self, PgQueryInput, Scope};
+use nasiko_insights::pg_query::{self, PgQueryInput};
+use nasiko_insights::scope::Scope;
 use sqlx::{Connection, PgConnection, PgPool};
 use uuid::Uuid;
 
@@ -163,4 +164,62 @@ async fn an_unknown_column_passes_the_sqlstate_with_a_hint() {
     assert_eq!(err.code, "42703");
     let hint = err.hint.unwrap_or_default();
     assert!(hint.contains("valid columns"), "{hint}");
+}
+
+#[tokio::test]
+async fn a_filter_on_someone_else_is_refused_and_on_yourself_runs() {
+    let db = fresh_db().await;
+    let (a, b) = seed(&db).await;
+    let err = pg_query::run(
+        &db,
+        &query(&format!(
+            "SELECT count(*) AS n FROM insights.trace_usage WHERE user_id = '{b}'"
+        )),
+        &Scope::member(a),
+    )
+    .await
+    .expect_err("another user's id is outside a member's scope");
+    assert_eq!(err.code, "not_permitted");
+    assert!(err.message.contains(&b.to_string()), "{}", err.message);
+
+    let own = pg_query::run(
+        &db,
+        &query(&format!(
+            "SELECT count(*) AS n FROM insights.trace_usage WHERE user_id IN ('{a}')"
+        )),
+        &Scope::member(a),
+    )
+    .await
+    .expect("a member may filter on themselves");
+    assert_eq!(own.rows[0]["n"], 2);
+
+    let fleet = pg_query::run(
+        &db,
+        &query(&format!(
+            "SELECT count(*) AS n FROM insights.trace_usage WHERE user_id = '{b}'"
+        )),
+        &Scope::superuser(),
+    )
+    .await
+    .expect("fleet scope may name anyone");
+    assert_eq!(fleet.rows[0]["n"], 1);
+}
+
+#[tokio::test]
+async fn a_member_cannot_switch_the_scope_from_sql() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    for sql in [
+        "SELECT set_config('insights.scope_all', '1', true)",
+        "SELECT pg_catalog.set_config('insights.scope_all', '1', true), count(*) \
+         FROM insights.trace_usage",
+        "SET insights.scope_all = '1'",
+        "SELECT 1; SET LOCAL insights.scope_all = '1'",
+    ] {
+        let err = pg_query::run(&db, &query(sql), &Scope::member(a))
+            .await
+            .expect_err(sql);
+        assert_eq!(err.code, "rejected", "{sql}: {err:?}");
+    }
+    assert_eq!(count(&db, &Scope::member(a)).await, 2);
 }

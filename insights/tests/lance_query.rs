@@ -20,7 +20,7 @@ use uuid::Uuid;
 use nasiko_event_store::{EventStore, TieringConfig, cold};
 use nasiko_insights::catalog::TierBounds;
 use nasiko_insights::lance_query::{LanceQueryInput, run};
-use nasiko_insights::pg_query::Scope;
+use nasiko_insights::scope::Scope;
 use nasiko_insights::spec::LANCE_DATASETS;
 
 const USER_A: u128 = 0xA;
@@ -261,4 +261,54 @@ async fn an_unbounded_superuser_scan_is_refused() {
         .expect_err("an unbounded all-rows scan must be refused");
     assert_eq!(err.code, "rejected");
     assert!(err.message.contains("narrow"), "{err:?}");
+}
+
+#[tokio::test]
+async fn a_filter_on_someone_else_is_refused_and_on_yourself_runs() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let a = Uuid::from_u128(USER_A);
+    let b = Uuid::from_u128(USER_B);
+    let filtered = |user: Uuid| LanceQueryInput {
+        sql: format!(
+            "SELECT count(*) AS n FROM trace_usage \
+             WHERE started_at > now() - interval '3650 days' AND user_id = '{user}'"
+        ),
+        validate: false,
+    };
+
+    let err = run(&store, &bounds_future(), &filtered(b), &Scope::member(a))
+        .await
+        .expect_err("another user's id is outside a member's scope");
+    assert_eq!(err.code, "not_permitted", "{err:?}");
+
+    let own = run(&store, &bounds_future(), &filtered(a), &Scope::member(a))
+        .await
+        .expect("a member may filter on themselves");
+    assert_eq!(own.rows[0]["n"], 1, "{:?}", own.rows);
+}
+
+#[tokio::test]
+async fn the_raw_dataset_behind_the_view_cannot_be_named() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let input = LanceQueryInput {
+        sql: "SELECT count(*) FROM __ins_raw_trace_usage \
+              WHERE started_at > now() - interval '3650 days'"
+            .to_string(),
+        validate: false,
+    };
+    let err = run(
+        &store,
+        &bounds_future(),
+        &input,
+        &Scope::member(Uuid::from_u128(USER_A)),
+    )
+    .await
+    .expect_err("the unscoped provider is never reachable");
+    assert_eq!(err.code, "rejected", "{err:?}");
 }

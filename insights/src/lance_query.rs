@@ -10,9 +10,10 @@
 //!  2. [`run`] never exposes a raw Lance dataset. Each referenced dataset is registered under a
 //!     hidden name and reached only through a generated view that (a) projects *only* the dataset's
 //!     exposed columns, dropping content (INS-8); (b) filters `user_id` to the caller's [`Scope`],
-//!     resolved from identity and never from the SQL (§7); and (c) keeps only rows older than the
-//!     dataset's `cold_max`, so the hot tier is never double-counted (INS-6). The view, not the
-//!     guard, is the real guarantee.
+//!     resolved from identity and never from the arguments or the SQL (§7; a `user_id` filter
+//!     naming someone outside it is refused, [`crate::scope`]); and (c) keeps only rows older
+//!     than the dataset's `cold_max`, so the hot tier is never double-counted (INS-6). The view,
+//!     not the guard, is the real guarantee.
 //!  3. Execution runs with DDL/DML/statements disabled, a capped spilling memory pool (INS-14), a
 //!     wall-clock timeout and a row cap, so one query cannot take a node's memory or run forever.
 
@@ -45,10 +46,11 @@ use nasiko_event_store::EventStore;
 use crate::catalog::TierBounds;
 use crate::limits::LIMITS;
 use crate::pg_query::{
-    ALLOWED_FUNCTIONS, Scope, between_quotes, collect_cte_names, last_ident, nearest,
-    statement_kind, top_select_into,
+    ALLOWED_FUNCTIONS, between_quotes, collect_cte_names, last_ident, nearest, statement_kind,
+    top_select_into,
 };
 use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row};
+use crate::scope::{self, Scope};
 use crate::spec::{LANCE_DATASETS, LanceDataset};
 
 /// The hidden name a dataset's raw Lance provider is registered under; a generated view of the
@@ -71,8 +73,10 @@ const EXTRA_FUNCTIONS: &[&str] = &[
 /// The scope columns an `=`/`IN` filter may name to bound an all-rows (superuser) scan (INS-7).
 const ID_COLUMNS: &[&str] = &["user_id", "agent_id", "session_id"];
 
-/// What one `insights_lance_query` call takes. Scope and limits are set by the server, never here.
+/// What one `insights_lance_query` call takes. Scope and limits are set by the server, never here,
+/// so any other argument (a `user_id`, a `scope`) is refused rather than silently ignored.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct LanceQueryInput {
     /// One read-only `SELECT` (or `WITH … SELECT`) over the Lance datasets (see `insights_catalog`).
     pub sql: String,
@@ -86,6 +90,8 @@ pub struct LanceQueryInput {
 struct Guarded {
     /// The Lance datasets the query reads, in name order.
     datasets: Vec<&'static LanceDataset>,
+    /// The users its `user_id` filters name, for `run` to check against the scope.
+    named_users: Vec<uuid::Uuid>,
 }
 
 /// Parse and check the SQL. For clear, fixable errors before the query reaches DataFusion.
@@ -164,7 +170,10 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
     let datasets: Vec<&'static LanceDataset> = datasets.into_values().collect();
     enforce_time_filter(statement, &datasets)?;
 
-    Ok(Guarded { datasets })
+    Ok(Guarded {
+        datasets,
+        named_users: scope::named_user_ids(statement),
+    })
 }
 
 /// INS-7, the part that holds for every caller: at least one referenced dataset's time column must
@@ -264,6 +273,7 @@ pub async fn run(
     scope: &Scope,
 ) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
+    scope.refuse_outside(&guarded.named_users)?;
     enforce_bounded_scan(&input.sql, &guarded, scope)?;
     let started = Instant::now();
 
