@@ -1,5 +1,5 @@
 //! `insights_pg_query` (TECH-2026-050 A2, NAS-2058/NAS-2059): run one read-only `SELECT` over the
-//! `insights.*` views and return a chart-ready `{rows, columns, meta}` envelope.
+//! `insights.*` views and return the chart-ready [`QueryResult`] envelope.
 //!
 //! Two layers of defence, in the order they run:
 //!  1. [`guard`] parses the SQL (`sqlparser`, Postgres dialect) and rejects anything that is not a
@@ -20,7 +20,7 @@ use chrono::Utc;
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 use sqlparser::ast::{
     Expr, ObjectName, Query, SetExpr, Statement, TableFactor, visit_expressions, visit_relations,
@@ -34,6 +34,7 @@ use std::ops::ControlFlow;
 use uuid::Uuid;
 
 use crate::limits::LIMITS;
+use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row as ResultRow};
 use crate::spec::{PG_VIEWS, PgView};
 
 /// The read-only role the migration creates; `run` drops to it for the query itself.
@@ -198,68 +199,6 @@ impl Scope {
     }
 }
 
-/// A chart/table-ready result: typed `columns`, `rows` as JSON objects, and `meta` saying where the
-/// numbers came from and whether they were cut.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct PgQueryResult {
-    pub rows: Vec<Value>,
-    pub columns: Vec<ColumnMeta>,
-    pub meta: Meta,
-    /// Present only for `validate: true`: the planner's estimate, nothing executed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Plan>,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct ColumnMeta {
-    pub name: String,
-    #[serde(rename = "type")]
-    pub ty: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unit: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct Meta {
-    /// `postgres:` and the views read, so an LLM can say where the numbers came from.
-    pub source: String,
-    pub scanned_rows: u64,
-    /// When the data was read; hot Postgres is current, so this is the read time.
-    pub freshness: String,
-    pub truncated: bool,
-    pub took_ms: u64,
-}
-
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct Plan {
-    pub est_rows: f64,
-    pub est_cost: f64,
-}
-
-/// A fixable error the agent can read and retry (§4.3): a code (a Postgres SQLSTATE, or `rejected`
-/// for a guard refusal), a message, an optional hint (did-you-mean + valid columns) and, for a
-/// Postgres parse error, the character position.
-#[derive(Debug, Clone, Serialize, JsonSchema, PartialEq, Eq)]
-pub struct QueryError {
-    pub code: String,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub hint: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub position: Option<i32>,
-}
-
-impl QueryError {
-    pub(crate) fn rejected(message: impl Into<String>) -> Self {
-        Self {
-            code: "rejected".into(),
-            message: message.into(),
-            hint: None,
-            position: None,
-        }
-    }
-}
-
 /// What a valid query is allowed to touch, gathered while guarding so `run` can name the source.
 struct Guarded {
     /// The `insights.<view>` relations the query reads, for `meta.source`.
@@ -272,12 +211,8 @@ pub fn guard(sql: &str) -> Result<(), QueryError> {
 }
 
 fn guarded(sql: &str) -> Result<Guarded, QueryError> {
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| QueryError {
-        code: "42601".into(),
-        message: e.to_string(),
-        hint: None,
-        position: None,
-    })?;
+    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|e| QueryError::new("42601", e.to_string()))?;
     let [statement] = statements.as_slice() else {
         return Err(QueryError::rejected("send exactly one statement"));
     };
@@ -446,7 +381,7 @@ pub async fn run(
     pool: &PgPool,
     input: &PgQueryInput,
     scope: &Scope,
-) -> Result<PgQueryResult, QueryError> {
+) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
     let started = Instant::now();
     let mut tx = pool.begin().await.map_err(internal)?;
@@ -465,11 +400,13 @@ pub async fn run(
     if input.validate {
         let plan = explain(&mut tx, &input.sql).await?;
         drop(tx);
-        return Ok(PgQueryResult {
+        return Ok(QueryResult {
             rows: Vec::new(),
             columns: Vec::new(),
-            meta: meta(&guarded, 0, false, started),
+            meta: meta(&guarded, false, started),
             plan: Some(plan),
+            next_cursor: None,
+            error: None,
         });
     }
 
@@ -494,15 +431,17 @@ pub async fn run(
         .map(|r| row_columns(r, &guarded))
         .unwrap_or_default();
     let json_rows = rows.iter().map(row_to_json).collect();
-    Ok(PgQueryResult {
+    Ok(QueryResult {
         rows: json_rows,
         columns,
-        meta: meta(&guarded, rows.len() as u64, truncated, started),
+        meta: meta(&guarded, truncated, started),
         plan: None,
+        next_cursor: None,
+        error: None,
     })
 }
 
-fn meta(guarded: &Guarded, scanned_rows: u64, truncated: bool, started: Instant) -> Meta {
+fn meta(guarded: &Guarded, truncated: bool, started: Instant) -> Meta {
     let source = if guarded.views.is_empty() {
         "postgres:insights".to_string()
     } else {
@@ -510,8 +449,9 @@ fn meta(guarded: &Guarded, scanned_rows: u64, truncated: bool, started: Instant)
     };
     Meta {
         source,
-        scanned_rows,
-        freshness: Utc::now().to_rfc3339(),
+        tier_range: None,
+        scanned_rows: None,
+        freshness: Utc::now(),
         truncated,
         took_ms: started.elapsed().as_millis() as u64,
     }
@@ -560,14 +500,10 @@ async fn explain(tx: &mut sqlx::PgConnection, sql: &str) -> Result<Plan, QueryEr
     let plan: Value = row.try_get(0).map_err(internal)?;
     let top = plan.get(0).and_then(|p| p.get("Plan"));
     Ok(Plan {
-        est_rows: top
-            .and_then(|p| p.get("Plan Rows"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
+        est_rows: top.and_then(|p| p.get("Plan Rows")).and_then(Value::as_f64),
         est_cost: top
             .and_then(|p| p.get("Total Cost"))
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
+            .and_then(Value::as_f64),
     })
 }
 
@@ -605,12 +541,12 @@ fn unit_for(name: &str, guarded: &Guarded) -> Option<String> {
         .map(|u| u.as_str().to_string())
 }
 
-fn row_to_json(row: &PgRow) -> Value {
+fn row_to_json(row: &PgRow) -> ResultRow {
     let mut map = Map::new();
     for (i, col) in row.columns().iter().enumerate() {
         map.insert(col.name().to_string(), decode(row, i));
     }
-    Value::Object(map)
+    map
 }
 
 /// Decode one cell to JSON by its Postgres type. Unknown types fall back to their text form, then
@@ -700,12 +636,7 @@ fn stringify<T: ToString>(got: Result<Option<T>, sqlx::Error>) -> Value {
 
 /// An internal failure (a connection, a `SET`) the agent cannot fix by rewriting the query.
 fn internal(e: sqlx::Error) -> QueryError {
-    QueryError {
-        code: "internal".into(),
-        message: e.to_string(),
-        hint: None,
-        position: None,
-    }
+    QueryError::new("internal", e.to_string())
 }
 
 /// Map a Postgres error on the query itself to the envelope, passing the SQLSTATE through and, for
@@ -729,10 +660,8 @@ fn db_error(e: sqlx::Error, guarded: &Guarded) -> QueryError {
         _ => None,
     };
     QueryError {
-        code,
-        message,
         hint,
-        position: None,
+        ..QueryError::new(&code, message)
     }
 }
 

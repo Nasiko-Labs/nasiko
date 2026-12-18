@@ -1,0 +1,19 @@
+{
+  "rows": [],
+  "columns": [],
+  "meta": {
+    "source": "postgres:insights.trace_usage",
+    "tier_range": {
+      "from": "2026-11-15T00:00:00Z",
+      "to": null
+    },
+    "scanned_rows": null,
+    "freshness": "2026-12-17T09:30:00Z",
+    "truncated": false,
+    "took_ms": 6
+  },
+  "plan": {
+    "est_rows": 1240.0,
+    "est_cost": 318.42
+  }
+}

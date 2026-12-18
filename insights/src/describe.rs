@@ -276,8 +276,10 @@ fn examples_section(tool: &str) -> String {
 
 fn result_and_retry() -> String {
     format!(
-        "Result: {{rows, columns, meta}}. On an error, read its code, message and hint, fix the \
-         query and retry, at most {} times; then call {CATALOG_TOOL} or ask the user.",
+        "Result: {{rows, columns, meta, plan?}}; rows are objects keyed by column name. On an \
+         error the result is marked isError and its error field holds {{code, message, hint?, \
+         position?, sqlstate?}}: fix the query and retry, at most {} times; then call \
+         {CATALOG_TOOL} or ask the user.",
         LIMITS.max_retries
     )
 }

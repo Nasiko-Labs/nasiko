@@ -1,6 +1,6 @@
 //! `insights_lance_query` (TECH-2026-050 A3, NAS-2060): run one read-only DataFusion `SELECT` over
-//! the cold tier (the Lance datasets) and return the same chart-ready `{rows, columns, meta}`
-//! envelope as [`crate::pg_query`].
+//! the cold tier (the Lance datasets) and return the same chart-ready [`QueryResult`] envelope as
+//! [`crate::pg_query`].
 //!
 //! Three layers of defence, in the order they run:
 //!  1. [`guard`] parses the SQL (`sqlparser`) and rejects anything that is not a single `SELECT` /
@@ -34,7 +34,7 @@ use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::prelude::SessionConfig;
 use lance::datafusion::LanceTableProvider;
 use schemars::JsonSchema;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 use sqlparser::ast::{BinaryOperator, Expr, Statement, visit_expressions, visit_relations};
 use sqlparser::dialect::GenericDialect;
@@ -45,9 +45,10 @@ use nasiko_event_store::EventStore;
 use crate::catalog::TierBounds;
 use crate::limits::LIMITS;
 use crate::pg_query::{
-    ALLOWED_FUNCTIONS, ColumnMeta, Meta, Plan, QueryError, Scope, between_quotes,
-    collect_cte_names, last_ident, nearest, statement_kind, top_select_into,
+    ALLOWED_FUNCTIONS, Scope, between_quotes, collect_cte_names, last_ident, nearest,
+    statement_kind, top_select_into,
 };
+use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row};
 use crate::spec::{LANCE_DATASETS, LanceDataset};
 
 /// The hidden name a dataset's raw Lance provider is registered under; a generated view of the
@@ -80,19 +81,6 @@ pub struct LanceQueryInput {
     pub validate: bool,
 }
 
-/// A chart/table-ready result: typed `columns`, `rows` as JSON objects, and `meta` saying where the
-/// numbers came from and whether they were cut. Mirrors `pg_query::PgQueryResult` so the two tools'
-/// output is one shape.
-#[derive(Debug, Clone, Serialize, JsonSchema)]
-pub struct LanceQueryResult {
-    pub rows: Vec<Value>,
-    pub columns: Vec<ColumnMeta>,
-    pub meta: Meta,
-    /// Present only for `validate: true`: that the query planned, nothing executed.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub plan: Option<Plan>,
-}
-
 /// What a valid query is allowed to touch, gathered while guarding so `run` knows which datasets to
 /// register and `meta` can name the source.
 struct Guarded {
@@ -106,12 +94,8 @@ pub fn guard(sql: &str) -> Result<(), QueryError> {
 }
 
 fn guarded(sql: &str) -> Result<Guarded, QueryError> {
-    let statements = Parser::parse_sql(&GenericDialect {}, sql).map_err(|e| QueryError {
-        code: "42601".into(),
-        message: e.to_string(),
-        hint: None,
-        position: None,
-    })?;
+    let statements = Parser::parse_sql(&GenericDialect {}, sql)
+        .map_err(|e| QueryError::new("42601", e.to_string()))?;
     let [statement] = statements.as_slice() else {
         return Err(QueryError::rejected("send exactly one statement"));
     };
@@ -278,7 +262,7 @@ pub async fn run(
     bounds: &TierBounds,
     input: &LanceQueryInput,
     scope: &Scope,
-) -> Result<LanceQueryResult, QueryError> {
+) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
     enforce_bounded_scan(&input.sql, &guarded, scope)?;
     let started = Instant::now();
@@ -298,14 +282,18 @@ pub async fn run(
             .map_err(|e| df_error(e, &guarded))?
             .into_optimized_plan()
             .map_err(|e| df_error(e, &guarded))?;
-        return Ok(LanceQueryResult {
+        // DataFusion gives no row or cost estimate before running, so the plan says only that it
+        // planned.
+        return Ok(QueryResult {
             rows: Vec::new(),
             columns: Vec::new(),
-            meta: meta(&guarded, 0, false, started),
+            meta: meta(&guarded, false, started),
             plan: Some(Plan {
-                est_rows: 0.0,
-                est_cost: 0.0,
+                est_rows: None,
+                est_cost: None,
             }),
+            next_cursor: None,
+            error: None,
         });
     }
 
@@ -322,14 +310,14 @@ pub async fn run(
     let batches =
         tokio::time::timeout(Duration::from_millis(LIMITS.lance_timeout_ms), df.collect())
             .await
-            .map_err(|_| QueryError {
-                code: "timeout".into(),
-                message: format!(
-                    "the query ran longer than {} ms; narrow the time range or aggregate",
-                    LIMITS.lance_timeout_ms
-                ),
-                hint: None,
-                position: None,
+            .map_err(|_| {
+                QueryError::new(
+                    "timeout",
+                    format!(
+                        "the query ran longer than {} ms; narrow the time range or aggregate",
+                        LIMITS.lance_timeout_ms
+                    ),
+                )
             })?
             .map_err(|e| df_error(e, &guarded))?;
 
@@ -338,12 +326,13 @@ pub async fn run(
     if truncated {
         rows.truncate(cap as usize);
     }
-    let scanned = rows.len() as u64;
-    Ok(LanceQueryResult {
+    Ok(QueryResult {
         columns,
         rows,
-        meta: meta(&guarded, scanned, truncated, started),
+        meta: meta(&guarded, truncated, started),
         plan: None,
+        next_cursor: None,
+        error: None,
     })
 }
 
@@ -475,7 +464,7 @@ fn scope_predicate(scope: &Scope) -> String {
     }
 }
 
-fn meta(guarded: &Guarded, scanned_rows: u64, truncated: bool, started: Instant) -> Meta {
+fn meta(guarded: &Guarded, truncated: bool, started: Instant) -> Meta {
     let names = guarded
         .datasets
         .iter()
@@ -489,8 +478,9 @@ fn meta(guarded: &Guarded, scanned_rows: u64, truncated: bool, started: Instant)
     };
     Meta {
         source,
-        scanned_rows,
-        freshness: Utc::now().to_rfc3339(),
+        tier_range: None,
+        scanned_rows: None,
+        freshness: Utc::now(),
         truncated,
         took_ms: started.elapsed().as_millis() as u64,
     }
@@ -498,7 +488,7 @@ fn meta(guarded: &Guarded, scanned_rows: u64, truncated: bool, started: Instant)
 
 /// Turn the result batches into typed `columns` and JSON `rows`. Column units come from the exposed
 /// column docs of the datasets the query read, matched by output name.
-fn rows_from_batches(batches: &[RecordBatch], guarded: &Guarded) -> (Vec<ColumnMeta>, Vec<Value>) {
+fn rows_from_batches(batches: &[RecordBatch], guarded: &Guarded) -> (Vec<ColumnMeta>, Vec<Row>) {
     let Some(schema) = batches.first().map(|b| b.schema()) else {
         return (Vec::new(), Vec::new());
     };
@@ -518,7 +508,7 @@ fn rows_from_batches(batches: &[RecordBatch], guarded: &Guarded) -> (Vec<ColumnM
             for (c, field) in batch.schema().fields().iter().enumerate() {
                 map.insert(field.name().clone(), cell(batch.column(c), r));
             }
-            rows.push(Value::Object(map));
+            rows.push(map);
         }
     }
     (columns, rows)
@@ -597,12 +587,7 @@ fn down<T: 'static>(col: &dyn Array) -> Option<&T> {
 /// An internal failure (opening a cold dataset, registering a view, building the runtime) the agent
 /// cannot fix by rewriting the query.
 fn internal<E: std::fmt::Display>(e: E) -> QueryError {
-    QueryError {
-        code: "internal".into(),
-        message: e.to_string(),
-        hint: None,
-        position: None,
-    }
+    QueryError::new("internal", e.to_string())
 }
 
 /// Map a DataFusion error on the user's query to the envelope: a memory-budget overrun and an
@@ -614,30 +599,20 @@ fn df_error(e: DataFusionError, guarded: &Guarded) -> QueryError {
     if is_missing_column(&e, &message) {
         return QueryError {
             hint: Some(column_hint(&message, guarded)),
-            code: "undefined_column".into(),
-            message,
-            position: None,
+            ..QueryError::new("undefined_column", message)
         };
     }
     if matches!(e, DataFusionError::ResourcesExhausted(_))
         || message.contains("Resources exhausted")
     {
-        return QueryError {
-            code: "resource_exhausted".into(),
-            message: "the query exceeded its memory budget; aggregate, add filters, or narrow the \
-                      time range"
-                .into(),
-            hint: None,
-            position: None,
-        };
+        return QueryError::new(
+            "resource_exhausted",
+            "the query exceeded its memory budget; aggregate, add filters, or narrow the \
+             time range",
+        );
     }
     if let DataFusionError::SQL(pe, _) = &e {
-        return QueryError {
-            code: "42601".into(),
-            message: pe.to_string(),
-            hint: None,
-            position: None,
-        };
+        return QueryError::new("42601", pe.to_string());
     }
     QueryError::rejected(message)
 }

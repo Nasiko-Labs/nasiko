@@ -1,0 +1,39 @@
+{
+  "rows": [
+    {
+      "calls": 9214,
+      "p95_ms": 1840.0,
+      "tool_name": "github.search_code"
+    },
+    {
+      "calls": 3120,
+      "p95_ms": 612.5,
+      "tool_name": "slack.post_message"
+    }
+  ],
+  "columns": [
+    {
+      "name": "tool_name",
+      "type": "text"
+    },
+    {
+      "name": "calls",
+      "type": "int8"
+    },
+    {
+      "name": "p95_ms",
+      "type": "float8"
+    }
+  ],
+  "meta": {
+    "source": "lance:tool_calls",
+    "tier_range": {
+      "from": null,
+      "to": "2026-11-15T00:00:00Z"
+    },
+    "scanned_rows": 48210,
+    "freshness": "2026-11-14T23:59:59.999999Z",
+    "truncated": false,
+    "took_ms": 412
+  }
+}

@@ -1,0 +1,19 @@
+{
+  "rows": [],
+  "columns": [],
+  "meta": {
+    "source": "postgres",
+    "tier_range": null,
+    "scanned_rows": null,
+    "freshness": "2026-12-17T09:30:00Z",
+    "truncated": false,
+    "took_ms": 4
+  },
+  "error": {
+    "code": "unknown_column",
+    "message": "column \"cost_usdd\" does not exist",
+    "hint": "did you mean cost_usd? valid columns: agent_id, agent_name, cache_creation_tokens, cache_read_tokens, completion_cost_usd, cost_usd, error_count, input_tokens, latency_count, latency_sum, model, output_tokens, prompt_cost_usd, provider, source, tool_call_count, traces, ts, user_id",
+    "position": 24,
+    "sqlstate": "42703"
+  }
+}

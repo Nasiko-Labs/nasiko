@@ -1,0 +1,41 @@
+{
+  "rows": [
+    {
+      "agent_name": "support-triage",
+      "cost_usd": 41.27,
+      "traces": 1830
+    },
+    {
+      "agent_name": "code-review",
+      "cost_usd": 18.9,
+      "traces": 412
+    }
+  ],
+  "columns": [
+    {
+      "name": "agent_name",
+      "type": "text"
+    },
+    {
+      "name": "cost_usd",
+      "type": "float8",
+      "unit": "usd"
+    },
+    {
+      "name": "traces",
+      "type": "numeric",
+      "unit": "count"
+    }
+  ],
+  "meta": {
+    "source": "postgres:insights.trace_spend",
+    "tier_range": {
+      "from": null,
+      "to": null
+    },
+    "scanned_rows": null,
+    "freshness": "2026-12-17T09:30:00Z",
+    "truncated": false,
+    "took_ms": 38
+  }
+}

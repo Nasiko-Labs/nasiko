@@ -10,13 +10,15 @@
 //! - the Lance query engine registers exactly [`spec::LANCE_DATASETS`], projecting only their
 //!   exposed columns;
 //! - the query tools enforce [`limits::LIMITS`] and take their descriptions from [`describe`];
-//! - [`catalog`] is built from the spec plus each dataset's tier boundary.
+//! - [`catalog`] is built from the spec plus each dataset's tier boundary;
+//! - both query tools return [`result::QueryResult`], the published result and error contract.
 
 pub mod catalog;
 pub mod describe;
 pub mod lance_query;
 pub mod limits;
 pub mod pg_query;
+pub mod result;
 pub mod spec;
 
 /// Describes what the other two tools can query.
