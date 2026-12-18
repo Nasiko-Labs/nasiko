@@ -51,7 +51,18 @@ export function OverviewTab({
             <div key={k} className="min-w-0">
               <dt className="text-xs text-muted-foreground">{k}</dt>
               <dd className="truncate text-sm" title={v}>
-                {v}
+                {k === copy.factLabels.url && /^https?:\/\//.test(v) ? (
+                  <a
+                    href={v}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-primary-text underline-offset-4 hover:underline"
+                  >
+                    {v}
+                  </a>
+                ) : (
+                  v
+                )}
               </dd>
             </div>
           ))}
