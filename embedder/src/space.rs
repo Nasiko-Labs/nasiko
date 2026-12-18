@@ -29,6 +29,8 @@ pub struct ProviderSpace {
     shrink: Matrix,
     rotation: Matrix,
     lift: Matrix,
+    shrunk_floor: f32,
+    rotated_floor: f32,
 }
 
 /// What [`ProviderSpace::new`] is built from: the decoded matrices and the manifest facts that
@@ -40,6 +42,10 @@ pub(crate) struct SpaceParts {
     pub(crate) rotation: Matrix,
     pub(crate) rotation_name: String,
     pub(crate) rotation_sha256: String,
+    /// The shortlist floor for a provider question shrunk into this space.
+    pub(crate) shrunk_floor: f32,
+    /// The shortlist floor for a local question turned into this space.
+    pub(crate) rotated_floor: f32,
 }
 
 /// Why a space couldn't be built from otherwise valid files.
@@ -84,6 +90,8 @@ impl ProviderSpace {
             shrink: parts.shrink,
             rotation: parts.rotation,
             lift,
+            shrunk_floor: parts.shrunk_floor,
+            rotated_floor: parts.rotated_floor,
         };
         space.check_lift()?;
         Ok(space)
@@ -130,6 +138,17 @@ impl ProviderSpace {
     /// a local vector lifted into it.
     pub fn stores(&self, identity: &str) -> bool {
         identity == self.source_identity || identity == self.lifted_identity
+    }
+
+    /// The agent shortlist's floor for a question in this space: a provider question shrunk into
+    /// it, or a local one turned into it (`local`). Shrinking and rotating shift scores, so each has
+    /// its own, calibrated on off-topic questions.
+    pub fn score_floor(&self, local: bool) -> f32 {
+        if local {
+            self.rotated_floor
+        } else {
+            self.shrunk_floor
+        }
     }
 
     /// The width of the space (384).
@@ -182,32 +201,12 @@ fn short_sha(sha256_hex: &str) -> &str {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     use super::*;
-
-    /// A full-rank `4 × 64` shrink matrix with weights `q × 0.5`, `q` in `-7..=7`.
-    pub(crate) fn sample_q() -> Vec<Vec<i8>> {
-        (0..4)
-            .map(|i| {
-                (0..64)
-                    .map(|j| ((i * 5 + j * 3 + i * j) % 15) as i8 - 7)
-                    .collect()
-            })
-            .collect()
-    }
+    use crate::testing::{sample_q, sample_rotation};
 
     fn matrix(rows: usize, cols: usize, values: Vec<f32>) -> Matrix {
         Matrix { rows, cols, values }
-    }
-
-    /// A signed permutation: orthogonal, so it keeps lengths and dot products.
-    pub(crate) fn sample_rotation() -> Vec<f32> {
-        vec![
-            0.0, 1.0, 0.0, 0.0, //
-            -1.0, 0.0, 0.0, 0.0, //
-            0.0, 0.0, 0.0, 1.0, //
-            0.0, 0.0, 1.0, 0.0,
-        ]
     }
 
     fn space() -> ProviderSpace {
@@ -223,6 +222,8 @@ pub(crate) mod tests {
             rotation: matrix(4, 4, sample_rotation()),
             rotation_name: "R_O".into(),
             rotation_sha256: "b".repeat(64),
+            shrunk_floor: 0.24,
+            rotated_floor: 0.27,
         })
         .expect("full-rank sample")
     }
@@ -281,6 +282,13 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn provider_and_local_questions_have_their_own_floor() {
+        let space = space();
+        assert_eq!(space.score_floor(false), 0.24);
+        assert_eq!(space.score_floor(true), 0.27);
+    }
+
+    #[test]
     fn a_vector_of_the_wrong_width_is_refused() {
         let space = space();
         assert_eq!(
@@ -307,6 +315,8 @@ pub(crate) mod tests {
             rotation: matrix(4, 4, sample_rotation()),
             rotation_name: "R_O".into(),
             rotation_sha256: "b".repeat(64),
+            shrunk_floor: 0.24,
+            rotated_floor: 0.27,
         };
         assert!(matches!(
             ProviderSpace::new(parts),

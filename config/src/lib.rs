@@ -999,7 +999,7 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
             evals: EvalsConfig::from_env(),
-            embedding_fallback: EmbeddingFallbackConfig::from_env(),
+            embedding_fallback: EmbeddingFallbackConfig::from_env()?,
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a

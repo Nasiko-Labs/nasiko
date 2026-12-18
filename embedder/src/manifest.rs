@@ -39,6 +39,9 @@ pub(crate) struct ManifestEntry {
     pub(crate) pooling: Option<String>,
     /// For the local model: numbers per vector.
     pub(crate) dim: Option<usize>,
+    /// For a shrink matrix or a rotation: the agent shortlist's floor for a question shrunk by it
+    /// (provider up) or turned by it (local model): below it, no agent counts as a match.
+    pub(crate) score_floor: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]

@@ -156,22 +156,6 @@ async fn routed_search(
     Ok(found)
 }
 
-/// Earlier messages to compare with a question, through the router as one batch: a slow batch is
-/// not taken for the provider being down for questions.
-async fn routed_history_search(
-    routed: &RoutedEmbedder,
-    model: &str,
-    texts: &[String],
-) -> Result<SearchEmbeddings, RouterError> {
-    let mut found = routed
-        .backend
-        .embed_history_for_search(&routed.call, model, texts)
-        .await
-        .map_err(|e| RouterError::Embedding(format!("router embeddings failed: {e}")))?;
-    found.vectors = exactly(found.vectors, texts.len())?;
-    Ok(found)
-}
-
 fn exactly(vectors: Vec<Vec<f32>>, expected: usize) -> Result<Vec<Vec<f32>>, RouterError> {
     if vectors.len() == expected {
         Ok(vectors)
@@ -611,7 +595,7 @@ impl VectorStore {
             let miss_texts: Vec<String> = misses.iter().map(|(_, t)| t.clone()).collect();
             let (fetched, local): (Vec<Vec<f32>>, bool) = match &self.routed {
                 Some(r) => {
-                    let found = routed_history_search(r, &self.model, &miss_texts).await?;
+                    let found = routed_search(r, &self.model, &miss_texts, EmbedRole::Item).await?;
                     (found.vectors, found.local)
                 }
                 None => {
@@ -1047,72 +1031,6 @@ mod index_vector_cache_tests {
             VectorStore::build_routed(agents.to_vec(), routed(&backend), "m".into(), &pool()).await;
         }
         assert_eq!(backend.shrinks(), 2);
-    }
-
-    /// Answers history batches only, and counts them.
-    #[derive(Default)]
-    struct HistoryBackend {
-        batches: AtomicUsize,
-    }
-
-    #[async_trait]
-    impl LlmBackend for HistoryBackend {
-        async fn chat(
-            &self,
-            _call: &LlmCallContext,
-            _body: serde_json::Value,
-        ) -> Result<serde_json::Value, LlmError> {
-            Err(LlmError::failed(None, "no chat"))
-        }
-
-        async fn embed(
-            &self,
-            _call: &LlmCallContext,
-            _model: &str,
-            _texts: &[String],
-        ) -> Result<Vec<Vec<f32>>, String> {
-            Err("earlier messages are embedded as a history batch".into())
-        }
-
-        async fn embed_history_for_search(
-            &self,
-            _call: &LlmCallContext,
-            _model: &str,
-            texts: &[String],
-        ) -> Result<SearchEmbeddings, String> {
-            self.batches.fetch_add(1, Ordering::SeqCst);
-            Ok(SearchEmbeddings {
-                vectors: texts.iter().map(|_| vec![1.0, 0.0]).collect(),
-                local: false,
-            })
-        }
-
-        fn provider(&self) -> String {
-            "fake".into()
-        }
-    }
-
-    #[tokio::test]
-    async fn a_batch_of_earlier_messages_is_embedded_as_one_history_batch() {
-        let backend = Arc::new(HistoryBackend::default());
-        let store = VectorStore::build_routed(
-            vec![],
-            RoutedEmbedder {
-                backend: Arc::clone(&backend) as SharedLlmBackend,
-                call: LlmCallContext {
-                    user_id: Uuid::nil(),
-                    component: "test".into(),
-                    session_id: None,
-                },
-            },
-            "m".into(),
-            &pool(),
-        )
-        .await;
-        let texts = vec!["first".to_string(), "second".to_string()];
-        let vectors = store.embed_batch(&texts).await.unwrap();
-        assert_eq!(vectors, vec![vec![1.0, 0.0], vec![1.0, 0.0]]);
-        assert_eq!(backend.batches.load(Ordering::SeqCst), 1);
     }
 }
 

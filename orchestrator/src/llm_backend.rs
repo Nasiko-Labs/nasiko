@@ -226,37 +226,6 @@ pub trait LlmBackend: Send + Sync {
         })
     }
 
-    /// Earlier messages to compare with a question: items in the space of [`Self::search_identity`]
-    /// (as [`Self::embed_for_search`] makes them), embedded as a batch, so a slow batch on a healthy
-    /// provider is not taken for the provider being down for questions. Default:
-    /// [`Self::embed_for_search`] with [`EmbedRole::Item`].
-    async fn embed_history_for_search(
-        &self,
-        call: &LlmCallContext,
-        model: &str,
-        texts: &[String],
-    ) -> Result<SearchEmbeddings, String> {
-        self.embed_for_search(call, model, texts, EmbedRole::Item)
-            .await
-    }
-
-    /// `texts` as vectors for a search in two steps, from one embedding call: a first pass that
-    /// compares them with stored vectors as stored, then a re-rank of its results in the search
-    /// space. Default: the provider's vectors for the first pass, and no re-rank.
-    async fn embed_for_two_step_search(
-        &self,
-        call: &LlmCallContext,
-        model: &str,
-        texts: &[String],
-        _role: EmbedRole,
-    ) -> Result<TwoStepSearchEmbeddings, String> {
-        Ok(TwoStepSearchEmbeddings {
-            stored: self.embed(call, model, texts).await?,
-            search: None,
-            local: false,
-        })
-    }
-
     /// `texts` as vectors to store, with the identity to store them under. Default: the
     /// provider's vectors under [`LlmBackend::embedding_identity`].
     async fn embed_for_storage(
@@ -287,19 +256,6 @@ pub trait LlmBackend: Send + Sync {
     /// space of [`Self::search_identity`]. `None` if it can't be used. Default: unchanged.
     fn to_search_space(&self, _identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
         Some(stored)
-    }
-
-    /// `texts` embedded by the local model behind the search space of `identity` (the space
-    /// [`Self::to_search_space`] uses), whether the provider is up or not: as the model makes them,
-    /// in no space. For comparing texts saved by different models. Default: an error, there is no
-    /// local model.
-    async fn embed_with_local_model(
-        &self,
-        _identity: &str,
-        _texts: &[String],
-        _role: EmbedRole,
-    ) -> Result<Vec<Vec<f32>>, String> {
-        Err("no local embedding model".into())
     }
 
     /// The lowest best score at which a search for `model` still counts as a match, for a
@@ -340,7 +296,91 @@ pub trait LlmBackend: Send + Sync {
 
 pub type SharedLlmBackend = Arc<dyn LlmBackend>;
 
-pub use nasiko_embedder::{
-    EmbedFailure, EmbedFailureKind, EmbedRole, SearchEmbeddings, StoredEmbeddings,
-    TwoStepSearchEmbeddings,
-};
+pub use nasiko_embedder::EmbedRole;
+
+/// What an embedding failure says about the provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EmbedFailureKind {
+    /// The provider couldn't answer: a timeout, a failed connection, 408, 409, 429 or a 5xx.
+    /// It may answer again soon.
+    Outage,
+    /// The provider answered that our setup is wrong: 401, 402, 403 or 404 (a bad key, no access,
+    /// an unknown model). It won't pass on its own; someone has to fix the setup.
+    Setup,
+    /// The provider refused this request: any other 4xx (400, 413, 422...). The request is at
+    /// fault, not the provider.
+    Request,
+}
+
+impl EmbedFailureKind {
+    /// The kind of failure an HTTP status from the provider means.
+    pub fn from_status(status: u16) -> Self {
+        match status {
+            408 | 409 | 429 => Self::Outage,
+            401..=404 => Self::Setup,
+            400..=499 => Self::Request,
+            _ => Self::Outage,
+        }
+    }
+}
+
+/// A failed embedding call, sorted by [`EmbedFailureKind`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmbedFailure {
+    pub kind: EmbedFailureKind,
+    pub message: String,
+}
+
+impl EmbedFailure {
+    pub fn new(kind: EmbedFailureKind, message: String) -> Self {
+        Self { kind, message }
+    }
+
+    /// A failure nothing sorted: it counts as an outage.
+    pub fn unsorted(message: String) -> Self {
+        Self::new(EmbedFailureKind::Outage, message)
+    }
+}
+
+/// Vectors to search with, from [`LlmBackend::embed_for_search`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SearchEmbeddings {
+    pub vectors: Vec<Vec<f32>>,
+    /// The provider was down and a local model made them. They are as comparable as the
+    /// provider's, but a little less accurate, so callers don't cache them.
+    pub local: bool,
+}
+
+/// Vectors to store, from [`LlmBackend::embed_for_storage`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoredEmbeddings {
+    pub vectors: Vec<Vec<f32>>,
+    /// The identity to store them under: the provider's, or one that marks them as made while
+    /// the provider was down.
+    pub identity: String,
+}
+
+#[cfg(test)]
+mod embed_failure_tests {
+    use super::EmbedFailureKind::{self, Outage, Request, Setup};
+
+    #[test]
+    fn statuses_sort_into_outage_setup_and_request() {
+        for (status, kind) in [
+            (408, Outage),
+            (409, Outage),
+            (429, Outage),
+            (500, Outage),
+            (503, Outage),
+            (401, Setup),
+            (402, Setup),
+            (403, Setup),
+            (404, Setup),
+            (400, Request),
+            (413, Request),
+            (422, Request),
+        ] {
+            assert_eq!(EmbedFailureKind::from_status(status), kind, "{status}");
+        }
+    }
+}

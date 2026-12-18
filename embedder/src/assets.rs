@@ -239,6 +239,8 @@ fn build_space(
         rotation,
         rotation_name: file_stem(&rotation_entry.name).to_owned(),
         rotation_sha256: rotation_entry.sha256.clone(),
+        shrunk_floor: score_floor(shrink_entry)?,
+        rotated_floor: score_floor(rotation_entry)?,
     };
     ProviderSpace::new(parts).map_err(|error| match error {
         SpaceError::Singular => AssetError::Singular {
@@ -328,6 +330,14 @@ fn decode_rotation(entry: &ManifestEntry, bytes: &[u8], dim: usize) -> Result<Ma
     decode_f32(bytes, dim, dim).ok_or_else(|| format_error(entry, "doesn't fit its shape"))
 }
 
+/// A shrink matrix's or rotation's shortlist floor: a cosine strictly between 0 and 1.
+fn score_floor(entry: &ManifestEntry) -> Result<f32, AssetError> {
+    entry
+        .score_floor
+        .filter(|floor| *floor > 0.0 && *floor < 1.0)
+        .ok_or_else(|| format_error(entry, "has no score_floor between 0 and 1"))
+}
+
 fn check_unique_sources(spaces: &[ProviderSpace]) -> Result<(), AssetError> {
     let mut seen = HashSet::new();
     for space in spaces {
@@ -366,72 +376,8 @@ fn rotation_error(entry: &ManifestEntry, reason: &str) -> AssetError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::matrix::tests::encode_int4;
-    use crate::space::tests::{sample_q, sample_rotation};
+    use crate::testing::{TINY_SOURCE_IDENTITY as OPENAI, TinyAssets as Sample};
     use serde_json::{Value, json};
-
-    const OPENAI: &str = "openai/text-embedding-3-small";
-    const HALF_SCALE_BITS: u16 = 0x3800;
-
-    struct Sample {
-        manifest: Value,
-        files: Vec<(&'static str, Vec<u8>)>,
-    }
-
-    impl Sample {
-        fn new() -> Self {
-            let model = b"model bytes".to_vec();
-            let tokenizer = b"tokenizer bytes".to_vec();
-            let shrink = encode_int4(&sample_q(), HALF_SCALE_BITS);
-            let dequantized = decode_int4(&shrink, 4, 64)
-                .expect("valid sample")
-                .to_le_bytes();
-            let rotation: Vec<u8> = sample_rotation()
-                .iter()
-                .flat_map(|v| v.to_le_bytes())
-                .collect();
-            let manifest = json!({ "files": [
-                { "name": "model.onnx", "role": "local_model", "bytes": model.len(), "sha256": sha256_hex(&model),
-                  "query_prefix": "query: ", "max_tokens": 512, "pooling": "cls", "dim": 4 },
-                { "name": "tokenizer.json", "role": "local_model_tokenizer", "bytes": tokenizer.len(),
-                  "sha256": sha256_hex(&tokenizer) },
-                { "name": "P_openai.bin", "role": "shrink_openai", "bytes": shrink.len(), "sha256": sha256_hex(&shrink),
-                  "shape": [4, 64], "dtype": "int4",
-                  "quantization": { "bits": 4, "group": 32, "scale_dtype": "float16", "symmetric": true },
-                  "source_identity": OPENAI, "dequantized_sha256": sha256_hex(&dequantized) },
-                { "name": "R_O.bin", "role": "rotation_openai", "bytes": rotation.len(), "sha256": sha256_hex(&rotation),
-                  "shape": [4, 4], "dtype": "float32",
-                  "fitted_on": { "shrink": sha256_hex(&shrink), "local_model": sha256_hex(&model) } },
-            ]});
-            Self {
-                manifest,
-                files: vec![
-                    ("model.onnx", model),
-                    ("tokenizer.json", tokenizer),
-                    ("P_openai.bin", shrink),
-                    ("R_O.bin", rotation),
-                ],
-            }
-        }
-
-        fn entry(&mut self, name: &str) -> &mut Value {
-            self.manifest["files"]
-                .as_array_mut()
-                .expect("files array")
-                .iter_mut()
-                .find(|entry| entry["name"] == name)
-                .expect("sample entry")
-        }
-
-        fn load(self) -> Result<EmbeddingAssets, AssetError> {
-            let files: Vec<(&str, &'static [u8])> = self
-                .files
-                .into_iter()
-                .map(|(name, bytes)| (name, &*Box::leak(bytes.into_boxed_slice())))
-                .collect();
-            EmbeddingAssets::from_bytes(&self.manifest.to_string(), files)
-        }
-    }
 
     #[test]
     fn a_valid_set_loads_into_one_space_per_shrink_matrix() {
@@ -515,6 +461,21 @@ mod tests {
         let mut sample = Sample::new();
         sample.entry("P_openai.bin")["dequantized_sha256"] = json!("0".repeat(64));
         assert!(matches!(sample.load(), Err(AssetError::Decoding { .. })));
+    }
+
+    #[test]
+    fn a_missing_or_impossible_floor_is_refused() {
+        let mut missing = Sample::new();
+        missing.entry("R_O.bin")["score_floor"] = Value::Null;
+        assert!(
+            matches!(missing.load(), Err(AssetError::Format { name, .. }) if name == "R_O.bin")
+        );
+
+        let mut impossible = Sample::new();
+        impossible.entry("P_openai.bin")["score_floor"] = json!(1.5);
+        assert!(
+            matches!(impossible.load(), Err(AssetError::Format { name, .. }) if name == "P_openai.bin")
+        );
     }
 
     #[test]

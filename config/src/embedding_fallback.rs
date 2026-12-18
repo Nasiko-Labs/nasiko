@@ -6,7 +6,7 @@
 use std::ops::RangeInclusive;
 use std::time::Duration;
 
-use nasiko_utils::{env_bool, env_parse};
+use nasiko_utils::env_parse;
 
 /// Default wait for the provider before a call falls back to the local model.
 const DEFAULT_PROVIDER_TIMEOUT_SECS: u64 = 10;
@@ -17,25 +17,33 @@ const DEFAULT_BREAKER_OPEN_SECS: u64 = 60;
 const PROVIDER_TIMEOUT_SECS_RANGE: RangeInclusive<u64> = 1..=120;
 /// Accepted open windows: at least a second, at most an hour before the provider is tried again.
 const BREAKER_OPEN_SECS_RANGE: RangeInclusive<u64> = 1..=3600;
+/// Whether the fallback is on when `EMBEDDING_FALLBACK` is unset: off until the rollout is done.
+const DEFAULT_ENABLED: bool = false;
+/// What `EMBEDDING_FALLBACK` accepts, in any case: the words for on, and for off.
+const SWITCH_ON: [&str; 5] = ["true", "1", "on", "yes", "enabled"];
+const SWITCH_OFF: [&str; 5] = ["false", "0", "off", "no", "disabled"];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EmbeddingFallbackConfig {
     /// Whether search shrinks to 384 numbers and falls back to the local model.
     /// `EMBEDDING_FALLBACK`, default `false` (today's behaviour), so an install takes it on only
-    /// when its operator sets `true`.
+    /// when its operator sets `true`. Also `on`/`off`, `yes`/`no`, `enabled`/`disabled` and
+    /// `1`/`0`; empty is off, as for every other boolean; any other value stops startup.
     pub enabled: bool,
-    /// How long an embedding call waits for the provider before it falls back.
+    /// How long a question waits for the provider before it falls back; a call that stores items
+    /// also gets a little time per item, so a large healthy batch isn't taken for an outage.
     /// `EMBEDDING_PROVIDER_TIMEOUT_SECS`, default 10, clamped to 1-120.
     pub provider_timeout: Duration,
-    /// How long every call goes straight to the local model after a provider failure, before the
-    /// provider is tried again. `EMBEDDING_BREAKER_OPEN_SECS`, default 60, clamped to 1-3600.
+    /// How long calls of one kind (questions, or items to store) go straight to the local model
+    /// after one of them failed, before the provider is tried again; each kind keeps its own
+    /// window. `EMBEDDING_BREAKER_OPEN_SECS`, default 60, clamped to 1-3600.
     pub breaker_open: Duration,
 }
 
 impl Default for EmbeddingFallbackConfig {
     fn default() -> Self {
         Self {
-            enabled: false,
+            enabled: DEFAULT_ENABLED,
             provider_timeout: Duration::from_secs(DEFAULT_PROVIDER_TIMEOUT_SECS),
             breaker_open: Duration::from_secs(DEFAULT_BREAKER_OPEN_SECS),
         }
@@ -43,9 +51,10 @@ impl Default for EmbeddingFallbackConfig {
 }
 
 impl EmbeddingFallbackConfig {
-    pub fn from_env() -> Self {
-        Self {
-            enabled: env_bool("EMBEDDING_FALLBACK", false),
+    /// Fails on an `EMBEDDING_FALLBACK` it can't read, which stops startup.
+    pub fn from_env() -> anyhow::Result<Self> {
+        Ok(Self {
+            enabled: switch_from(std::env::var("EMBEDDING_FALLBACK").ok().as_deref())?,
             provider_timeout: seconds_within(
                 env_parse(
                     "EMBEDDING_PROVIDER_TIMEOUT_SECS",
@@ -57,8 +66,29 @@ impl EmbeddingFallbackConfig {
                 env_parse("EMBEDDING_BREAKER_OPEN_SECS", DEFAULT_BREAKER_OPEN_SECS),
                 BREAKER_OPEN_SECS_RANGE,
             ),
-        }
+        })
     }
+}
+
+/// The switch: unset is the default (off), empty is off as for every other boolean, and
+/// otherwise one of [`SWITCH_ON`] or [`SWITCH_OFF`]. Any other value is an error rather than the
+/// default: reading `on` or a typo as the default would leave the fallback off when an operator
+/// asked for it.
+fn switch_from(raw: Option<&str>) -> anyhow::Result<bool> {
+    let Some(raw) = raw else {
+        return Ok(DEFAULT_ENABLED);
+    };
+    let word = raw.trim().to_ascii_lowercase();
+    if word.is_empty() || SWITCH_OFF.contains(&word.as_str()) {
+        return Ok(false);
+    }
+    if SWITCH_ON.contains(&word.as_str()) {
+        return Ok(true);
+    }
+    anyhow::bail!(
+        "EMBEDDING_FALLBACK={raw:?} is not valid: use true or false \
+         (on/off, yes/no, enabled/disabled and 1/0 also work)"
+    )
 }
 
 fn seconds_within(secs: u64, range: RangeInclusive<u64>) -> Duration {
@@ -75,6 +105,26 @@ mod tests {
         assert!(!config.enabled);
         assert_eq!(config.provider_timeout, Duration::from_secs(10));
         assert_eq!(config.breaker_open, Duration::from_secs(60));
+    }
+
+    #[test]
+    fn the_switch_reads_on_and_off_in_any_usual_word() {
+        assert!(!switch_from(None).unwrap(), "unset is the default: off");
+        for on in ["true", "1", "on", "yes", "enabled", "TRUE", " On "] {
+            assert!(switch_from(Some(on)).unwrap(), "{on:?}");
+        }
+        for off in ["false", "0", "off", "no", "disabled", "FALSE", " Off ", ""] {
+            assert!(!switch_from(Some(off)).unwrap(), "{off:?}");
+        }
+    }
+
+    #[test]
+    fn a_switch_value_it_cant_read_is_an_error_not_the_default() {
+        for bad in ["flase", "nope", "2", "maybe"] {
+            let error = switch_from(Some(bad)).unwrap_err().to_string();
+            assert!(error.contains(bad), "{error}");
+            assert!(error.contains("use true or false"), "{error}");
+        }
     }
 
     #[test]

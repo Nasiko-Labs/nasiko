@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 // ─── Infra endpoints — overridable via env for CI ────────────────────────────
 
-fn pg_admin_url() -> String {
+pub fn pg_admin_url() -> String {
     std::env::var("TEST_PG_URL")
         .unwrap_or_else(|_| "postgres://nasiko:nasiko@localhost:5432/nasiko_dev".into())
 }
@@ -586,7 +586,7 @@ pub struct TestServer {
 /// DSM segments per connection for parallel workers, and a per-test admin pool
 /// of default size (10) quickly exhausts the system's shared-memory budget
 /// when many test DBs are created in sequence.
-fn minimal_pool_opts() -> PgPoolOptions {
+pub fn minimal_pool_opts() -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(1)
         .min_connections(0)
