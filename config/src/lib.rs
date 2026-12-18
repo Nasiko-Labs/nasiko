@@ -3,10 +3,12 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
+mod embedding_fallback;
 mod evals;
 pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
+pub use embedding_fallback::EmbeddingFallbackConfig;
 pub use evals::EvalsConfig;
 pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
@@ -240,6 +242,9 @@ pub struct Config {
     pub coding_agent_ingest: CodingAgentIngestConfig,
     /// Replay evals run by this server (`EVAL_*`).
     pub evals: EvalsConfig,
+    /// 384-wide search and the local-model fallback while the embedding provider is down
+    /// (`EMBEDDING_FALLBACK`, `EMBEDDING_PROVIDER_TIMEOUT_SECS`, `EMBEDDING_BREAKER_OPEN_SECS`).
+    pub embedding_fallback: EmbeddingFallbackConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -563,10 +568,6 @@ pub struct Config {
     /// as its own text part (`AGENT_CONTEXT_CURRENT_TIME`, default on;
     /// `nasiko_types::agent_clock`). Off sends agent messages exactly as before.
     pub agent_current_time: bool,
-    /// Whether Agent X-ray checks agents' source and confirms them live after deploy
-    /// (`XRAY_ENABLED`, default on). Off, no report is made and every way in behaves as before:
-    /// an operator's switch, without a release.
-    pub xray_enabled: bool,
     // ─── OIDC SSO ───────────────────────────────────────────────────────────
     pub oidc_issuer_url: Option<String>,
     pub oidc_client_id: Option<String>,
@@ -998,6 +999,7 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
             evals: EvalsConfig::from_env(),
+            embedding_fallback: EmbeddingFallbackConfig::from_env(),
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
@@ -1147,7 +1149,6 @@ impl Config {
             .map_err(anyhow::Error::msg)?,
             mcp_extra_ca_bundle: nonempty_env("MCP_EXTRA_CA_BUNDLE"),
             agent_current_time: env_bool("AGENT_CONTEXT_CURRENT_TIME", true),
-            xray_enabled: env_bool("XRAY_ENABLED", true),
             oidc_issuer_url: std::env::var("OIDC_ISSUER_URL")
                 .ok()
                 .filter(|s| !s.is_empty()),

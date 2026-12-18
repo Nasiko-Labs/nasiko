@@ -4,7 +4,7 @@
 /// Inputs per float16 scale in a 4-bit matrix.
 pub(crate) const INT4_GROUP: usize = 32;
 /// A stored nibble is the weight's integer `q` (`-7..=7`) plus this.
-pub(crate) const INT4_NIBBLE_OFFSET: i8 = 8;
+const INT4_NIBBLE_OFFSET: i8 = 8;
 /// `2^-24`, the value of one unit in a float16 subnormal.
 const F16_SUBNORMAL_UNIT: f32 = 1.0 / 16_777_216.0;
 /// How far below its own original diagonal a Cholesky pivot may fall before the matrix counts
@@ -203,14 +203,32 @@ fn solve_columns(factor: &[f64], k: usize, r: &Matrix) -> Vec<f64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use crate::testing::encode_int4;
 
     #[test]
     fn normalize_scales_to_length_one_and_keeps_zero() {
         assert_eq!(normalize(vec![3.0, 4.0]), vec![0.6, 0.8]);
         assert_eq!(normalize(vec![0.0, 0.0]), vec![0.0, 0.0]);
+    }
+
+    /// Packs integer weights (`-7..=7`) with one scale per group of 32, in the exporter's layout.
+    pub(crate) fn encode_int4(q: &[Vec<i8>], scale_bits: u16) -> Vec<u8> {
+        let mut bytes: Vec<u8> = q
+            .iter()
+            .flat_map(|row| {
+                row.as_chunks::<2>().0.iter().map(|[even, odd]| {
+                    let low = (even + INT4_NIBBLE_OFFSET) as u8;
+                    let high = (odd + INT4_NIBBLE_OFFSET) as u8;
+                    low | (high << 4)
+                })
+            })
+            .collect();
+        let scales = q.len() * (q[0].len() / INT4_GROUP);
+        for _ in 0..scales {
+            bytes.extend_from_slice(&scale_bits.to_le_bytes());
+        }
+        bytes
     }
 
     #[test]

@@ -6,8 +6,8 @@ use sha2::{Digest, Sha256};
 
 use crate::local::LocalModelSettings;
 use crate::manifest::{
-    LOCAL_IDENTITY_PREFIX, Manifest, ManifestEntry, POOLING_CLS, Quantization, ROLE_LOCAL_MODEL,
-    ROLE_LOCAL_TOKENIZER, ROLE_ROTATION_PREFIX, ROLE_SHRINK_PREFIX,
+    Manifest, ManifestEntry, POOLING_CLS, Quantization, ROLE_LOCAL_MODEL, ROLE_LOCAL_TOKENIZER,
+    ROLE_ROTATION_PREFIX, ROLE_SHRINK_PREFIX,
 };
 use crate::matrix::{INT4_GROUP, Matrix, decode_f32, decode_int4};
 use crate::space::{ProviderSpace, SpaceError, SpaceParts};
@@ -72,13 +72,12 @@ impl EmbeddingAssets {
         let local_model = single_role(&manifest, ROLE_LOCAL_MODEL)?;
         let local_tokenizer = single_role(&manifest, ROLE_LOCAL_TOKENIZER)?;
         let local_model_settings = local_model_settings(local_model)?;
-        let local_identity = local_identity(local_model)?;
         check_rotations_have_a_shrink(&manifest)?;
         let spaces = manifest
             .files
             .iter()
             .filter(|entry| entry.role.starts_with(ROLE_SHRINK_PREFIX))
-            .map(|shrink| build_space(&manifest, &files, shrink, local_model, local_identity))
+            .map(|shrink| build_space(&manifest, &files, shrink, &local_model.sha256))
             .collect::<Result<Vec<_>, _>>()?;
         check_unique_sources(&spaces)?;
         if let Some(space) = spaces
@@ -147,17 +146,6 @@ fn local_model_settings(entry: &ManifestEntry) -> Result<LocalModelSettings, Ass
             .filter(|dim| *dim > 0)
             .ok_or_else(|| format_error(entry, "has no dim"))?,
     })
-}
-
-/// The local model's `local/<name>` identity. The prefix keeps a lifted row's name apart from
-/// every provider's.
-fn local_identity(entry: &ManifestEntry) -> Result<&str, AssetError> {
-    entry
-        .identity
-        .as_deref()
-        .filter(|identity| identity.len() > LOCAL_IDENTITY_PREFIX.len())
-        .filter(|identity| identity.starts_with(LOCAL_IDENTITY_PREFIX))
-        .ok_or_else(|| format_error(entry, "has no identity of the form local/<name>"))
 }
 
 fn verified_files<'a>(
@@ -235,26 +223,22 @@ fn build_space(
     manifest: &Manifest,
     files: &HashMap<String, &'static [u8]>,
     shrink_entry: &ManifestEntry,
-    local_model: &ManifestEntry,
-    local_identity: &str,
+    local_model_sha256: &str,
 ) -> Result<ProviderSpace, AssetError> {
     let source_identity = shrink_entry
         .source_identity
         .clone()
         .ok_or_else(|| format_error(shrink_entry, "has no source_identity"))?;
     let shrink = decode_shrink(shrink_entry, files[&shrink_entry.name])?;
-    let rotation_entry = rotation_fitted_on(manifest, shrink_entry, &local_model.sha256)?;
+    let rotation_entry = rotation_fitted_on(manifest, shrink_entry, local_model_sha256)?;
     let rotation = decode_rotation(rotation_entry, files[&rotation_entry.name], shrink.rows)?;
     let parts = SpaceParts {
         source_identity,
-        local_identity: local_identity.to_owned(),
         shrink,
         shrink_sha256: shrink_entry.sha256.clone(),
         rotation,
         rotation_name: file_stem(&rotation_entry.name).to_owned(),
         rotation_sha256: rotation_entry.sha256.clone(),
-        shrunk_floor: score_floor(shrink_entry)?,
-        rotated_floor: score_floor(rotation_entry)?,
     };
     ProviderSpace::new(parts).map_err(|error| match error {
         SpaceError::Singular => AssetError::Singular {
@@ -344,14 +328,6 @@ fn decode_rotation(entry: &ManifestEntry, bytes: &[u8], dim: usize) -> Result<Ma
     decode_f32(bytes, dim, dim).ok_or_else(|| format_error(entry, "doesn't fit its shape"))
 }
 
-/// A shrink matrix's or rotation's shortlist floor: a cosine strictly between 0 and 1.
-fn score_floor(entry: &ManifestEntry) -> Result<f32, AssetError> {
-    entry
-        .score_floor
-        .filter(|floor| *floor > 0.0 && *floor < 1.0)
-        .ok_or_else(|| format_error(entry, "has no score_floor between 0 and 1"))
-}
-
 fn check_unique_sources(spaces: &[ProviderSpace]) -> Result<(), AssetError> {
     let mut seen = HashSet::new();
     for space in spaces {
@@ -390,8 +366,72 @@ fn rotation_error(entry: &ManifestEntry, reason: &str) -> AssetError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{TINY_SOURCE_IDENTITY as OPENAI, TinyAssets as Sample};
+    use crate::matrix::tests::encode_int4;
+    use crate::space::tests::{sample_q, sample_rotation};
     use serde_json::{Value, json};
+
+    const OPENAI: &str = "openai/text-embedding-3-small";
+    const HALF_SCALE_BITS: u16 = 0x3800;
+
+    struct Sample {
+        manifest: Value,
+        files: Vec<(&'static str, Vec<u8>)>,
+    }
+
+    impl Sample {
+        fn new() -> Self {
+            let model = b"model bytes".to_vec();
+            let tokenizer = b"tokenizer bytes".to_vec();
+            let shrink = encode_int4(&sample_q(), HALF_SCALE_BITS);
+            let dequantized = decode_int4(&shrink, 4, 64)
+                .expect("valid sample")
+                .to_le_bytes();
+            let rotation: Vec<u8> = sample_rotation()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect();
+            let manifest = json!({ "files": [
+                { "name": "model.onnx", "role": "local_model", "bytes": model.len(), "sha256": sha256_hex(&model),
+                  "query_prefix": "query: ", "max_tokens": 512, "pooling": "cls", "dim": 4 },
+                { "name": "tokenizer.json", "role": "local_model_tokenizer", "bytes": tokenizer.len(),
+                  "sha256": sha256_hex(&tokenizer) },
+                { "name": "P_openai.bin", "role": "shrink_openai", "bytes": shrink.len(), "sha256": sha256_hex(&shrink),
+                  "shape": [4, 64], "dtype": "int4",
+                  "quantization": { "bits": 4, "group": 32, "scale_dtype": "float16", "symmetric": true },
+                  "source_identity": OPENAI, "dequantized_sha256": sha256_hex(&dequantized) },
+                { "name": "R_O.bin", "role": "rotation_openai", "bytes": rotation.len(), "sha256": sha256_hex(&rotation),
+                  "shape": [4, 4], "dtype": "float32",
+                  "fitted_on": { "shrink": sha256_hex(&shrink), "local_model": sha256_hex(&model) } },
+            ]});
+            Self {
+                manifest,
+                files: vec![
+                    ("model.onnx", model),
+                    ("tokenizer.json", tokenizer),
+                    ("P_openai.bin", shrink),
+                    ("R_O.bin", rotation),
+                ],
+            }
+        }
+
+        fn entry(&mut self, name: &str) -> &mut Value {
+            self.manifest["files"]
+                .as_array_mut()
+                .expect("files array")
+                .iter_mut()
+                .find(|entry| entry["name"] == name)
+                .expect("sample entry")
+        }
+
+        fn load(self) -> Result<EmbeddingAssets, AssetError> {
+            let files: Vec<(&str, &'static [u8])> = self
+                .files
+                .into_iter()
+                .map(|(name, bytes)| (name, &*Box::leak(bytes.into_boxed_slice())))
+                .collect();
+            EmbeddingAssets::from_bytes(&self.manifest.to_string(), files)
+        }
+    }
 
     #[test]
     fn a_valid_set_loads_into_one_space_per_shrink_matrix() {
@@ -407,11 +447,6 @@ mod tests {
             Some("R_O:")
         );
         assert!(assets.space_storing(space.lifted_identity()).is_some());
-        assert!(
-            space
-                .lifted_identity()
-                .starts_with("local/tiny+lift-into:openai/text-embedding-3-small:")
-        );
         assert!(
             assets
                 .space_storing("gemini/gemini-embedding-001")
@@ -444,22 +479,6 @@ mod tests {
         let mut no_prefix = Sample::new();
         no_prefix.entry("model.onnx")["query_prefix"] = Value::Null;
         assert!(matches!(no_prefix.load(), Err(AssetError::Format { .. })));
-    }
-
-    #[test]
-    fn a_local_model_without_a_local_identity_is_refused() {
-        for identity in [
-            Value::Null,
-            json!("local/"),
-            json!("openai/text-embedding-3-small"),
-        ] {
-            let mut sample = Sample::new();
-            sample.entry("model.onnx")["identity"] = identity.clone();
-            assert!(
-                matches!(sample.load(), Err(AssetError::Format { name, .. }) if name == "model.onnx"),
-                "{identity}"
-            );
-        }
     }
 
     #[test]
@@ -496,21 +515,6 @@ mod tests {
         let mut sample = Sample::new();
         sample.entry("P_openai.bin")["dequantized_sha256"] = json!("0".repeat(64));
         assert!(matches!(sample.load(), Err(AssetError::Decoding { .. })));
-    }
-
-    #[test]
-    fn a_missing_or_impossible_floor_is_refused() {
-        let mut missing = Sample::new();
-        missing.entry("R_O.bin")["score_floor"] = Value::Null;
-        assert!(
-            matches!(missing.load(), Err(AssetError::Format { name, .. }) if name == "R_O.bin")
-        );
-
-        let mut impossible = Sample::new();
-        impossible.entry("P_openai.bin")["score_floor"] = json!(1.5);
-        assert!(
-            matches!(impossible.load(), Err(AssetError::Format { name, .. }) if name == "P_openai.bin")
-        );
     }
 
     #[test]
