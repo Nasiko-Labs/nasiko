@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use nasiko_event_store::{EventStore, TieringConfig, cold};
 use nasiko_insights::catalog::TierBounds;
-use nasiko_insights::lance_query::{LanceQueryInput, run};
+use nasiko_insights::lance_query::{LanceQueryInput, run, run_with_limits};
+use nasiko_insights::limits::{LIMITS, Limits};
+use nasiko_insights::result::code;
 use nasiko_insights::scope::Scope;
 use nasiko_insights::spec::LANCE_DATASETS;
 
@@ -48,34 +50,71 @@ fn store_at(cold_path: &str) -> EventStore {
     )
 }
 
-/// Write a two-row `trace_usage` dataset: one row for user A, one for user B, same cost each.
-async fn write_two_users(cold_path: &str) {
+/// Write `n` rows of `dataset`: the given columns as given, the time columns at [`row_micros`], and
+/// every other column a filler value.
+async fn write_rows(cold_path: &str, dataset: &str, n: usize, given: Vec<(&str, ArrayRef)>) {
     let schema = (LANCE_DATASETS
         .iter()
-        .find(|d| d.name == "trace_usage")
+        .find(|d| d.name == dataset)
         .unwrap()
         .schema)();
-    let a = Uuid::from_u128(USER_A).to_string();
-    let b = Uuid::from_u128(USER_B).to_string();
-    let n = 2;
     let arrays: Vec<ArrayRef> = schema
         .fields()
         .iter()
-        .map(|f| match f.name().as_str() {
-            "user_id" => Arc::new(StringArray::from(vec![a.clone(), b.clone()])) as ArrayRef,
-            "cost_usd" => Arc::new(Float64Array::from(vec![1.0, 2.0])) as ArrayRef,
-            "started_at" | "materialized_at" => Arc::new(
+        .map(|f| match given.iter().find(|(name, _)| name == f.name()) {
+            Some((_, array)) => Arc::clone(array),
+            None if matches!(f.data_type(), DataType::Timestamp(..)) => Arc::new(
                 TimestampMicrosecondArray::from(vec![row_micros(); n]).with_timezone("UTC"),
             ) as ArrayRef,
-            "metadata" => Arc::new(StringArray::from(vec!["secret-a", "secret-b"])) as ArrayRef,
-            _ => filler(f.data_type(), n),
+            None => filler(f.data_type(), n),
         })
         .collect();
     let batch = RecordBatch::try_new(schema.clone(), arrays).expect("batch");
-    let uri = cold::dataset_uri(cold_path, "trace_usage");
+    let uri = cold::dataset_uri(cold_path, dataset);
     cold::append(uri.as_str(), batch, &["user_id"])
         .await
         .expect("write cold dataset");
+}
+
+fn strings(values: &[&str]) -> ArrayRef {
+    Arc::new(StringArray::from(values.to_vec()))
+}
+
+/// Write a two-row `trace_usage` dataset: trace `t-a` for user A costing 1.0, trace `t-b` for user
+/// B costing 2.0.
+async fn write_two_users(cold_path: &str) {
+    let a = Uuid::from_u128(USER_A).to_string();
+    let b = Uuid::from_u128(USER_B).to_string();
+    write_rows(
+        cold_path,
+        "trace_usage",
+        2,
+        vec![
+            ("user_id", strings(&[&a, &b])),
+            ("trace_id", strings(&["t-a", "t-b"])),
+            ("cost_usd", Arc::new(Float64Array::from(vec![1.0, 2.0]))),
+            ("metadata", strings(&["secret-a", "secret-b"])),
+        ],
+    )
+    .await;
+}
+
+/// Write three `tool_calls` rows: two in user A's trace `t-a`, one in user B's trace `t-b`.
+async fn write_tool_calls(cold_path: &str) {
+    let a = Uuid::from_u128(USER_A).to_string();
+    let b = Uuid::from_u128(USER_B).to_string();
+    write_rows(
+        cold_path,
+        "tool_calls",
+        3,
+        vec![
+            ("user_id", strings(&[&a, &a, &b])),
+            ("trace_id", strings(&["t-a", "t-a", "t-b"])),
+            ("call_id", strings(&["c1", "c2", "c3"])),
+            ("arguments", strings(&["secret", "secret", "secret"])),
+        ],
+    )
+    .await;
 }
 
 /// A non-null array of the right type so every column (nullable or not) has a value.
@@ -93,12 +132,17 @@ fn filler(ty: &DataType, n: usize) -> ArrayRef {
     }
 }
 
-/// Bounds that put `cold_max` far in the future, so the 2024 rows are inside the cold tier.
+/// Where the cold tier ends in most tests: far in the future, so the 2024 rows are inside it.
+fn cold_end() -> chrono::DateTime<Utc> {
+    Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap()
+}
+
+/// Bounds that put both datasets' `cold_max` at [`cold_end`].
 fn bounds_future() -> TierBounds {
-    TierBounds::new([(
-        "trace_usage".to_string(),
-        Utc.with_ymd_and_hms(2030, 1, 1, 0, 0, 0).unwrap(),
-    )])
+    TierBounds::new([
+        ("trace_usage".to_string(), cold_end()),
+        ("tool_calls".to_string(), cold_end()),
+    ])
 }
 
 /// A member query: one open-ended lower bound is enough, since the scope view bounds the scan to
@@ -112,12 +156,12 @@ fn spend_by_user() -> LanceQueryInput {
     }
 }
 
-/// The same, bounded on both ends, so a superuser scan passes the INS-7 bounded-scan check. The
+/// The same over one month around the rows, so a superuser scan passes INS-7's 31-day window. The
 /// aggregate keeps the `cost_usd` name so the result column maps back to its exposed unit.
 fn spend_bounded() -> LanceQueryInput {
     LanceQueryInput {
         sql: "SELECT user_id, sum(cost_usd) AS cost_usd FROM trace_usage \
-              WHERE started_at > now() - interval '3650 days' AND started_at < now() GROUP BY 1"
+              WHERE started_at >= TIMESTAMP '2024-02-15 00:00:00' AND started_at < TIMESTAMP '2024-03-15 00:00:00' GROUP BY 1"
             .to_string(),
         validate: false,
     }
@@ -190,7 +234,7 @@ async fn rows_newer_than_cold_max_are_hidden() {
     write_two_users(cold_path).await;
     let store = store_at(cold_path);
 
-    // cold_max in 2023, before the rows' 2024 timestamp: the Lance tool returns only `< cold_max`
+    // cold_max in 2023, before the rows' 2024 timestamp: the Lance tool returns only `<= cold_max`
     // so the hot tier is never double-counted (INS-6).
     let bounds = TierBounds::new([(
         "trace_usage".to_string(),
@@ -216,14 +260,14 @@ async fn a_content_column_is_not_queryable() {
     // `metadata` is written to the cold dataset but excluded from the exposed columns (INS-8), so
     // the scoped view does not carry it and a query naming it fails to resolve.
     let input = LanceQueryInput {
-        sql: "SELECT metadata FROM trace_usage WHERE started_at > now() - interval '3650 days' AND started_at < now()"
+        sql: "SELECT metadata FROM trace_usage WHERE started_at >= TIMESTAMP '2024-02-15 00:00:00' AND started_at < TIMESTAMP '2024-03-15 00:00:00'"
             .to_string(),
         validate: false,
     };
     let err = run(&store, &bounds_future(), &input, &Scope::superuser())
         .await
         .expect_err("a content column must not resolve");
-    assert_eq!(err.code, "undefined_column", "{err:?}");
+    assert_eq!(err.code, code::UNKNOWN_COLUMN, "{err:?}");
 }
 
 #[tokio::test]
@@ -259,7 +303,7 @@ async fn an_unbounded_superuser_scan_is_refused() {
     let err = run(&store, &bounds_future(), &input, &Scope::superuser())
         .await
         .expect_err("an unbounded all-rows scan must be refused");
-    assert_eq!(err.code, "rejected");
+    assert_eq!(err.code, code::NARROW_QUERY);
     assert!(err.message.contains("narrow"), "{err:?}");
 }
 
@@ -282,7 +326,7 @@ async fn a_filter_on_someone_else_is_refused_and_on_yourself_runs() {
     let err = run(&store, &bounds_future(), &filtered(b), &Scope::member(a))
         .await
         .expect_err("another user's id is outside a member's scope");
-    assert_eq!(err.code, "not_permitted", "{err:?}");
+    assert_eq!(err.code, code::NOT_PERMITTED, "{err:?}");
 
     let own = run(&store, &bounds_future(), &filtered(a), &Scope::member(a))
         .await
@@ -310,5 +354,289 @@ async fn the_raw_dataset_behind_the_view_cannot_be_named() {
     )
     .await
     .expect_err("the unscoped provider is never reachable");
-    assert_eq!(err.code, "rejected", "{err:?}");
+    assert_eq!(err.code, code::UNKNOWN_RELATION, "{err:?}");
+}
+
+#[tokio::test]
+async fn a_join_reads_each_dataset_through_its_own_scoped_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    write_tool_calls(cold_path).await;
+    let store = store_at(cold_path);
+    let join = LanceQueryInput {
+        sql: "SELECT tu.trace_id, count(tc.call_id) AS calls \
+              FROM trace_usage tu JOIN tool_calls tc ON tc.trace_id = tu.trace_id \
+              WHERE tu.started_at >= TIMESTAMP '2024-02-15 00:00:00' \
+                AND tu.started_at < TIMESTAMP '2024-03-15 00:00:00' \
+                AND tc.started_at >= TIMESTAMP '2024-02-15 00:00:00' \
+              GROUP BY tu.trace_id ORDER BY tu.trace_id"
+            .to_string(),
+        validate: false,
+    };
+
+    let member = run(
+        &store,
+        &bounds_future(),
+        &join,
+        &Scope::member(Uuid::from_u128(USER_A)),
+    )
+    .await
+    .expect("a member's join runs");
+    assert_eq!(member.meta.source, "lance:tool_calls,trace_usage");
+    assert_eq!(member.rows.len(), 1, "{:?}", member.rows);
+    assert_eq!(member.rows[0]["trace_id"], "t-a");
+    assert_eq!(member.rows[0]["calls"], 2);
+
+    let all = run(&store, &bounds_future(), &join, &Scope::superuser())
+        .await
+        .expect("a bounded superuser join runs");
+    let calls: Vec<_> = all.rows.iter().map(|r| r["calls"].clone()).collect();
+    assert_eq!(calls, vec![serde_json::json!(2), serde_json::json!(1)]);
+}
+
+#[tokio::test]
+async fn order_by_survives_the_row_cap_and_a_trailing_semicolon_is_fine() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    for (direction, first) in [("DESC", USER_B), ("ASC", USER_A)] {
+        let input = LanceQueryInput {
+            sql: format!(
+                "SELECT user_id, cost_usd FROM trace_usage \
+                 WHERE started_at >= TIMESTAMP '2024-02-15 00:00:00' AND started_at < TIMESTAMP '2024-03-15 00:00:00' \
+                 ORDER BY cost_usd {direction}; -- most expensive first"
+            ),
+            validate: false,
+        };
+        let res = run(&store, &bounds_future(), &input, &Scope::superuser())
+            .await
+            .expect("query runs");
+        assert_eq!(res.rows.len(), 2);
+        assert_eq!(
+            res.rows[0]["user_id"],
+            serde_json::json!(Uuid::from_u128(first).to_string()),
+            "{direction}: {:?}",
+            res.rows
+        );
+    }
+}
+
+#[tokio::test]
+async fn meta_reports_where_the_cold_tier_ends_and_the_rows_scanned() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+
+    let res = run(
+        &store,
+        &bounds_future(),
+        &spend_bounded(),
+        &Scope::superuser(),
+    )
+    .await
+    .expect("query runs");
+    let range = res
+        .meta
+        .tier_range
+        .clone()
+        .expect("a Lance read reports its tier");
+    let hot_from = nasiko_insights::catalog::hot_from(cold_end());
+    assert_eq!((range.from, range.to), (None, Some(hot_from)));
+    assert_eq!(res.meta.freshness, hot_from);
+    assert_eq!(res.meta.scanned_rows, Some(2), "{:?}", res.meta);
+
+    // A dataset with nothing tiered yet has no cold tier to report.
+    let empty = TierBounds::new([]);
+    let res = run(&store, &empty, &spend_bounded(), &Scope::superuser())
+        .await
+        .expect("query runs");
+    assert_eq!(res.meta.tier_range, None);
+    assert!(res.rows.is_empty());
+}
+
+#[tokio::test]
+async fn explain_returns_the_plan_as_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let input = LanceQueryInput {
+        sql: format!("EXPLAIN {}", spend_bounded().sql),
+        validate: false,
+    };
+    let res = run(&store, &bounds_future(), &input, &Scope::superuser())
+        .await
+        .expect("explain runs");
+    let names: Vec<&str> = res.columns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(names, ["plan_type", "plan"]);
+    assert!(!res.rows.is_empty());
+}
+
+#[tokio::test]
+async fn the_newest_tiered_row_at_cold_max_is_returned() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+
+    // Tiering records `cold_max` as the newest tiered row's own time, and that row has left
+    // Postgres (the hot view starts one microsecond later), so Lance must return it.
+    let at_rows = Utc.timestamp_micros(row_micros()).unwrap();
+    let bounds = TierBounds::new([("trace_usage".to_string(), at_rows)]);
+    let res = run(&store, &bounds, &spend_bounded(), &Scope::superuser())
+        .await
+        .expect("query runs");
+    assert_eq!(
+        res.rows.len(),
+        2,
+        "rows at cold_max are cold: {:?}",
+        res.rows
+    );
+    let range = res.meta.tier_range.clone().expect("a tier range");
+    assert_eq!(range.from, None);
+    assert_eq!(
+        range.to,
+        Some(nasiko_insights::catalog::hot_from(at_rows)),
+        "the range ends where the hot view starts"
+    );
+}
+
+/// The query shapes the TRD's POC proved (§4.3): a weekly `date_trunc` series, a CTE with a
+/// `row_number()` top-N, and `HAVING`, each through the scoped views.
+#[tokio::test]
+async fn the_trd_query_shapes_run() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    write_tool_calls(cold_path).await;
+    let store = store_at(cold_path);
+    let range = "started_at >= TIMESTAMP '2024-02-15 00:00:00' AND started_at < TIMESTAMP '2024-03-15 00:00:00'";
+    let shapes = [
+        format!(
+            "SELECT date_trunc('week', started_at) AS week, sum(cost_usd) AS cost \
+             FROM trace_usage WHERE {range} GROUP BY 1 ORDER BY 1"
+        ),
+        format!(
+            "WITH ranked AS (SELECT user_id, cost_usd, \
+               row_number() OVER (ORDER BY cost_usd DESC) AS rn FROM trace_usage WHERE {range}) \
+             SELECT user_id, cost_usd FROM ranked WHERE rn <= 1"
+        ),
+        format!(
+            "SELECT trace_id, count(*) AS n FROM tool_calls WHERE {range} \
+             GROUP BY trace_id HAVING count(*) > 1"
+        ),
+    ];
+    for sql in shapes {
+        let input = LanceQueryInput {
+            sql: sql.clone(),
+            validate: false,
+        };
+        let res = run(&store, &bounds_future(), &input, &Scope::superuser())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(res.rows.len(), 1, "{sql}: {:?}", res.rows);
+    }
+}
+
+/// §7 and the test plan: the scope filter is pushed into the Lance scan, not applied after it.
+#[tokio::test]
+async fn explain_shows_the_scope_filter_in_the_lance_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let input = LanceQueryInput {
+        sql: format!("EXPLAIN {}", spend_by_user().sql),
+        validate: false,
+    };
+    let member = Uuid::from_u128(USER_A).to_string();
+    let res = run(
+        &store,
+        &bounds_future(),
+        &input,
+        &Scope::member(Uuid::from_u128(USER_A)),
+    )
+    .await
+    .expect("explain runs");
+    let physical = res
+        .rows
+        .iter()
+        .find(|r| r["plan_type"] == "physical_plan")
+        .and_then(|r| r["plan"].as_str())
+        .expect("a physical plan");
+    let scan = physical
+        .lines()
+        .find(|l| l.contains("LanceRead") || l.contains("FilteredRead") || l.contains("LanceScan"))
+        .unwrap_or_else(|| panic!("no Lance scan in:\n{physical}"));
+    assert!(
+        scan.contains(&member),
+        "scope not pushed into the scan:\n{physical}"
+    );
+}
+
+#[tokio::test]
+async fn a_call_that_scans_past_the_limit_is_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let limited = |max: u64| Limits {
+        lance_max_scanned_rows: max,
+        ..LIMITS
+    };
+
+    let err = run_with_limits(
+        &store,
+        &bounds_future(),
+        &spend_bounded(),
+        &Scope::superuser(),
+        &limited(1),
+    )
+    .await
+    .expect_err("two rows scanned is over a limit of one");
+    assert_eq!(err.code, code::SCAN_LIMIT, "{err:?}");
+    assert!(err.hint.is_some(), "{err:?}");
+
+    let res = run_with_limits(
+        &store,
+        &bounds_future(),
+        &spend_bounded(),
+        &Scope::superuser(),
+        &limited(2),
+    )
+    .await
+    .expect("at the limit runs");
+    assert_eq!(res.meta.scanned_rows, Some(2));
+}
+
+#[tokio::test]
+async fn an_all_users_range_over_31_days_is_refused() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let wide = LanceQueryInput {
+        sql: "SELECT count(*) FROM trace_usage \
+              WHERE started_at >= TIMESTAMP '2024-01-01 00:00:00' \
+                AND started_at < TIMESTAMP '2024-06-01 00:00:00'"
+            .to_string(),
+        validate: false,
+    };
+    let err = run(&store, &bounds_future(), &wide, &Scope::superuser())
+        .await
+        .expect_err("five months across every user");
+    assert_eq!(err.code, code::NARROW_QUERY, "{err:?}");
+
+    // The same range is fine for a member, whose rows are already narrowed to their own.
+    run(
+        &store,
+        &bounds_future(),
+        &wide,
+        &Scope::member(Uuid::from_u128(USER_A)),
+    )
+    .await
+    .expect("a member's own five months run");
 }

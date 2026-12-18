@@ -4,9 +4,10 @@
 //!
 //! Three layers of defence, in the order they run:
 //!  1. [`guard`] parses the SQL (`sqlparser`) and rejects anything that is not a single `SELECT` /
-//!     `WITH … SELECT` over the [`spec::LANCE_DATASETS`] names using allow-listed functions, and
-//!     requires a filter on a dataset's time column (INS-7). Clear, fixable errors — not the
-//!     security boundary.
+//!     `WITH … SELECT` (or an `EXPLAIN` of one) over the [`spec::LANCE_DATASETS`] names using
+//!     allow-listed functions, and requires a filter on a dataset's time column (INS-7). Clear,
+//!     fixable errors — not the security boundary. What runs is the parsed statement printed back,
+//!     never the caller's text, so later checks and the plan read exactly what the guard approved.
 //!  2. [`run`] never exposes a raw Lance dataset. Each referenced dataset is registered under a
 //!     hidden name and reached only through a generated view that (a) projects *only* the dataset's
 //!     exposed columns, dropping content (INS-8); (b) filters `user_id` to the caller's [`Scope`],
@@ -15,11 +16,13 @@
 //!     than the dataset's `cold_max`, so the hot tier is never double-counted (INS-6). The view,
 //!     not the guard, is the real guarantee.
 //!  3. Execution runs with DDL/DML/statements disabled, a capped spilling memory pool (INS-14), a
-//!     wall-clock timeout and a row cap, so one query cannot take a node's memory or run forever.
+//!     wall-clock timeout over the whole call and a row cap, and at most
+//!     [`LIMITS.lance_concurrent_calls`](crate::limits::Limits::lance_concurrent_calls) calls run at
+//!     once in one server, so one query cannot take a node's memory or run forever.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::ControlFlow;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use arrow_array::{
@@ -27,31 +30,38 @@ use arrow_array::{
     Int64Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use datafusion::error::DataFusionError;
+use datafusion::execution::TaskContext;
 use datafusion::execution::context::{SQLOptions, SessionContext};
 use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
+use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionConfig;
 use lance::datafusion::LanceTableProvider;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
-use sqlparser::ast::{BinaryOperator, Expr, Statement, visit_expressions, visit_relations};
+use sqlparser::ast::{
+    BinaryOperator, DescribeAlias, Expr, Query, SetExpr, Statement, TableFactor, TableWithJoins,
+    visit_expressions, visit_relations,
+};
 use sqlparser::dialect::GenericDialect;
-use sqlparser::parser::Parser;
+use sqlparser::parser::{Parser, ParserError};
+use tokio::sync::Semaphore;
+use tokio::time::timeout_at;
 
 use nasiko_event_store::EventStore;
 
-use crate::catalog::TierBounds;
-use crate::limits::LIMITS;
+use crate::catalog::{TierBounds, hot_from};
+use crate::limits::{LIMITS, Limits};
 use crate::pg_query::{
     ALLOWED_FUNCTIONS, between_quotes, collect_cte_names, last_ident, nearest, statement_kind,
     top_select_into,
 };
-use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row};
+use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row, TierRange, code};
 use crate::scope::{self, Scope};
-use crate::spec::{LANCE_DATASETS, LanceDataset};
+use crate::spec::{LANCE_DATASETS, LanceDataset, Split};
 
 /// The hidden name a dataset's raw Lance provider is registered under; a generated view of the
 /// dataset's own name reads it. The guard rejects this prefix, so a query can never name it.
@@ -73,12 +83,21 @@ const EXTRA_FUNCTIONS: &[&str] = &[
 /// The scope columns an `=`/`IN` filter may name to bound an all-rows (superuser) scan (INS-7).
 const ID_COLUMNS: &[&str] = &["user_id", "agent_id", "session_id"];
 
+/// The metric a Lance scan reports for the rows it read (`lance_datafusion::utils`); summed over
+/// the plan for `meta.scanned_rows`.
+const ROWS_SCANNED_METRIC: &str = "rows_scanned";
+
+/// The calls this server runs at once (§8). A call waits for a slot within its own deadline, then
+/// is refused `rate_limited`. Each server replica keeps its own count.
+static RUNNING: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(LIMITS.lance_concurrent_calls as usize));
+
 /// What one `insights_lance_query` call takes. Scope and limits are set by the server, never here,
 /// so any other argument (a `user_id`, a `scope`) is refused rather than silently ignored.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct LanceQueryInput {
-    /// One read-only `SELECT` (or `WITH … SELECT`) over the Lance datasets (see `insights_catalog`).
+    /// One read-only `SELECT`, `WITH … SELECT` or `EXPLAIN` of one (see `insights_catalog`).
     pub sql: String,
     /// Parse, guard and plan only — prove the query is valid and run nothing.
     #[serde(default)]
@@ -88,10 +107,22 @@ pub struct LanceQueryInput {
 /// What a valid query is allowed to touch, gathered while guarding so `run` knows which datasets to
 /// register and `meta` can name the source.
 struct Guarded {
+    /// The parsed statement, so later checks read the same tree the guard approved.
+    statement: Statement,
+    /// The query to run, printed back from the parsed tree (never the caller's raw text).
+    query: String,
+    /// `EXPLAIN <query>`: return DataFusion's plan as rows instead of running the query.
+    explain: Option<Explain>,
     /// The Lance datasets the query reads, in name order.
     datasets: Vec<&'static LanceDataset>,
     /// The users its `user_id` filters name, for `run` to check against the scope.
     named_users: Vec<uuid::Uuid>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Explain {
+    Plain,
+    Verbose,
 }
 
 /// Parse and check the SQL. For clear, fixable errors before the query reaches DataFusion.
@@ -100,19 +131,14 @@ pub fn guard(sql: &str) -> Result<(), QueryError> {
 }
 
 fn guarded(sql: &str) -> Result<Guarded, QueryError> {
-    let statements = Parser::parse_sql(&GenericDialect {}, sql)
-        .map_err(|e| QueryError::new("42601", e.to_string()))?;
+    let statements =
+        Parser::parse_sql(&GenericDialect {}, sql).map_err(|e| invalid_sql(sql, &e))?;
     let [statement] = statements.as_slice() else {
-        return Err(QueryError::rejected("send exactly one statement"));
+        return Err(not_allowed("send exactly one statement"));
     };
-    let Statement::Query(query) = statement else {
-        return Err(QueryError::rejected(format!(
-            "only a read-only SELECT is allowed, not {}",
-            statement_kind(statement)
-        )));
-    };
+    let (query, explain) = read_only_query(statement)?;
     if top_select_into(query) {
-        return Err(QueryError::rejected("SELECT INTO is not allowed"));
+        return Err(not_allowed("SELECT INTO is not allowed"));
     }
 
     let cte_names = collect_cte_names(query);
@@ -143,9 +169,14 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
         ControlFlow::Continue(())
     });
     if let Some(r) = bad_relation {
-        return Err(QueryError::rejected(format!(
-            "relation {r} is not allowed; query only the Lance datasets (see insights_catalog)"
-        )));
+        let names: Vec<&str> = LANCE_DATASETS.iter().map(|d| d.name).collect();
+        return Err(QueryError {
+            hint: Some(format!("the Lance datasets are: {}", names.join(", "))),
+            ..QueryError::new(
+                code::UNKNOWN_RELATION,
+                format!("relation {r} is not a Lance dataset; see insights_catalog"),
+            )
+        });
     }
 
     let mut bad_function: Option<String> = None;
@@ -164,16 +195,94 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
         ControlFlow::Continue(())
     });
     if let Some(f) = bad_function {
-        return Err(QueryError::rejected(format!("function {f} is not allowed")));
+        return Err(not_allowed(format!("function {f} is not allowed")));
     }
 
     let datasets: Vec<&'static LanceDataset> = datasets.into_values().collect();
     enforce_time_filter(statement, &datasets)?;
 
     Ok(Guarded {
+        query: query.to_string(),
+        explain,
         datasets,
         named_users: scope::named_user_ids(statement),
+        statement: statement.clone(),
     })
+}
+
+/// The one read-only query a statement may be: a `SELECT`/`WITH … SELECT`, or a plain or
+/// `VERBOSE` `EXPLAIN` of one. `EXPLAIN ANALYZE` runs the query, so it is refused like any other
+/// statement that is not a read.
+fn read_only_query(statement: &Statement) -> Result<(&Query, Option<Explain>), QueryError> {
+    match statement {
+        Statement::Query(query) => Ok((query, None)),
+        Statement::Explain {
+            describe_alias: DescribeAlias::Explain,
+            analyze: false,
+            verbose,
+            query_plan: false,
+            estimate: false,
+            statement: inner,
+            format: None,
+            options: None,
+        } => match inner.as_ref() {
+            Statement::Query(query) => Ok((
+                query,
+                Some(if *verbose {
+                    Explain::Verbose
+                } else {
+                    Explain::Plain
+                }),
+            )),
+            other => Err(not_allowed(format!(
+                "EXPLAIN is allowed only of a SELECT, not {}",
+                statement_kind(other)
+            ))),
+        },
+        Statement::Explain { .. } => Err(not_allowed(
+            "only a plain EXPLAIN or EXPLAIN VERBOSE of a SELECT is allowed (EXPLAIN ANALYZE runs it)",
+        )),
+        other => Err(not_allowed(format!(
+            "only a read-only SELECT is allowed, not {}",
+            statement_kind(other)
+        ))),
+    }
+}
+
+fn not_allowed(message: impl Into<String>) -> QueryError {
+    QueryError::new(code::NOT_ALLOWED, message)
+}
+
+fn narrow_query(message: impl Into<String>) -> QueryError {
+    QueryError::new(code::NARROW_QUERY, message)
+}
+
+/// A parse failure, with the 1-based character position sqlparser reports, when it reports one.
+fn invalid_sql(sql: &str, e: &ParserError) -> QueryError {
+    let message = e.to_string();
+    QueryError {
+        position: parse_position(sql, &message),
+        ..QueryError::new(code::INVALID_SQL, message)
+    }
+}
+
+/// sqlparser ends its messages with `at Line: L, Column: C`; turn that into a character offset.
+fn parse_position(sql: &str, message: &str) -> Option<i32> {
+    let rest = &message[message.rfind("Line: ")? + "Line: ".len()..];
+    let (line, rest) = rest.split_once(", Column: ")?;
+    let line: usize = line.trim().parse().ok()?;
+    let column: usize = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let before: usize = sql
+        .split_inclusive('\n')
+        .take(line.checked_sub(1)?)
+        .map(|l| l.chars().count())
+        .sum();
+    i32::try_from(before + column).ok()
 }
 
 /// INS-7, the part that holds for every caller: at least one referenced dataset's time column must
@@ -192,7 +301,7 @@ fn enforce_time_filter(
         return Ok(());
     }
     let cols: Vec<&str> = datasets.iter().map(|d| d.time_column).collect();
-    Err(QueryError::rejected(format!(
+    Err(narrow_query(format!(
         "every Lance query must filter on a time column ({}); add a WHERE bound so the scan is \
          time-pruned",
         cols.join(", ")
@@ -264,42 +373,99 @@ fn dataset(name: &str) -> Option<&'static LanceDataset> {
     LANCE_DATASETS.iter().find(|d| d.name == name)
 }
 
-/// Guard, then execute over the cold tier with the caller's scope. On `validate`, plan only. Every
-/// failure is a [`QueryError`] the agent can read and fix.
+/// Guard, then execute over the cold tier with the caller's scope, under [`LIMITS`]. On `validate`,
+/// plan only. Every failure is a [`QueryError`] the agent can read and fix.
 pub async fn run(
     store: &EventStore,
     bounds: &TierBounds,
     input: &LanceQueryInput,
     scope: &Scope,
 ) -> Result<QueryResult, QueryError> {
+    run_with_limits(store, bounds, input, scope, &LIMITS).await
+}
+
+/// [`run`] under the given limits, so tests can reach a limit with a few rows. The number of calls
+/// at once is always [`LIMITS.lance_concurrent_calls`](crate::limits::Limits::lance_concurrent_calls).
+///
+/// The timeout covers the whole call: waiting for a slot among the calls this server runs at
+/// once, opening the datasets, planning and running. A call that gets no slot in time is
+/// `rate_limited`; one that runs out of time after that is `timeout`.
+pub async fn run_with_limits(
+    store: &EventStore,
+    bounds: &TierBounds,
+    input: &LanceQueryInput,
+    scope: &Scope,
+    limits: &Limits,
+) -> Result<QueryResult, QueryError> {
+    let started = Instant::now();
     let guarded = guarded(&input.sql)?;
     scope.refuse_outside(&guarded.named_users)?;
-    enforce_bounded_scan(&input.sql, &guarded, scope)?;
-    let started = Instant::now();
+    enforce_bounded_scan(&guarded, scope, bounds, limits).await?;
 
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.lance_timeout_ms);
+    let _slot = timeout_at(deadline, RUNNING.acquire())
+        .await
+        .map_err(|_| {
+            QueryError::new(
+                code::RATE_LIMITED,
+                "too many Lance queries are running at once; try again shortly",
+            )
+        })?
+        .map_err(internal)?;
+    timeout_at(
+        deadline,
+        execute(store, bounds, input, scope, &guarded, limits, started),
+    )
+    .await
+    .map_err(|_| {
+        QueryError::new(
+            code::TIMEOUT,
+            format!(
+                "the query ran longer than {} ms; narrow the time range or aggregate",
+                limits.lance_timeout_ms
+            ),
+        )
+    })?
+}
+
+async fn execute(
+    store: &EventStore,
+    bounds: &TierBounds,
+    input: &LanceQueryInput,
+    scope: &Scope,
+    guarded: &Guarded,
+    limits: &Limits,
+    started: Instant,
+) -> Result<QueryResult, QueryError> {
     let ctx = session();
-    register_scoped_views(&ctx, store, bounds, &guarded, scope).await?;
+    register_scoped_views(&ctx, store, bounds, guarded, scope).await?;
 
     let opts = SQLOptions::new()
         .with_allow_ddl(false)
         .with_allow_dml(false)
         .with_allow_statements(false);
+    let fail = |e| df_error(e, guarded);
 
     if input.validate {
-        // Build and optimize the plan to prove it is valid; run nothing.
-        ctx.sql_with_options(&input.sql, opts)
+        // Plan to prove the query is valid; run nothing. The estimate is what the scan reports
+        // before running (the rows it would read), when it reports one.
+        let plan = ctx
+            .sql_with_options(&guarded.query, opts)
             .await
-            .map_err(|e| df_error(e, &guarded))?
-            .into_optimized_plan()
-            .map_err(|e| df_error(e, &guarded))?;
-        // DataFusion gives no row or cost estimate before running, so the plan says only that it
-        // planned.
+            .map_err(fail)?
+            .create_physical_plan()
+            .await
+            .map_err(fail)?;
+        let est_rows = plan
+            .partition_statistics(None)
+            .ok()
+            .and_then(|s| s.num_rows.get_value().map(|n| *n as f64));
         return Ok(QueryResult {
             rows: Vec::new(),
             columns: Vec::new(),
-            meta: meta(&guarded, false, started),
+            meta: meta(guarded, bounds, None, false, started),
             plan: Some(Plan {
-                est_rows: None,
+                est_rows,
                 est_cost: None,
             }),
             next_cursor: None,
@@ -307,31 +473,32 @@ pub async fn run(
         });
     }
 
-    let cap = LIMITS.max_rows;
-    let wrapped = format!(
-        "SELECT * FROM ( {} ) AS insights_q LIMIT {}",
-        input.sql,
-        cap + 1
-    );
-    let df = ctx
-        .sql_with_options(&wrapped, opts)
-        .await
-        .map_err(|e| df_error(e, &guarded))?;
-    let batches =
-        tokio::time::timeout(Duration::from_millis(LIMITS.lance_timeout_ms), df.collect())
+    let cap = limits.max_rows;
+    // The cap is a limit on the query's own plan, not a wrapping `SELECT … LIMIT`: DataFusion
+    // does not keep a subquery's ORDER BY under an outer query, so a wrapper loses the order.
+    let df = match guarded.explain {
+        Some(Explain::Plain) => ctx
+            .sql_with_options(&format!("EXPLAIN {}", guarded.query), opts)
             .await
-            .map_err(|_| {
-                QueryError::new(
-                    "timeout",
-                    format!(
-                        "the query ran longer than {} ms; narrow the time range or aggregate",
-                        LIMITS.lance_timeout_ms
-                    ),
-                )
-            })?
-            .map_err(|e| df_error(e, &guarded))?;
+            .map_err(fail)?,
+        Some(Explain::Verbose) => ctx
+            .sql_with_options(&format!("EXPLAIN VERBOSE {}", guarded.query), opts)
+            .await
+            .map_err(fail)?,
+        None => ctx
+            .sql_with_options(&guarded.query, opts)
+            .await
+            .map_err(fail)?
+            .limit(0, Some(cap as usize + 1))
+            .map_err(fail)?,
+    };
+    let task = Arc::new(df.task_ctx());
+    let plan = df.create_physical_plan().await.map_err(fail)?;
+    let batches = collect_within_scan_limit(&plan, task, limits.lance_max_scanned_rows)
+        .await?
+        .map_err(fail)?;
 
-    let (columns, mut rows) = rows_from_batches(&batches, &guarded);
+    let (columns, mut rows) = rows_from_batches(&batches, guarded);
     let truncated = rows.len() as u64 > cap;
     if truncated {
         rows.truncate(cap as usize);
@@ -339,40 +506,333 @@ pub async fn run(
     Ok(QueryResult {
         columns,
         rows,
-        meta: meta(&guarded, truncated, started),
+        meta: meta(guarded, bounds, scanned_rows(&plan), truncated, started),
         plan: None,
         next_cursor: None,
         error: None,
     })
 }
 
-/// INS-7, the all-rows part: a superuser scan over every user's rows must be narrowed, since the
-/// scope view adds no `user_id` filter for them. A member's scan is already bounded by that filter,
-/// so this only applies to [`Scope::all`].
-fn enforce_bounded_scan(sql: &str, guarded: &Guarded, scope: &Scope) -> Result<(), QueryError> {
+/// How often a running query's scan count is read against the scan limit.
+const SCAN_CHECK_EVERY: Duration = Duration::from_millis(25);
+
+/// Run the plan, stopping it once its Lance scans have read more than `max_scanned` rows (§8).
+/// The scans count as they read, so a watcher reads the count while the query runs and dropping
+/// the query stops it; a query that ends between two reads is checked once more, so no result
+/// over the limit is ever returned. The outer error is the scan limit, the inner one the query's.
+async fn collect_within_scan_limit(
+    plan: &Arc<dyn ExecutionPlan>,
+    task: Arc<TaskContext>,
+    max_scanned: u64,
+) -> Result<datafusion::error::Result<Vec<RecordBatch>>, QueryError> {
+    let over = || scanned_rows(plan).is_some_and(|n| n > max_scanned);
+    let watch = async {
+        loop {
+            tokio::time::sleep(SCAN_CHECK_EVERY).await;
+            if over() {
+                return;
+            }
+        }
+    };
+    let batches = tokio::select! {
+        batches = collect(Arc::clone(plan), task) => batches,
+        () = watch => return Err(scan_limit(max_scanned)),
+    };
+    if over() {
+        return Err(scan_limit(max_scanned));
+    }
+    Ok(batches)
+}
+
+fn scan_limit(max_scanned: u64) -> QueryError {
+    QueryError {
+        hint: Some(
+            "add = or IN filters on user_id, agent_id or session_id, shorten the time range, or \
+             read a rollup in insights_pg_query"
+                .to_string(),
+        ),
+        ..QueryError::new(
+            code::SCAN_LIMIT,
+            format!("the query was stopped after scanning more than {max_scanned} rows"),
+        )
+    }
+}
+
+/// The rows the plan's Lance scans read; `None` when no node reports it (a dataset with no cold
+/// data yet is an in-memory table that reports nothing). A Lance read can nest one scan node inside
+/// another that reports the same rows, so the first node on each branch that reports the metric
+/// counts and the nodes below it do not.
+fn scanned_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
+    if let Some(own) = plan
+        .metrics()
+        .and_then(|m| m.sum_by_name(ROWS_SCANNED_METRIC))
+    {
+        return Some(own.as_usize() as u64);
+    }
+    plan.children()
+        .into_iter()
+        .filter_map(scanned_rows)
+        .reduce(|a, b| a + b)
+}
+
+/// INS-7, the all-rows part: a scan over every user's rows (a superuser's) needs an `=` or `IN`
+/// filter on `user_id`, `agent_id` or `session_id`, or else must cover at most
+/// `lance_max_days_without_id_filter` days of each dataset it reads. A member's scan is already
+/// narrowed to their own `user_id` by the scope view, so this only applies to [`Scope::all`].
+///
+/// Only filters every row must pass count: the `AND`ed conditions of each `WHERE` (an `OR` or a
+/// join condition does not narrow the scan). A dataset's window runs from its tightest lower bound
+/// to its tightest upper bound, or to the end of its cold tier when the query sets none (the view
+/// stops there). The bounds are evaluated as constant expressions (`now() - interval '7 days'`,
+/// `TIMESTAMP '2026-06-01 00:00:00'`); a bound that is not constant does not count. A dataset with
+/// nothing tiered yet reads no rows and needs no window.
+async fn enforce_bounded_scan(
+    guarded: &Guarded,
+    scope: &Scope,
+    bounds: &TierBounds,
+    limits: &Limits,
+) -> Result<(), QueryError> {
     if !scope.all {
         return Ok(());
     }
-    let statements = Parser::parse_sql(&GenericDialect {}, sql).map_err(|_| {
-        QueryError::rejected("could not parse the query to check its scan is bounded")
-    })?;
-    let facts = where_facts(&statements[0]);
-    let has_id_filter = ID_COLUMNS
-        .iter()
-        .any(|c| facts.get(*c).is_some_and(|f| f & flag::EQ != 0));
-    let time_bounded = guarded.datasets.iter().any(|d| {
-        facts
-            .get(d.time_column)
-            .is_some_and(|f| f & flag::EQ != 0 || (f & flag::LOWER != 0 && f & flag::UPPER != 0))
-    });
-    if has_id_filter || time_bounded {
+    let filters = Filters::of(&guarded.statement);
+    if ID_COLUMNS.iter().any(|c| filters.points.contains(*c)) {
         return Ok(());
     }
-    Err(QueryError::rejected(format!(
-        "narrow the query: add an = or IN filter on user_id, agent_id or session_id, or bound the \
-         time range on both ends (ideally within {} days)",
-        LIMITS.lance_max_days_without_id_filter
+    let max_days = i64::from(limits.lance_max_days_without_id_filter);
+    let mut too_wide: Vec<&str> = Vec::new();
+    for d in &guarded.datasets {
+        let Some(cold_max) = bounds.cold_max(d.bounds_table) else {
+            continue;
+        };
+        if filters.points.contains(d.time_column) {
+            continue;
+        }
+        let lower = latest(filters.lower(d.time_column)).await;
+        let upper = earliest(filters.upper(d.time_column))
+            .await
+            .map_or(cold_max, |u| u.min(cold_max));
+        let within = lower.is_some_and(|l| upper - l <= TimeDelta::days(max_days));
+        if !within && !too_wide.contains(&d.time_column) {
+            too_wide.push(d.time_column);
+        }
+    }
+    if too_wide.is_empty() {
+        return Ok(());
+    }
+    Err(narrow_query(format!(
+        "narrow the query: add user/agent filter or shorten the range: an = or IN filter on \
+         user_id, agent_id or session_id, or a range of at most {max_days} days on {} (a lower \
+         bound is required; with no upper bound the range runs to the end of the cold tier)",
+        too_wide.join(", ")
     )))
+}
+
+/// The conditions every row of a query must meet, by column: the `AND`ed conditions of each
+/// `WHERE` in the statement (the main query, its CTEs, subqueries in `FROM` and set operations).
+#[derive(Default)]
+struct Filters<'a> {
+    /// Columns under an `=` or `IN`.
+    points: BTreeSet<String>,
+    /// `(column, lower bound)`: `column > x`, `column >= x`, `x < column`, `BETWEEN x AND …`.
+    lowers: Vec<(String, &'a Expr)>,
+    /// `(column, upper bound)`, the same the other way round.
+    uppers: Vec<(String, &'a Expr)>,
+}
+
+impl<'a> Filters<'a> {
+    fn of(statement: &'a Statement) -> Self {
+        let mut filters = Self::default();
+        let query = match statement {
+            Statement::Query(q) => q.as_ref(),
+            Statement::Explain { statement, .. } => match statement.as_ref() {
+                Statement::Query(q) => q.as_ref(),
+                _ => return filters,
+            },
+            _ => return filters,
+        };
+        let mut wheres = Vec::new();
+        wheres_of_query(query, &mut wheres);
+        for w in wheres {
+            let mut conds = Vec::new();
+            conjuncts(w, &mut conds);
+            for cond in conds {
+                filters.note(cond);
+            }
+        }
+        filters
+    }
+
+    fn note(&mut self, cond: &'a Expr) {
+        match cond {
+            Expr::BinaryOp { left, op, right } => {
+                let (col, bound, op) = match (column_of(left), column_of(right)) {
+                    (Some(c), None) => (c, right.as_ref(), op.clone()),
+                    (None, Some(c)) => (c, left.as_ref(), flip(op)),
+                    _ => return,
+                };
+                match op {
+                    BinaryOperator::Eq => {
+                        self.points.insert(col);
+                    }
+                    BinaryOperator::Gt | BinaryOperator::GtEq => self.lowers.push((col, bound)),
+                    BinaryOperator::Lt | BinaryOperator::LtEq => self.uppers.push((col, bound)),
+                    _ => {}
+                }
+            }
+            Expr::Between {
+                expr,
+                negated: false,
+                low,
+                high,
+            } => {
+                if let Some(col) = column_of(expr) {
+                    self.lowers.push((col.clone(), low));
+                    self.uppers.push((col, high));
+                }
+            }
+            Expr::InList {
+                expr,
+                negated: false,
+                ..
+            } => {
+                if let Some(col) = column_of(expr) {
+                    self.points.insert(col);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn lower(&self, col: &str) -> Vec<&'a Expr> {
+        self.lowers
+            .iter()
+            .filter(|(c, _)| c == col)
+            .map(|(_, e)| *e)
+            .collect()
+    }
+
+    fn upper(&self, col: &str) -> Vec<&'a Expr> {
+        self.uppers
+            .iter()
+            .filter(|(c, _)| c == col)
+            .map(|(_, e)| *e)
+            .collect()
+    }
+}
+
+/// `x < col` is `col > x`.
+fn flip(op: &BinaryOperator) -> BinaryOperator {
+    match op {
+        BinaryOperator::Lt => BinaryOperator::Gt,
+        BinaryOperator::LtEq => BinaryOperator::GtEq,
+        BinaryOperator::Gt => BinaryOperator::Lt,
+        BinaryOperator::GtEq => BinaryOperator::LtEq,
+        other => other.clone(),
+    }
+}
+
+/// Split `a AND (b AND c)` into `a`, `b`, `c`.
+fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::BinaryOp {
+            left,
+            op: BinaryOperator::And,
+            right,
+        } => {
+            conjuncts(left, out);
+            conjuncts(right, out);
+        }
+        Expr::Nested(inner) => conjuncts(inner, out),
+        other => out.push(other),
+    }
+}
+
+/// Every `WHERE` in a query: its body, set operations, CTEs and subqueries in `FROM`.
+fn wheres_of_query<'a>(query: &'a Query, out: &mut Vec<&'a Expr>) {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            wheres_of_query(&cte.query, out);
+        }
+    }
+    wheres_of_set(&query.body, out);
+}
+
+fn wheres_of_set<'a>(body: &'a SetExpr, out: &mut Vec<&'a Expr>) {
+    match body {
+        SetExpr::Select(select) => {
+            out.extend(select.selection.as_ref());
+            for from in &select.from {
+                wheres_of_from(from, out);
+            }
+        }
+        SetExpr::Query(query) => wheres_of_query(query, out),
+        SetExpr::SetOperation { left, right, .. } => {
+            wheres_of_set(left, out);
+            wheres_of_set(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn wheres_of_from<'a>(from: &'a TableWithJoins, out: &mut Vec<&'a Expr>) {
+    wheres_of_table(&from.relation, out);
+    for join in &from.joins {
+        wheres_of_table(&join.relation, out);
+    }
+}
+
+fn wheres_of_table<'a>(table: &'a TableFactor, out: &mut Vec<&'a Expr>) {
+    match table {
+        TableFactor::Derived { subquery, .. } => wheres_of_query(subquery, out),
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => wheres_of_from(table_with_joins, out),
+        _ => {}
+    }
+}
+
+/// The latest of the bounds that evaluate to a time.
+async fn latest(bounds: Vec<&Expr>) -> Option<DateTime<Utc>> {
+    let mut best = None;
+    for b in bounds {
+        best = best.max(constant_time(b).await);
+    }
+    best
+}
+
+/// The earliest of the bounds that evaluate to a time.
+async fn earliest(bounds: Vec<&Expr>) -> Option<DateTime<Utc>> {
+    let mut best: Option<DateTime<Utc>> = None;
+    for b in bounds {
+        if let Some(t) = constant_time(b).await {
+            best = Some(best.map_or(t, |x| x.min(t)));
+        }
+    }
+    best
+}
+
+/// A bound's value when it is a constant time expression. It is evaluated in an empty context, so a
+/// bound that names a column or a table fails to plan and counts as no bound.
+async fn constant_time(bound: &Expr) -> Option<DateTime<Utc>> {
+    let sql = format!("SELECT arrow_cast(({bound}), 'Timestamp(Microsecond, Some(\"UTC\"))') AS t");
+    let opts = SQLOptions::new()
+        .with_allow_ddl(false)
+        .with_allow_dml(false)
+        .with_allow_statements(false);
+    let batches = SessionContext::new()
+        .sql_with_options(&sql, opts)
+        .await
+        .ok()?
+        .collect()
+        .await
+        .ok()?;
+    let column = batches.first()?.column(0);
+    let times = down::<TimestampMicrosecondArray>(column.as_ref())?;
+    if times.is_empty() || times.is_null(0) {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp_micros(times.value(0))
 }
 
 /// A fresh context with a capped spilling memory pool. One per request, so nothing leaks between
@@ -437,8 +897,10 @@ fn scoped_view_sql(
         .join(", ");
     let scope_pred = scope_predicate(scope);
     let time_pred = match cold_max {
+        // `cold_max` is the newest tiered row's own time, and that row has left Postgres (the hot
+        // view starts one microsecond later), so it is kept here.
         Some(ts) => format!(
-            "\"{}\" < arrow_cast('{}', 'Timestamp(Microsecond, Some(\"UTC\"))')",
+            "\"{}\" <= arrow_cast('{}', 'Timestamp(Microsecond, Some(\"UTC\"))')",
             d.time_column,
             ts.to_rfc3339()
         ),
@@ -474,7 +936,13 @@ fn scope_predicate(scope: &Scope) -> String {
     }
 }
 
-fn meta(guarded: &Guarded, truncated: bool, started: Instant) -> Meta {
+fn meta(
+    guarded: &Guarded,
+    bounds: &TierBounds,
+    scanned_rows: Option<u64>,
+    truncated: bool,
+    started: Instant,
+) -> Meta {
     let names = guarded
         .datasets
         .iter()
@@ -486,14 +954,33 @@ fn meta(guarded: &Guarded, truncated: bool, started: Instant) -> Meta {
     } else {
         format!("lance:{names}")
     };
+    let tier_end = tier_end(guarded, bounds);
     Meta {
         source,
-        tier_range: None,
-        scanned_rows: None,
-        freshness: Utc::now(),
+        tier_range: tier_end.map(|to| TierRange {
+            from: None,
+            to: Some(to),
+        }),
+        scanned_rows,
+        // Nothing at or after the tier's end is in Lance, so that is how current the answer is.
+        freshness: tier_end.unwrap_or_else(Utc::now),
         truncated,
         took_ms: started.elapsed().as_millis() as u64,
     }
+}
+
+/// Where the cold tier the query read ends (exclusive): the `hot_from` (one microsecond after
+/// `cold_max`) of the time-split datasets it read, the earliest when there are several, so every
+/// one of them is complete up to it. `None` when none of them is split by time (session and flow
+/// datasets are tiered whole, so a time range says nothing about them) or none has cold data yet.
+fn tier_end(guarded: &Guarded, bounds: &TierBounds) -> Option<DateTime<Utc>> {
+    guarded
+        .datasets
+        .iter()
+        .filter(|d| matches!(d.split, Split::ByTime | Split::ColdOnly))
+        .filter_map(|d| bounds.cold_max(d.bounds_table))
+        .min()
+        .map(hot_from)
 }
 
 /// Turn the result batches into typed `columns` and JSON `rows`. Column units come from the exposed
@@ -597,7 +1084,7 @@ fn down<T: 'static>(col: &dyn Array) -> Option<&T> {
 /// An internal failure (opening a cold dataset, registering a view, building the runtime) the agent
 /// cannot fix by rewriting the query.
 fn internal<E: std::fmt::Display>(e: E) -> QueryError {
-    QueryError::new("internal", e.to_string())
+    QueryError::new(code::INTERNAL, e.to_string())
 }
 
 /// Map a DataFusion error on the user's query to the envelope: a memory-budget overrun and an
@@ -609,22 +1096,22 @@ fn df_error(e: DataFusionError, guarded: &Guarded) -> QueryError {
     if is_missing_column(&e, &message) {
         return QueryError {
             hint: Some(column_hint(&message, guarded)),
-            ..QueryError::new("undefined_column", message)
+            ..QueryError::new(code::UNKNOWN_COLUMN, message)
         };
     }
     if matches!(e, DataFusionError::ResourcesExhausted(_))
         || message.contains("Resources exhausted")
     {
         return QueryError::new(
-            "resource_exhausted",
+            code::RESOURCE_EXHAUSTED,
             "the query exceeded its memory budget; aggregate, add filters, or narrow the \
              time range",
         );
     }
     if let DataFusionError::SQL(pe, _) = &e {
-        return QueryError::new("42601", pe.to_string());
+        return QueryError::new(code::INVALID_SQL, pe.to_string());
     }
-    QueryError::rejected(message)
+    QueryError::new(code::QUERY_FAILED, message)
 }
 
 fn is_missing_column(e: &DataFusionError, message: &str) -> bool {
@@ -690,52 +1177,70 @@ mod tests {
     #[test]
     fn rejects_a_query_with_no_time_filter() {
         let e = err("SELECT user_id, sum(cost_usd) FROM trace_usage GROUP BY 1");
-        assert_eq!(e.code, "rejected");
+        assert_eq!(e.code, code::NARROW_QUERY);
         assert!(e.message.contains("time column"), "{e:?}");
     }
 
     #[test]
     fn rejects_a_non_select_statement() {
+        for sql in [
+            "DELETE FROM trace_usage WHERE started_at < now()",
+            "UPDATE flows SET status = 'x' WHERE created_at < now()",
+            // the POC's escape: COPY wrote a file
+            "COPY (SELECT * FROM trace_usage WHERE started_at < now()) TO '/tmp/x.csv'",
+            "EXPLAIN DELETE FROM trace_usage WHERE started_at < now()",
+            "EXPLAIN ANALYZE SELECT count(*) FROM trace_usage WHERE started_at < now()",
+        ] {
+            let e = err(sql);
+            assert_eq!(e.code, code::NOT_ALLOWED, "{sql}: {e:?}");
+            assert!(e.message.contains("SELECT"), "{sql}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn accepts_an_explain_of_a_select_and_runs_the_printed_query() {
+        let g = guarded(
+            "EXPLAIN SELECT count(*) FROM trace_usage WHERE started_at > now() - interval '1' day;",
+        )
+        .unwrap();
+        assert!(g.explain == Some(Explain::Plain));
+        assert!(g.query.starts_with("SELECT"), "{}", g.query);
+        let v =
+            guarded("EXPLAIN VERBOSE SELECT 1 FROM trace_usage WHERE started_at < now()").unwrap();
+        assert!(v.explain == Some(Explain::Verbose));
+    }
+
+    #[test]
+    fn a_trailing_semicolon_or_comment_is_not_in_the_query_run() {
+        let g = guarded("SELECT count(*) FROM trace_usage WHERE started_at < now(); -- last week")
+            .unwrap();
         assert!(
-            err("DELETE FROM trace_usage WHERE started_at < now()")
-                .message
-                .contains("SELECT")
-        );
-        assert!(
-            err("UPDATE flows SET status = 'x' WHERE created_at < now()")
-                .message
-                .contains("SELECT")
+            !g.query.contains(';') && !g.query.contains("--"),
+            "{}",
+            g.query
         );
     }
 
     #[test]
     fn rejects_a_relation_that_is_not_a_dataset() {
-        assert!(
-            err("SELECT * FROM users WHERE started_at < now()")
-                .message
-                .contains("not allowed")
-        );
-        // the hidden raw name is never addressable
-        assert!(
-            err("SELECT * FROM __ins_raw_trace_usage WHERE started_at < now()")
-                .message
-                .contains("not allowed")
-        );
-        // a Postgres-style schema qualifier is not how Lance datasets are named
-        assert!(
-            err("SELECT * FROM insights.trace_usage WHERE started_at < now()")
-                .message
-                .contains("not allowed")
-        );
+        for sql in [
+            "SELECT * FROM users WHERE started_at < now()",
+            // the hidden raw name is never addressable
+            "SELECT * FROM __ins_raw_trace_usage WHERE started_at < now()",
+            // a Postgres-style schema qualifier is not how Lance datasets are named
+            "SELECT * FROM insights.trace_usage WHERE started_at < now()",
+        ] {
+            let e = err(sql);
+            assert_eq!(e.code, code::UNKNOWN_RELATION, "{sql}: {e:?}");
+            assert!(e.hint.as_deref().is_some_and(|h| h.contains("trace_usage")));
+        }
     }
 
     #[test]
     fn rejects_a_disallowed_function_but_allows_approx() {
-        assert!(
-            err("SELECT pg_sleep(1) FROM trace_usage WHERE started_at < now()")
-                .message
-                .contains("pg_sleep")
-        );
+        let e = err("SELECT pg_sleep(1) FROM trace_usage WHERE started_at < now()");
+        assert_eq!(e.code, code::NOT_ALLOWED);
+        assert!(e.message.contains("pg_sleep"), "{e:?}");
         guard(
             "SELECT approx_percentile_cont(latency_ms, 0.95) FROM trace_usage \
              WHERE started_at > now() - interval '1' day",
@@ -744,41 +1249,93 @@ mod tests {
     }
 
     #[test]
-    fn a_syntax_error_passes_the_sqlstate() {
-        assert_eq!(err("SELECT 1 FROM trace_usage WHERE").code, "42601");
+    fn a_syntax_error_is_invalid_sql_with_its_position() {
+        let e = err("SELECT 1 FROM trace_usage WHERE");
+        assert_eq!(e.code, code::INVALID_SQL);
+        assert_eq!(e.sqlstate, None, "only Postgres raises a SQLSTATE");
+        // The `)` is character 46: 26 on the first line, its newline included, then 20.
+        let e = err("SELECT 1 FROM trace_usage\nWHERE started_at < )");
+        assert_eq!(e.position, Some(46), "{e:?}");
     }
 
-    #[test]
-    fn superuser_scan_needs_a_bound_or_id_filter() {
-        let g = guarded("SELECT count(*) FROM trace_usage WHERE started_at < now()").unwrap();
-        // open-ended range + all rows → refused
-        let e = enforce_bounded_scan(
-            "SELECT count(*) FROM trace_usage WHERE started_at < now()",
-            &g,
-            &Scope::superuser(),
-        )
-        .expect_err("should be refused");
-        assert!(e.message.contains("narrow"), "{e:?}");
-        // an id filter makes it fine
-        let ok =
-            guarded("SELECT count(*) FROM trace_usage WHERE started_at < now() AND agent_id = 'a'")
-                .unwrap();
-        enforce_bounded_scan(
+    /// Tier bounds for the bounded-scan cases: `trace_usage` and `flows` end on 2026-07-01;
+    /// `tool_calls` has nothing tiered.
+    fn bounds_july() -> TierBounds {
+        let end = chrono::TimeZone::with_ymd_and_hms(&Utc, 2026, 7, 1, 0, 0, 0).unwrap();
+        TierBounds::new([("trace_usage".to_string(), end), ("flows".to_string(), end)])
+    }
+
+    async fn bounded(sql: &str, scope: &Scope) -> Result<(), QueryError> {
+        let g = guarded(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        enforce_bounded_scan(&g, scope, &bounds_july(), &LIMITS).await
+    }
+
+    #[tokio::test]
+    async fn an_all_users_scan_needs_an_id_filter_or_a_31_day_range() {
+        let allowed = [
+            // 16 days up to the end of the cold tier
+            "SELECT count(*) FROM trace_usage WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00'",
+            "SELECT count(*) FROM trace_usage \
+             WHERE started_at BETWEEN '2025-01-01' AND '2025-01-20'",
+            "SELECT count(*) FROM trace_usage \
+             WHERE started_at > '2025-01-01' AND started_at < '2025-02-01'",
+            // past the end of the cold tier: nothing to read
+            "SELECT count(*) FROM trace_usage WHERE started_at > now() - interval '7 days'",
             "SELECT count(*) FROM trace_usage WHERE started_at < now() AND agent_id = 'a'",
-            &ok,
+            "SELECT count(*) FROM trace_usage WHERE started_at < now() AND user_id IN ('a', 'b')",
+            "WITH r AS (SELECT * FROM trace_usage \
+               WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00') SELECT count(*) FROM r",
+            // nothing tiered yet
+            "SELECT count(*) FROM tool_calls WHERE started_at < now()",
+        ];
+        for sql in allowed {
+            bounded(sql, &Scope::superuser())
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+        let refused = [
+            // no lower bound
+            "SELECT count(*) FROM trace_usage WHERE started_at < now()",
+            // 181 days up to the end of the cold tier
+            "SELECT count(*) FROM trace_usage WHERE started_at >= TIMESTAMP '2026-01-01 00:00:00'",
+            "SELECT count(*) FROM trace_usage \
+             WHERE started_at BETWEEN '2025-01-01' AND '2025-03-01'",
+            // an OR does not narrow every row
+            "SELECT count(*) FROM trace_usage \
+             WHERE started_at > TIMESTAMP '2026-06-15 00:00:00' OR user_id IS NOT NULL",
+            "SELECT count(*) FROM trace_usage WHERE started_at < now() AND (agent_id = 'a' OR true)",
+            // a bound that is not a constant
+            "SELECT count(*) FROM trace_usage \
+             WHERE started_at > materialized_at AND started_at < now()",
+            // the joined dataset has its own time column, unbounded
+            "SELECT count(*) FROM trace_usage t JOIN flows f ON f.session_id = t.session_id \
+             WHERE t.started_at >= TIMESTAMP '2026-06-15 00:00:00'",
+        ];
+        for sql in refused {
+            let e = bounded(sql, &Scope::superuser()).await.expect_err(sql);
+            assert_eq!(e.code, code::NARROW_QUERY, "{sql}: {e:?}");
+            assert!(e.message.contains("31 days"), "{sql}: {e:?}");
+        }
+        let join = bounded(
+            "SELECT count(*) FROM trace_usage t JOIN flows f ON f.session_id = t.session_id \
+             WHERE t.started_at >= TIMESTAMP '2026-06-15 00:00:00'",
             &Scope::superuser(),
         )
-        .unwrap();
+        .await
+        .unwrap_err();
+        assert!(
+            join.message.contains("created_at"),
+            "names the column: {join:?}"
+        );
     }
 
-    #[test]
-    fn a_member_scan_is_always_allowed_by_the_bound_check() {
-        let g = guarded("SELECT count(*) FROM trace_usage WHERE started_at < now()").unwrap();
-        enforce_bounded_scan(
+    #[tokio::test]
+    async fn a_member_scan_is_already_narrowed_to_their_own_rows() {
+        bounded(
             "SELECT count(*) FROM trace_usage WHERE started_at < now()",
-            &g,
             &Scope::member(uuid::Uuid::from_u128(1)),
         )
+        .await
         .unwrap();
     }
 

@@ -21,7 +21,7 @@ Join keys:
 
 Writing queries:
 - Every query must filter each table's time column, e.g. started_at >= TIMESTAMP '2026-06-01 00:00:00'.
-- A range longer than 31 days also needs = or IN on user_id, agent_id or session_id, or it is refused ("narrow the query: add user/agent filter or shorten the range").
+- When results cover every user (an admin's), a query also needs = or IN on user_id, agent_id or session_id, or a range of at most 31 days on each table's time column (a lower bound; with no upper bound the range runs to hot_from), or it is refused ("narrow the query: add user/agent filter or shorten the range").
 - Ids are text here (uuid in Postgres).
 - Percentiles: approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms).
 - = and IN filters on a table's indexed columns are fast; other filters scan.
@@ -53,6 +53,6 @@ GROUP BY p.agent_id
 ORDER BY failed_flows DESC
 LIMIT 10
 
-Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and EXPLAIN) without running it. There is no other argument: results cover only the users your account may see (usually just you), and a user_id filter naming anyone else is refused.
-Limits: 10 s timeout with a bounded-memory engine that spills to disk, and a required time filter so scans stay pruned — keep scans under 5000000 rows; at most 10000 rows returned, a longer result is cut and marked truncated; 2 calls at once per workspace.
+Arguments: sql, one SELECT or WITH ... SELECT, or EXPLAIN of one to see its plan; validate: true checks it (parse and plan) without running it. There is no other argument: results cover only the users your account may see (usually just you), and a user_id filter naming anyone else is refused.
+Limits: 10 s timeout, waiting for a free slot included, with a bounded-memory engine that spills to disk, and a required time filter so scans stay pruned; a call that scans more than 5000000 rows is stopped; at most 10000 rows returned, a longer result is cut and marked truncated; 2 calls at once per server, more wait for a slot.
 Result: {rows, columns, meta, plan?}; rows are objects keyed by column name. On an error the result is marked isError and its error field holds {code, message, hint?, position?, sqlstate?}: fix the query and retry, at most 2 times; then call insights_catalog or ask the user.

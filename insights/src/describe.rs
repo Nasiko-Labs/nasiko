@@ -123,8 +123,10 @@ fn lance_query_text() -> String {
                  '2026-06-01 00:00:00'."
                     .to_string(),
                 format!(
-                    "A range longer than {} days also needs = or IN on user_id, agent_id or \
-                     session_id, or it is refused (\"narrow the query: add user/agent filter or \
+                    "When results cover every user (an admin's), a query also needs = or IN on \
+                     user_id, agent_id or session_id, or a range of at most {} days on each \
+                     table's time column (a lower bound; with no upper bound the range runs to \
+                     hot_from), or it is refused (\"narrow the query: add user/agent filter or \
                      shorten the range\").",
                     LIMITS.lance_max_days_without_id_filter
                 ),
@@ -156,12 +158,13 @@ fn lance_query_text() -> String {
         ),
         examples_section(LANCE_QUERY_TOOL),
         format!(
-            "Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and \
-             EXPLAIN) without running it. {SCOPE_RULE}\n\
-             Limits: {} s timeout with a bounded-memory engine that spills to disk, and a \
-             required time filter so scans stay pruned — keep scans under {} rows; at most {} \
-             rows returned, a longer result is cut and marked truncated; {} calls at once per \
-             workspace.\n{}",
+            "Arguments: sql, one SELECT or WITH ... SELECT, or EXPLAIN of one to see its plan; \
+             validate: true checks it (parse and plan) without running it. {SCOPE_RULE}\n\
+             Limits: {} s timeout, waiting for a free slot included, with a bounded-memory \
+             engine that spills to disk, and a required time filter so scans stay pruned; a \
+             call that scans more than {} rows is stopped; at most {} rows returned, a longer \
+             result is cut and marked truncated; {} calls at once per server, more wait for a \
+             slot.\n{}",
             LIMITS.lance_timeout_ms / 1000,
             LIMITS.lance_max_scanned_rows,
             LIMITS.max_rows,
