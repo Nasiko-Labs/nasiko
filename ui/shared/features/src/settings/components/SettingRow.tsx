@@ -187,12 +187,13 @@ export function ServerValues({
             key={v.key}
             className="grid gap-2 border-b border-border px-5 py-4 last:border-b-0 @[640px]:grid-cols-[minmax(0,1fr)_minmax(0,20rem)] @[640px]:gap-10"
           >
-            <div className="min-w-0">
-              <dt className="text-sm font-medium">{v.label}</dt>
+            {/* The hint is part of the term: a dl's row div may hold only dt and dd, never a wrapper of its own. */}
+            <dt className="min-w-0 text-sm font-medium">
+              {v.label}
               {v.hint ? (
-                <dd className="mt-1 max-w-prose text-sm text-muted-foreground">{v.hint}</dd>
+                <span className="mt-1 block max-w-prose font-normal text-muted-foreground">{v.hint}</span>
               ) : null}
-            </div>
+            </dt>
             <dd className="min-w-0 self-center">
               <p className="font-mono text-sm font-medium break-all tabular-nums">
                 {v.value ?? <span className="font-sans text-muted-foreground">{unknown}</span>}
