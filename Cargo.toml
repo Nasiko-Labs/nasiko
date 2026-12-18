@@ -41,6 +41,7 @@ members = [
     "bench-support",
     "embedder",
     "local-embedder",
+    "embedding-fallback",
 ]
 
 [workspace.package]
@@ -84,6 +85,7 @@ nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }
 nasiko-embedder = { path = "embedder" }
+nasiko-embedding-fallback = { path = "embedding-fallback" }
 
 # ─── Testing ────────────────────────────────────────────────────────────────
 serial_test = "3"

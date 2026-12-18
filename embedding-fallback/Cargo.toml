@@ -11,13 +11,3 @@ async-trait = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 uuid = { workspace = true }
-
-[features]
-# Helpers for other crates' tests: the key-breaker map's limit and size.
-testing = []
-
-[dev-dependencies]
-# Small valid assets, to build a fallback in tests.
-nasiko-embedder = { workspace = true, features = ["testing"] }
-# The timeout and breaker-window tests run on a paused clock.
-tokio = { workspace = true, features = ["test-util"] }

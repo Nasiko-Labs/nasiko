@@ -46,6 +46,7 @@ nasiko-compress.workspace = true
 nasiko-orchestrator.workspace = true
 # The embedding fallback's spaces and breaker (llm_router::fallback_backend).
 nasiko-embedder.workspace = true
+nasiko-embedding-fallback.workspace = true
 nasiko-types.workspace = true
 nasiko-utils.workspace = true
 # Decodes query-string keys before log redaction (src/mcp/mod.rs).
