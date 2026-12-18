@@ -71,7 +71,7 @@ impl FallbackBackend {
         }
     }
 
-    fn provider<'a>(&'a self, call: &'a LlmCallContext, model: &'a str) -> Provider<'a> {
+    fn embedding_provider<'a>(&'a self, call: &'a LlmCallContext, model: &'a str) -> Provider<'a> {
         Provider {
             backend: &*self.inner,
             call,
@@ -128,7 +128,7 @@ impl LlmBackend for FallbackBackend {
         };
         fallback
             .embed_for_search(
-                &self.provider(call, model),
+                &self.embedding_provider(call, model),
                 self.owner(call),
                 &identity,
                 texts,
@@ -151,7 +151,7 @@ impl LlmBackend for FallbackBackend {
         };
         fallback
             .embed_history_for_search(
-                &self.provider(call, model),
+                &self.embedding_provider(call, model),
                 self.owner(call),
                 &identity,
                 texts,
@@ -174,7 +174,7 @@ impl LlmBackend for FallbackBackend {
         };
         fallback
             .embed_for_two_step_search(
-                &self.provider(call, model),
+                &self.embedding_provider(call, model),
                 self.owner(call),
                 &identity,
                 texts,
@@ -194,7 +194,7 @@ impl LlmBackend for FallbackBackend {
         };
         fallback
             .embed_for_storage(
-                &self.provider(call, model),
+                &self.embedding_provider(call, model),
                 self.owner(call),
                 &identity,
                 texts,
