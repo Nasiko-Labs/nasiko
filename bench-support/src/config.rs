@@ -241,7 +241,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         mcp_private_networks: Vec::new(),
         mcp_extra_ca_bundle: None,
         agent_current_time: true,
-        xray_enabled: true,
         oidc_issuer_url: None,
         oidc_client_id: None,
         oidc_client_secret: None,
