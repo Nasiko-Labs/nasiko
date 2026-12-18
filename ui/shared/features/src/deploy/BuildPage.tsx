@@ -6,7 +6,7 @@
  * the image is built, the agent's own status decides Running vs "Built, but not running". Stage times exist only for
  * transitions this page saw (the server keeps none, D-4); a build opened after it finished shows its total time.
  */
-import { useQueryClient } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { Link } from '@tanstack/react-router'
 import { AlertTriangle, CheckCircle2, RotateCw } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -18,6 +18,7 @@ import { Alert, AlertDescription, AlertTitle } from '@nasiko/ui/primitives/alert
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { asButton, withButtonStyle } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
+import { meQuery } from '@nasiko/data-access/auth'
 import { relTime } from '@nasiko/features/agents/format'
 import { useNow } from '@nasiko/app-core/useNow'
 import { AGENTS_DIRECTORY_KEY, useAgentsDirectory } from '@nasiko/features/agents/api'
@@ -63,6 +64,9 @@ export function BuildPage({ buildId }: { buildId: string }) {
         : null
   const dir = useAgentsDirectory()
   const agent = record ? dir.byId.get(record.agent_id) : undefined
+  const me = useQuery(meQuery).data
+  // A new version is its owner's (or a superuser's) to deploy: a workspace admin who manages the agent gets no retry.
+  const mayRedeploy = !agent || !!me?.is_superuser || agent.owner_id === me?.sub
   // The record's github_url (builds made with POST /api/builds), else a clone started in this tab (D-12).
   const repo = record?.github_url ? repoOf(record.github_url) : clonedRepo(buildId)
   const built = (status ?? record?.status) === 'success'
@@ -271,20 +275,22 @@ export function BuildPage({ buildId }: { buildId: string }) {
           <AlertDescription className="gap-2">
             <p>{error.fix}</p>
             {/* The one action (design review 3): Deploy as vX for a version clash, else Deploy again, with the name kept. */}
-            <Link
-              to="/deploy"
-              search={{
-                ...(repo ? { method: 'github' as const, repo } : {}),
-                name: agent?.name ?? upload.data?.agent_name,
-                version: error.suggested,
-                // The agent still exists (a failed first upload deletes it), so this is a version of it.
-                ...(agent ? { newVersion: true } : {}),
-              }}
-              {...asButton({ size: 'sm', className: 'pointer-coarse:min-h-11' })}
-            >
-              <RotateCw className="size-3.5" aria-hidden />{' '}
-              {error.suggested ? copy.build.deployAs(error.suggested) : copy.build.deployAgain}
-            </Link>
+            {mayRedeploy ? (
+              <Link
+                to="/deploy"
+                search={{
+                  ...(repo ? { method: 'github' as const, repo } : {}),
+                  name: agent?.name ?? upload.data?.agent_name,
+                  version: error.suggested,
+                  // The agent still exists (a failed first upload deletes it), so this is a version of it.
+                  ...(agent ? { newVersion: true } : {}),
+                }}
+                {...asButton({ size: 'sm', className: 'pointer-coarse:min-h-11' })}
+              >
+                <RotateCw className="size-3.5" aria-hidden />{' '}
+                {error.suggested ? copy.build.deployAs(error.suggested) : copy.build.deployAgain}
+              </Link>
+            ) : null}
           </AlertDescription>
         </Alert>
       ) : null}

@@ -64,6 +64,7 @@ export function DetailsTab({
               displayName: agent.displayName,
               ownerId: agent.ownerId,
               integrationId: agent.integrationId,
+              canManage: agent.canManage,
             }}
           />
           <Card className="gap-0 p-0">

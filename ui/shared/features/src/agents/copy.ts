@@ -4,6 +4,7 @@
  * labels and hints live in the status matrix (status.ts), the single status source.
  */
 import { ApiError } from '@nasiko/data-access/client'
+import { errorCode } from '@nasiko/data-access/detect'
 import { isObservabilityUnconfigured } from '@nasiko/features/observability/unconfigured'
 import { SERVER_TEXT_MAX } from './tuning'
 
@@ -93,7 +94,7 @@ export const copy = {
   multipleNamed: (name: string) => `Multiple agents are named ${name}`,
   multipleNamedFix: 'Pick one:',
   ownedBy: (owner: string) =>
-    `Owned by ${owner}. Only the owner or a superuser can change access or settings.`,
+    `Owned by ${owner}. Only the owner or a workspace admin can change access or settings.`,
   you: 'You',
 
   tabOverview: 'Overview',
@@ -286,6 +287,12 @@ export const copy = {
   stopBody: 'The container stops; callers get errors until you start it again.',
   stopSharedWarning:
     'Others use this agent: it is shared with people besides you. They will see it was stopped by its owner and cannot chat with it until you start it again.',
+  // Track C: a workspace admin manages a member's agent but neither calls it nor changes its code.
+  manageNotInvoke:
+    'You can manage this agent, but not chat with it. To chat with it, give yourself access on the',
+  manageNotInvokeTail: 'tab.',
+  versionsReadOnly: 'Only the owner can deploy a new version or roll back.',
+  codeChangeNotAllowed: "Only the agent's owner can change its code or version.",
   stoppedByOwner: 'This agent was stopped by its owner. You can use it again once they start it.',
   // NAS-1487: what Parked means and what to do, under the detail header; the switch is on the Settings tab.
   parkedTitle: 'Parked while idle',
@@ -344,12 +351,14 @@ export function errorCopy(err: unknown, context: ErrorContext = 'read'): ErrorCo
     }
   const s = api.status
   if (s === 401) return { message: 'Your session expired. Sign in again.', detail }
+  if (s === 403 && errorCode(api) === 'code_change_not_allowed')
+    return { message: copy.codeChangeNotAllowed, detail }
   if (s === 403) {
     return {
       message:
         context === 'lifecycle' || context === 'rollback'
           ? "Your role can't deploy. Ask an admin."
-          : 'Only the owner or a superuser can change this agent.',
+          : 'Only the owner or a workspace admin can change this agent.',
       detail,
     }
   }

@@ -26,7 +26,16 @@ import { buildSource, fmtElapsed, isActive } from './steps'
 import { BuildBadge } from './components/BuildBadge'
 import { BuildLogView } from './components/BuildLogView'
 
-export function AgentBuildsTab({ agentId, agentName }: { agentId: string; agentName?: string }) {
+export function AgentBuildsTab({
+  agentId,
+  agentName,
+  canChangeCode = true,
+}: {
+  agentId: string
+  agentName?: string
+  /** Owner or superuser: a workspace admin who manages the agent reads its builds but deploys no new version. */
+  canChangeCode?: boolean
+}) {
   const q = useAgentBuilds(agentId)
   const rows = q.data?.available ? q.data.value : []
   const reasons = useFailureDetails(rows.filter((b) => b.status === 'failed').map((b) => b.id))
@@ -40,7 +49,7 @@ export function AgentBuildsTab({ agentId, agentName }: { agentId: string; agentN
       <PanelError error={q.error} onRetry={() => void q.refetch()} what={copy.agentBuilds.what} />
     )
   if (q.data && !q.data.available) return <StateCard title={copy.builds.noRights} />
-  const deploy = (
+  const deploy = canChangeCode ? (
     <Link
       to="/deploy"
       search={agentName ? { name: agentName, newVersion: true } : {}}
@@ -48,7 +57,7 @@ export function AgentBuildsTab({ agentId, agentName }: { agentId: string; agentN
     >
       {copy.agentBuilds.deploy}
     </Link>
-  )
+  ) : null
   if (!rows.length)
     return (
       <EmptyState icon={Hammer} title={copy.agentBuilds.empty} action={deploy}>

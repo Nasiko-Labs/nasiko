@@ -80,7 +80,7 @@ function Detail({ id, search }: { id: string; search: DetailSearch }) {
   const navigate = useNavigate()
   const openPopup = useOAuthPopup()
   const c = q.data
-  const manage = !!c && (c.is_owner || !!me?.is_superuser)
+  const manage = !!c && (c.can_manage ?? (c.is_owner || !!me?.is_superuser))
   const allowed = c ? tabsFor(c, manage) : []
   const current: DetailTab = allowed.includes(search.tab as DetailTab)
     ? (search.tab as DetailTab)

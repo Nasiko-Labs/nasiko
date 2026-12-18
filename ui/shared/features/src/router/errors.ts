@@ -4,6 +4,7 @@
  * with its status. Keys and secret values never appear in the text we show.
  */
 import { ApiError } from '@nasiko/data-access/client'
+import { errorCode } from '@nasiko/data-access/detect'
 import { copy } from './copy'
 
 export interface ErrorView {
@@ -11,7 +12,8 @@ export interface ErrorView {
   cause?: string
   action?: string
   /** The field the error belongs to, when the form can show it there. */
-  field?: 'name' | 'secret' | 'model' | 'pin' | 'provider' | 'baseUrl' | 'limit' | 'thresholds'
+  field?:
+    'name' | 'secret' | 'model' | 'pin' | 'provider' | 'baseUrl' | 'key' | 'limit' | 'thresholds'
 }
 
 type Rule = {
@@ -112,7 +114,7 @@ const RULES: Rule[] = [
     match: /base_url|display_name|api_key is required/,
     view: (m) => ({ problem: 'The provider details aren’t complete.', cause: m, field: 'baseUrl' }),
   },
-  { status: 403, view: () => ({ problem: 'Only the owner or a superuser can do this.' }) },
+  { status: 403, view: () => ({ problem: 'Only the owner or a workspace admin can do this.' }) },
   {
     status: 404,
     view: () => ({
@@ -151,6 +153,8 @@ export function routerError(err: unknown): ErrorView {
       problem: 'Something went wrong.',
       cause: err instanceof Error ? err.message : undefined,
     }
+  // Track C: someone who didn't create the provider moved its base URL without the key.
+  if (errorCode(err) === 'api_key_required') return { problem: copy.cpKeyAgain, field: 'key' }
   const msg = err.serverMessage ?? ''
   for (const r of RULES) {
     const statusOk = typeof r.status === 'number' ? r.status === err.status : r.status(err.status)

@@ -384,3 +384,24 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     )
   })
 })
+
+// Track C (plan §5.3): All servers lists every member's custom server with its owner, for a workspace manager only.
+describe('All servers', () => {
+  it('a workspace admin sees members’ servers with their owners, never a superuser’s', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/mcp?view=managed')
+    const table = await screen.findByRole('table', { name: copy.managedLabel }, { timeout: 8000 })
+    const wiki = within(table).getByRole('link', { name: 'Wiki reader' })
+    expect(within(wiki.closest('tr')!).getByText('Maya Okafor')).toBeInTheDocument()
+    // finance-ledger's owner is a superuser: the platform's, out of an admin's reach.
+    expect(within(table).queryByRole('link', { name: 'Finance ledger' })).toBeNull()
+  })
+
+  it('a member gets no All servers view, even from a link', async () => {
+    configureMocks({ superuser: false })
+    renderApp('/mcp?view=managed')
+    await screen.findByRole('combobox', { name: copy.viewLabel }, { timeout: 8000 })
+    expect(screen.queryByRole('table', { name: copy.managedLabel })).toBeNull()
+    expect(screen.getByRole('combobox', { name: copy.viewLabel })).toHaveTextContent(copy.allViews)
+  })
+})

@@ -100,7 +100,8 @@ export function ProvidersSection({
   onAdd: () => void
   onEdit: (p: CustomProvider) => void
 }) {
-  const canManage = (p: CustomProvider) => superuser || (!!viewer && p.created_by === viewer)
+  const canManage = (p: CustomProvider) =>
+    p.can_manage ?? (superuser || (!!viewer && p.created_by === viewer))
   const customs = custom.data ?? []
   const labels = customs.map((c) => c.label)
   const byLabel = new Map(customs.map((c) => [c.label, c]))

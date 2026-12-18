@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react'
+import { cleanup, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -266,5 +266,23 @@ describe('MCP server page (plans/feat-mcp.md §5)', () => {
     await userEvent.click(within(dialog).getByRole('button', { name: copy.delete }))
     await waitFor(() => expect(router.state.location.pathname).toBe('/mcp'), T)
     expect(mcpMockState().connectors.some((c) => c.name === 'weather-api')).toBe(false)
+  })
+})
+
+// Track C (plan §5.3): a workspace admin edits a member's server but never moves its URL.
+describe('server URL on someone else’s server', () => {
+  it('is read-only for a workspace admin, and editable for a superuser', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp(`/mcp/${idOf('wiki-reader')}?tab=settings`)
+    const url = await screen.findByLabelText(copy.fields.url.label, undefined, T)
+    expect(url).toHaveAttribute('readonly')
+    expect(screen.getByText(copy.urlOwnerOnly)).toBeInTheDocument()
+    cleanup()
+    configureMocks({ superuser: null, orgAdmin: false })
+    renderApp(`/mcp/${idOf('wiki-reader')}?tab=settings`)
+    expect(await screen.findByLabelText(copy.fields.url.label, undefined, T)).not.toHaveAttribute(
+      'readonly',
+    )
+    expect(screen.queryByText(copy.urlOwnerOnly)).toBeNull()
   })
 })

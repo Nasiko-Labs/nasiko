@@ -10,7 +10,7 @@ import { Link } from '@tanstack/react-router'
 import { CheckCircle2, Plug, Plus, RotateCw, SearchX, Settings, Upload } from 'lucide-react'
 import { memo, useEffect, useMemo, useRef } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
-import { canManageUsers, meQuery } from '@nasiko/data-access/auth'
+import { canManageUsers, managesAllResources, meQuery } from '@nasiko/data-access/auth'
 import { Badge } from '@nasiko/ui/primitives/badge'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { Card } from '@nasiko/ui/primitives/card'
@@ -30,6 +30,7 @@ import { AgentMark } from '@nasiko/features/agents/components/bits'
 import { useConnectors, useToolkits } from './api'
 import { ServerStatusBadge } from './components/bits'
 import { ConnectControl } from './components/ConnectControl'
+import { ManagedServers } from './components/ManagedServers'
 import { McpNav } from './components/McpNav'
 import { RegisterDialog } from './components/RegisterDialog'
 import { UploadDialog } from './components/UploadDialog'
@@ -55,7 +56,12 @@ export function CatalogPage({
 }) {
   const servers = useConnectors()
   const toolkits = useToolkits()
-  const admin = canManageUsers(useQuery(meQuery).data)
+  const me = useQuery(meQuery).data
+  const admin = canManageUsers(me)
+  // All servers is a workspace manager's view only; anyone else's `?view=managed` reads as All sources.
+  const manager = managesAllResources(me)
+  const view = search.view === 'managed' && !manager ? undefined : search.view
+  const managed = view === 'managed'
   const openPopup = useOAuthPopup()
   const dialog = search.add
   const setDialog = (add: CatalogSearch['add']) => setSearch({ add })
@@ -78,7 +84,7 @@ export function CatalogPage({
     () => toServices(servers.data, toolkits.data?.toolkits ?? []),
     [servers.data, toolkits.data],
   )
-  const scoped = useMemo(() => all.filter((s) => inView(s, search.view)), [all, search.view])
+  const scoped = useMemo(() => all.filter((s) => inView(s, view)), [all, view])
   const counts = tabCounts(scoped)
   const tab: Tab = search.tab ?? 'all'
   const q = search.q ?? ''
@@ -90,16 +96,18 @@ export function CatalogPage({
   const scopeEmpty =
     !!servers.data &&
     !scoped.length &&
-    search.view !== 'shared' &&
-    search.view !== 'external' &&
-    search.view !== 'toolkits'
+    view !== 'shared' &&
+    view !== 'external' &&
+    view !== 'toolkits' &&
+    !managed
   // No toolkit yet: how to get some, in every view that would list them. Seeded servers (SEED_CONNECTORS) keep "All"
   // from ever being empty, so this can't wait for the empty card. In "Toolkits" it is the empty card.
   const noToolkits =
     toolkits.data?.toolkits.length === 0 &&
-    search.view !== 'yours' &&
-    search.view !== 'shared' &&
-    search.view !== 'external'
+    view !== 'yours' &&
+    view !== 'shared' &&
+    view !== 'external' &&
+    !managed
 
   const actions = (
     <>
@@ -162,7 +170,7 @@ export function CatalogPage({
       {header}
       {/* One row, every control h-9: what to show (tabs) on the left, how to narrow it on the right. */}
       <div data-tour="mcp-toolbar" className="flex flex-wrap items-center gap-2">
-        {scoped.length ? (
+        {scoped.length && !managed ? (
           <Tabs
             value={tab}
             onValueChange={(t) => setSearch({ tab: t === 'all' ? undefined : (t as Tab) })}
@@ -179,7 +187,7 @@ export function CatalogPage({
         ) : null}
         <div className="flex w-full items-center gap-2 sm:ml-auto sm:w-auto">
           <Select
-            value={search.view ?? 'all'}
+            value={view ?? 'all'}
             onValueChange={(v) =>
               setSearch({ view: v === 'all' ? undefined : (v as View), tab: undefined })
             }
@@ -189,7 +197,7 @@ export function CatalogPage({
             </SelectTrigger>
             <SelectContent>
               <SelectItem value="all">{copy.allViews}</SelectItem>
-              {VIEWS.map((v) => (
+              {VIEWS.filter((v) => v !== 'managed' || manager).map((v) => (
                 <SelectItem key={v} value={v}>
                   {copy.views[v]}
                 </SelectItem>
@@ -207,7 +215,7 @@ export function CatalogPage({
           />
         </div>
       </div>
-      {toolkits.isError ? (
+      {toolkits.isError && !managed ? (
         <StateCard
           tone="warning"
           title={copy.toolkitsFailed}
@@ -218,9 +226,11 @@ export function CatalogPage({
           }
         />
       ) : null}
-      {!scoped.length ? (
-        noToolkits && search.view === 'toolkits' ? null : (
-          <ScopeEmpty view={search.view} actions={scopeEmpty ? actions : null} />
+      {managed ? (
+        <ManagedServers q={q} />
+      ) : !scoped.length ? (
+        noToolkits && view === 'toolkits' ? null : (
+          <ScopeEmpty view={view} actions={scopeEmpty ? actions : null} />
         )
       ) : shown.length ? (
         <ul data-tour="mcp-grid" className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">

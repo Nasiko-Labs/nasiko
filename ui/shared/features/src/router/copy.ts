@@ -83,12 +83,7 @@ export const copy = {
   /** Beside a disabled Change routing on a Cursor agent (the CLI's `llm-config attach` refuses it the same way). */
   routingUnsupported:
     "The LLM router doesn't support Cursor. Claude Code, Codex and OpenCode can be routed.",
-  /**
-   * Under a coding agent's name, where it runs (user 2026-12-07): one the CLI connected from someone's machine
-   * (`isHarness`), or the user's own agent for coding sessions in Nasiko's sandbox (`isSessionAgent`).
-   */
-  codingHarness: 'Coding harness · your machine',
-  codingSessions: 'Coding sessions · in Nasiko',
+  codingHarness: 'Coding harness',
   readingRouting: 'Reading routing…',
   couldntRead: 'Couldn’t read routing',
   retry: 'Retry',
@@ -232,6 +227,15 @@ export const copy = {
   noProvidersText:
     'Add Together AI, Fireworks, Novita, Mistral, Azure OpenAI, AWS Bedrock or your own endpoint to use its models in a config. Calls to it spend the key you save with it.',
   noProvidersAdd: 'Add your first provider',
+  managedTitle: 'All providers',
+  managedNote:
+    'Every provider your members added, to rename, sync or delete. You can manage them, not route your configs through them.',
+  managedEmpty: 'No member has added a provider yet.',
+  managedColProvider: 'Provider',
+  managedColOwner: 'Added by',
+  managedColActions: 'Actions',
+  managedOwnerUnknown: 'Unknown',
+  managedEdit: (name: string) => `Edit ${name}`,
   groups: {
     yours: 'Yours',
     yoursNote: 'Only you can use these. Every call spends the key you saved.',
@@ -476,6 +480,7 @@ export const copy = {
   cpBaseUrlBad: 'Use an http:// or https:// URL.',
   cpKey: 'API key',
   cpKeyKeep: 'Leave empty to keep the saved key.',
+  cpKeyAgain: 'Changing the URL needs the key again.',
   cpKeyNewHost: 'New host: enter the key again. The saved key isn’t sent to a different host.',
   cpDefaultModel: 'Default model',
   cpDefaultModelPlaceholder: 'e.g. llama-3.1-70b-instruct',

@@ -23,6 +23,7 @@ import {
   connectOutcomeSchema,
   connectorDetailSchema,
   connectorListSchema,
+  managedConnectorsSchema,
   connectorDtoSchema,
   consumersSchema,
   credentialResultSchema,
@@ -45,6 +46,7 @@ import {
   type CallerConnections,
   type ConnectorDetail,
   type ConnectorList,
+  type ManagedConnectors,
   type Consumers,
   type CredentialResult,
   type CredentialStatus,
@@ -72,6 +74,7 @@ const A = (agentId: string) => `/api/mcp/agents/${enc(agentId)}`
 export const mcpKeys = {
   all: ['mcp'] as const,
   connectors: ['mcp', 'connectors'] as const,
+  managed: ['mcp', 'connectors', 'managed'] as const,
   toolkits: ['mcp', 'toolkits'] as const,
   connector: (id: string) => ['mcp', 'connector', id] as const,
   myUploads: ['mcp', 'my-uploads'] as const,
@@ -99,6 +102,19 @@ export const connectorsQuery = {
     apiData<ConnectorList>('/api/mcp/connectors', { signal, schema: connectorListSchema }),
   staleTime: LIST_STALE_MS,
 }
+
+/** Every custom server the caller manages (the catalog's All servers view, workspace managers only). */
+export const useManagedConnectors = (enabled: boolean) =>
+  useQuery({
+    queryKey: mcpKeys.managed,
+    queryFn: ({ signal }) =>
+      apiData<ManagedConnectors>('/api/mcp/connectors?scope=managed', {
+        signal,
+        schema: managedConnectorsSchema,
+      }),
+    staleTime: LIST_STALE_MS,
+    enabled,
+  })
 
 /** The catalog's servers; refetched every 5 s while an upload of theirs builds. */
 export const useConnectors = () =>

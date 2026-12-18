@@ -79,7 +79,7 @@ export function AgentMcpTab({
                   <UnavailableRow
                     target={target}
                     status={status}
-                    logs={owned.has(c.connector_id) || !!me?.is_superuser}
+                    logs={c.can_manage ?? (owned.has(c.connector_id) || !!me?.is_superuser)}
                   />
                 ) : (
                   <ConnectorRules agentId={agentId} target={target} noAsk={harness || local} />

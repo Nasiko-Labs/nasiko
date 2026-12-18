@@ -3,8 +3,8 @@
  * one figure each and a link to the page that owns it (Budget became its own section, `HubBudget.tsx`). A fixed three-slot row that hides the slots this viewer
  * can't read and reflows; a not-configured card says so and links to set it up.
  *
- * | Card | Owner / superuser | Others |
- * | Routing | model and config (`RoutingCard`'s rule: routing reads are owner/superuser only) | hidden |
+ * | Card | Owner / manager | Others |
+ * | Routing | model and config (`RoutingCard`'s rule: routing reads are for whoever manages the agent) | hidden |
  * | Tools | connectors and tools blocked by rule (configured, never observed blocks) | hidden (managers only) |
  * | Optimization | Token optimization, the owner's history strategy, window tokens saved | Token optimization only |
  */
@@ -41,7 +41,7 @@ export function LayerCards({
 }) {
   const me = useQuery(meQuery).data
   const owner = !!me?.sub && me.sub === agent.ownerId
-  const reader = owner || !!me?.is_superuser
+  const reader = agent.canManage
   return (
     // Auto-fit: hidden slots leave no empty columns; the visible cards share the row (design "Layer cards").
     <section

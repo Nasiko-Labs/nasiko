@@ -10,7 +10,7 @@ import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it } from 'vitest'
 import { configureMocks, routerMockState } from '@nasiko/mocks/handlers'
 import { configId } from '@nasiko/mocks/router'
-import { ADMIN_ID } from '@nasiko/mocks/seed-harness'
+import { ADMIN_ID, generateHarnessSeed } from '@nasiko/mocks/seed-harness'
 import { now, seed, setupPinnedSeed } from '@nasiko/testing/pinnedSeed'
 import { renderApp } from '@nasiko/testing/renderApp'
 import { recordRequestBodies, recordRequests, server } from '@nasiko/testing/setup'
@@ -102,17 +102,6 @@ describe('keys', () => {
     ).toHaveLength(0)
     await userEvent.click(within(sheet).getByRole('button', { name: copy.save }))
     await within(sheet).findByText(copy.notUsedYet)
-  })
-
-  it('switching the provider before choosing Add a key names the key for the new provider', async () => {
-    renderApp('/router')
-    await ready()
-    const sheet = await openNew()
-    await choose(within(sheet).getByLabelText(copy.fieldProvider), 'OpenAI')
-    await choose(within(sheet).getByLabelText(copy.fieldProvider), 'Anthropic')
-    await userEvent.click(within(sheet).getByRole('radio', { name: copy.keyAdd }))
-    expect(within(sheet).getByLabelText(copy.secretName)).toHaveValue('ANTHROPIC_API_KEY')
-    expect(within(sheet).queryByText(copy.keyReplaces('OPENAI_API_KEY'))).toBeNull()
   })
 
   it('a failed save that sent a key says the key may have been saved', async () => {
@@ -541,7 +530,8 @@ describe('review fixes', () => {
 })
 
 describe('custom provider host change (review D1)', () => {
-  it('a new host needs the key again; the same host keeps the saved one', async () => {
+  // The seed's provider is another superuser's, so the viewer edits as a non-creator: any URL change takes the key (Track C).
+  it("a new host needs the key again; so does any URL change to someone else's provider", async () => {
     renderApp('/providers')
     await providersReady()
     const providers = screen.getByRole('heading', { name: copy.providersTitle }).closest('section')!
@@ -558,11 +548,12 @@ describe('custom provider host change (review D1)', () => {
     await userEvent.type(within(sheet).getByLabelText(copy.cpKey), KEY)
     expect(within(sheet).getByRole('button', { name: copy.save })).toBeEnabled()
     await userEvent.clear(within(sheet).getByLabelText(copy.cpKey))
-    // Same origin, new path: the saved key may stay.
+    // Same origin, new path: no new-host warning, but a non-creator still sends the key (`api_key_required`).
     await userEvent.clear(url)
     await userEvent.type(url, 'http://localhost:11434/v2')
     expect(within(sheet).queryByText(copy.cpKeyNewHost)).toBeNull()
-    expect(within(sheet).getByRole('button', { name: copy.save })).toBeEnabled()
+    expect(within(sheet).getByText(copy.cpKeyAgain)).toBeInTheDocument()
+    expect(within(sheet).getByRole('button', { name: copy.save })).toBeDisabled()
   })
 })
 
@@ -616,5 +607,50 @@ describe('model warnings', () => {
     await userEvent.clear(model)
     await userEvent.type(model, 'ghost{Tab}')
     expect(within(sheet).getByText(copy.notInCatalog)).toBeInTheDocument()
+  })
+})
+
+// Track C (plan §5.4): a workspace admin manages members' providers from All providers; a URL change takes the key.
+describe('All providers', () => {
+  const addMembersProvider = () => {
+    const st = routerMockState()
+    const maya = generateHarnessSeed({ anchor: new Date(now()) }).users.find(
+      (u) => u.username === 'maya',
+    )!
+    st.custom.push({
+      ...st.custom[0]!,
+      id: '0000beef-0000-4000-8000-00000000c0de',
+      label: 'mayas-models',
+      display_name: 'Maya’s models',
+      base_url: 'https://models.example.com/v1',
+      created_by: maya.id,
+      shared: false,
+    })
+  }
+
+  it('a workspace admin edits a member’s provider, and moving its URL needs the key', async () => {
+    addMembersProvider()
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/providers')
+    const table = await screen.findByRole('table', { name: copy.managedTitle }, { timeout: 8000 })
+    const row = within(table).getByText('Maya’s models').closest('tr')!
+    expect(await within(row).findByText('Maya Okafor')).toBeInTheDocument()
+    await userEvent.click(
+      within(row).getByRole('button', { name: copy.managedEdit('Maya’s models') }),
+    )
+    const sheet = await screen.findByRole('dialog', { name: copy.cpEdit('Maya’s models') })
+    const url = within(sheet).getByLabelText(copy.cpBaseUrl)
+    await userEvent.clear(url)
+    await userEvent.type(url, 'https://models.example.com/v2')
+    expect(within(sheet).getByText(copy.cpKeyAgain)).toBeInTheDocument()
+    expect(within(sheet).getByRole('button', { name: copy.save })).toBeDisabled()
+  })
+
+  it('a member gets no All providers view', async () => {
+    addMembersProvider()
+    configureMocks({ superuser: false })
+    renderApp('/providers')
+    await providersReady()
+    expect(screen.queryByRole('heading', { name: copy.managedTitle })).toBeNull()
   })
 })

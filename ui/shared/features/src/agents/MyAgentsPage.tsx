@@ -45,7 +45,7 @@ import { copy as deployCopy } from '@nasiko/features/deploy/copy'
 import { ErrorState } from '@nasiko/features/observability/StateCard'
 import { LogDrawer } from '@nasiko/features/sessions/LogDrawer'
 import { fmtInt, fmtMoney } from '@nasiko/ui/lib/format'
-import { meQuery } from '@nasiko/data-access/auth'
+import { managesAllResources, meQuery } from '@nasiko/data-access/auth'
 import { useSiblingState } from '@nasiko/app-core/siblings'
 import { cn } from '@nasiko/ui/lib/utils'
 import {
@@ -98,17 +98,16 @@ export function MyAgentsPage({
   setSearch: (patch: Partial<MineSearch>) => void
 }) {
   const me = useQuery(meQuery).data
-  const superuser = !!me?.is_superuser
+  const manager = managesAllResources(me)
   // A layer whose plan meters compute names the Parked tab its own way (edition `useParkedWords`).
   const parked = useSlots().useParkedWords()
-  const owner = (superuser && search.owner) || me?.sub
+  const owner = (manager && search.owner) || me?.sub
   // Polling follows the watch store, and the page (not each row) steps them:
   // a row that leaves the visible tab or unmounts is still checked until its watch ends.
   const [ids, setIds] = useState<readonly string[]>([])
   const watching = useAnyWatching(ids)
   const q = useOwnedAgents(owner, watching)
   const usage = useUsage24h(!!owner)
-  // const users = useUsers(superuser)
   const [logsFor, setLogsFor] = useState<Agent | null>(null)
 
   const rows = useMemo(

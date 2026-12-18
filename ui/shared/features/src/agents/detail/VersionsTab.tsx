@@ -1,6 +1,7 @@
 /**
  * Versions (plan §7.3): newest first, active marked. Roll back lives in each row's menu and
- * only where the server allows it (`can_rollback && !is_active`), for managers. Progress is a
+ * only where the server allows it (`can_rollback && !is_active`), for whoever may change the agent's code
+ * (`canChangeCode`: its owner or a superuser; a workspace admin who manages it reads the list only). Progress is a
  * watch in the query cache, so it survives tab switches and shows in the header status too.
  */
 import { MoreHorizontal } from 'lucide-react'
@@ -67,6 +68,9 @@ export function VersionsTab({ agent }: { agent: AgentView }) {
           )}
         </div>
       ) : null}
+      {agent.canManage && !agent.canChangeCode ? (
+        <p className="text-sm text-muted-foreground">{copy.versionsReadOnly}</p>
+      ) : null}
       {versions.isPending ? (
         <PageLoader label={copy.loadingVersions} inline className="min-h-64" />
       ) : versions.isError ? (
@@ -76,7 +80,7 @@ export function VersionsTab({ agent }: { agent: AgentView }) {
       ) : (
         <ul className="divide-y divide-border text-sm">
           {versions.data.map((v) => {
-            const canRoll = agent.canManage && v.can_rollback && !v.is_active
+            const canRoll = agent.canChangeCode && v.can_rollback && !v.is_active
             return (
               <li key={v.id} className="flex flex-wrap items-start justify-between gap-2 py-2.5">
                 <div className="min-w-0">

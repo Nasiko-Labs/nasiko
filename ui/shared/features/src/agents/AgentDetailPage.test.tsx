@@ -134,7 +134,7 @@ describe('tabs', () => {
     await title()
     expect(tabNames()).toEqual(['Overview', 'Activity', 'Versions', 'MCP', 'Details'])
     expect(
-      await screen.findByText(/^Owned by .+ Only the owner or a superuser/),
+      await screen.findByText(/^Owned by .+ Only the owner or a workspace admin/),
     ).toBeInTheDocument()
     expect(screen.queryByRole('button', { name: 'Restart' })).toBeNull()
   })

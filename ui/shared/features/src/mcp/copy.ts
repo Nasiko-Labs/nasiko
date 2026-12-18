@@ -57,6 +57,7 @@ export const copy = {
     shared: 'Shared with you',
     external: 'External',
     toolkits: 'Toolkits',
+    managed: 'All servers',
   } satisfies Record<View, string>,
   allViews: 'All sources',
   viewLabel: 'Source',
@@ -67,6 +68,11 @@ export const copy = {
   tabsLabel: 'Connection',
   tools: (n: number) => `${n} ${n === 1 ? 'tool' : 'tools'}`,
   yours: 'Yours',
+  managedLabel: 'Servers you manage',
+  colServer: 'Server',
+  colOwner: 'Owner',
+  colStatus: 'Status',
+  colTools: 'Tools',
   sharedBy: (owner: string | null) => `Shared by ${owner || 'someone'}`,
   official: 'Official',
   external: 'External',
@@ -140,6 +146,10 @@ export const copy = {
     toolkits: {
       title: 'No toolkits yet',
       desc: 'Platform-registered app toolkits (Gmail, Notion, …) show up here once an admin adds them.',
+    },
+    managed: {
+      title: 'No servers to manage',
+      desc: "Servers your members register or upload show up here. The platform's own servers are a superuser's to manage.",
     },
   },
   nothingConnected: 'Nothing connected yet',
@@ -412,6 +422,7 @@ export const copy = {
 
   // Settings tab
   settingsTitle: 'Server settings',
+  urlOwnerOnly: "Only the server's owner can change its URL.",
   active: 'Active',
   activeHint: 'An inactive server offers no tools to any agent.',
   saveChanges: 'Save changes',

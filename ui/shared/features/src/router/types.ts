@@ -99,8 +99,10 @@ export interface CustomProvider {
   last_pricing_success_at?: string | null
   last_pricing_success_models?: number | null
   created_at: string
-  /** Who registered it (they and superusers may change it); absent on servers where only superusers could. */
+  /** Who registered it; absent on servers where only superusers could change one. */
   created_by?: string
+  /** May rename, sync and delete it (its creator, a superuser, or a workspace admin on a member's). Absent on an older server. */
+  can_manage?: boolean
 }
 
 export interface CreateCustomProviderBody {

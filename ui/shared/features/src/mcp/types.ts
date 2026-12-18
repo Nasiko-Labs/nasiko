@@ -67,12 +67,27 @@ export const connectorListSchema = z.looseObject({
 })
 export type ConnectorList = z.infer<typeof connectorListSchema>
 
+/** `GET /api/mcp/connectors?scope=managed` (Track C): every custom server the caller manages, with its owner. 403 without `manages_all_resources`. */
+export const managedConnectorsSchema = z.looseObject({
+  connectors: z.array(
+    connectorSchema.extend({
+      owner_name: nullableString,
+      can_manage: z.boolean().optional(),
+    }),
+  ),
+})
+export type ManagedConnectors = z.infer<typeof managedConnectorsSchema>
+
 const toolSchema = z.looseObject({ name: z.string(), description: nullableString })
 
 /** `GET /api/mcp/connectors/{id}` (`get_connector_view`): 404 when the caller can't reach it. */
 export const connectorDetailSchema = connectorSchema.extend({
   tools: z.array(toolSchema),
   is_public: z.boolean(),
+  /** May edit, share, delete and read logs (owner, superuser, or a workspace admin on a member's server). Absent on an older server. */
+  can_manage: z.boolean().optional(),
+  /** May change the server's URL (owner or superuser). Absent on an older server: whoever manages it. */
+  can_change_url: z.boolean().optional(),
   has_credential: z.boolean().optional(),
   upload_info: z
     .looseObject({
@@ -151,6 +166,8 @@ export const agentConnectorsSchema = z.looseObject({
       description: nullableString,
       logo_url: nullableString,
       enabled: z.boolean(),
+      /** May read its build logs. Absent on an older server. */
+      can_manage: z.boolean().optional(),
     }),
   ),
 })
