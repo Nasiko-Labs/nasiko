@@ -150,7 +150,7 @@ export interface PersonalSettingsLink {
   to: string
   /**
    * Its nav group: Yours (after Secrets) when absent. Another group puts it after that group's sections, and shows
-   * the group to a member for it (MT: the Free plan's admin-only Registry and MCP toolkits, which say so).
+   * the group to a member for it (a layer's own admin-only Registry and MCP toolkits pages, which say so).
    * Account puts it in Account settings instead (the account menu's), after Password: the layer's route is then
    * under `/account/` and renders `SettingsLayout account` (EE: Devices).
    */

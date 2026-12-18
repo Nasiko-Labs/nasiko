@@ -4,10 +4,9 @@
  * rail does: the same nav in a full-height column beside the rail from 1024 px, a sheet opened from above the page
  * below that. The page scrolls in its own column (the shell fills the viewport on /settings, as on /chat). The rows
  * are grouped by job (`SettingsGroup`, in `GROUPS` order), each group listed once it has a row the caller may open:
- * - Workspace: General, (EE: License). AI behavior: (EE: Orchestrator, Organization policy, Content guardrails, Memory
- *   recall). Runtime: Flow limits, Optimization tiers (`/settings/optimization-tiers`). Integrations: Registry, MCP
- *   toolkits, (EE: Budget alerts). Security: (EE: Single sign-on). Yours: Secrets (`/settings/secrets`), then a
- *   layer's personal pages (EE: Memory). `/settings?section=` for the sections of the one form.
+ * - Workspace: General. Runtime: Flow limits, Optimization tiers (`/settings/optimization-tiers`). Integrations:
+ *   Registry, MCP toolkits. Yours: Secrets (`/settings/secrets`). AI behavior and Security hold a layer's sections
+ *   only. `/settings?section=` for the sections of the one form.
  * A layer's sections come from the `settingsSections` slot, placed after the row they name (else at their group's
  * end); a layer's `personalSettingsLinks` (its own routes) close their group, each listed once its own `available`
  * check, when it has one, answers true. Each section is listed to whoever its API lets in (`CORE_REQUIRES`, a layer
