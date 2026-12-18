@@ -191,7 +191,9 @@ export function ServerValues({
             <dt className="min-w-0 text-sm font-medium">
               {v.label}
               {v.hint ? (
-                <span className="mt-1 block max-w-prose font-normal text-muted-foreground">{v.hint}</span>
+                <span className="mt-1 block max-w-prose font-normal text-muted-foreground">
+                  {v.hint}
+                </span>
               ) : null}
             </dt>
             <dd className="min-w-0 self-center">
