@@ -23,6 +23,7 @@ use uuid::Uuid;
 use nasiko_mcp_gateway::protocol;
 use nasiko_mcp_gateway::types::codes;
 
+use crate::mcp::user_policy::{self, UserRole};
 use crate::state::AppState;
 
 /// Agent-facing MCP JSON-RPC gateway. Generic `tools/list` / `tools/call`
@@ -73,7 +74,7 @@ pub async fn mcp_gateway(
         )
             .into_response();
     };
-    dispatch(&state, token, &headers, body).await
+    dispatch(&state, token, &headers, body, true).await
 }
 
 /// URL-credential form of [`mcp_gateway`] — `POST /api/mcp/s/{token}`.
@@ -144,14 +145,21 @@ pub async fn mcp_gateway_via_url(
     if token.trim().is_empty() {
         return (StatusCode::UNAUTHORIZED, "empty gateway token").into_response();
     }
-    dispatch(&state, token.trim(), &headers, body).await
+    // URL form: agent credentials only. A user JWT in a URL would leak into logs.
+    dispatch(&state, token.trim(), &headers, body, false).await
 }
 
 /// Shared body of both entry points: everything after the credential has been
 /// located. Keeping this single means the two forms cannot drift into different
 /// authorization behaviour — the URL form is a transport detail, not a weaker
 /// door.
-async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Value) -> Response {
+async fn dispatch(
+    state: &AppState,
+    token: &str,
+    headers: &HeaderMap,
+    body: Value,
+    allow_user: bool,
+) -> Response {
     // `method` must be known before the protocol-version check below, because
     // the check is gated on it: streamable-http clients (openai-agents,
     // pydantic-ai, Claude Code) open a session with a method this gateway
@@ -240,11 +248,12 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
     // A harness session's calls are held to the session's mode (TECH-2026-019 §6). Only a session
     // token names the session, so only its calls carry one.
     let mut session_mode = None;
-    let (agent_id, user_id, verified_flow_id, synthesized_tp): (
+    let (agent_id, user_id, verified_flow_id, synthesized_tp, user_role): (
         Uuid,
         Uuid,
         Option<String>,
         Option<String>,
+        Option<UserRole>,
     ) = match session_identity(state, token, header_traceparent).await {
         SessionResolution::Session {
             agent_id,
@@ -266,10 +275,18 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
                 }
             };
             let synthesized = synth_traceparent(&flow_id);
-            (agent_id, user_id, Some(flow_id), Some(synthesized))
+            (agent_id, user_id, Some(flow_id), Some(synthesized), None)
         }
         SessionResolution::Deny(resp) => return resp,
         SessionResolution::NotSession => {
+            let user = if allow_user {
+                user_caller(state, token).await
+            } else {
+                None
+            };
+            if let Some((uid, role)) = user {
+                (Uuid::nil(), uid, None, None, Some(role))
+            } else {
             let agent_id = match nasiko_mcp_gateway::agent_tokens::authenticate(&state.db, token)
                 .await
             {
@@ -346,7 +363,8 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
                     }
                 },
             };
-            (agent_id, user_id, verified_flow_id, None)
+            (agent_id, user_id, verified_flow_id, None, None)
+            }
         }
     };
 
@@ -392,7 +410,9 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
             otel.kind = "client",
             otel.status_code = tracing::field::Empty,
             gen_ai.operation.name = "execute_tool",
-            gen_ai.agent.id = %agent_id,
+            gen_ai.agent.id = tracing::field::Empty,
+            enduser.id = tracing::field::Empty,
+            mcp.client.name = tracing::field::Empty,
             tool.name = %tool_name,
             gen_ai.tool.call.id = %call_id,
             tool.success = tracing::field::Empty,
@@ -400,6 +420,14 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
             tool.result = tracing::field::Empty,
             error.message = tracing::field::Empty,
         );
+        if user_role.is_none() {
+            span.record("gen_ai.agent.id", agent_id.to_string().as_str());
+        } else {
+            span.record("enduser.id", user_id.to_string().as_str());
+            if let Some(c) = client_name(headers, &body) {
+                span.record("mcp.client.name", c.as_str());
+            }
+        }
         // The arguments are known before the call, so record them now; the
         // read path reads `tool.arguments` as the span's input. Use the real
         // tool's arguments, unwrapping a `nasiko_call_tool` wrapper, to match
@@ -432,15 +460,26 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
         span
     });
 
-    let request = protocol::handle_request(
-        &state.mcp,
-        user_id,
-        agent_id,
-        &body,
-        traceparent,
-        verified_flow_id.as_deref(),
-        session_mode,
-    );
+    if let Some(role) = user_role {
+        tracing::info!(%user_id, ?role, client = ?client_name(headers, &body), %method, "mcp gateway: user call");
+    }
+    let request = async {
+        match user_role {
+            Some(role) => handle_user_request(state, user_id, role, &body).await,
+            None => {
+                protocol::handle_request(
+                    &state.mcp,
+                    user_id,
+                    agent_id,
+                    &body,
+                    traceparent,
+                    verified_flow_id.as_deref(),
+                    session_mode,
+                )
+                .await
+            }
+        }
+    };
     let result = match &tool_span {
         Some(span) => {
             use tracing::Instrument as _;
@@ -543,6 +582,172 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
 // the identity header sent to system backends — never a raw, unverified
 // `traceparent`.
 use crate::mcp::identity::{SessionResolution, bearer_token, flow_user, session_identity};
+
+/// Who is calling the gateway.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatewayCaller {
+    Agent {
+        agent_id: Uuid,
+        user_id: Uuid,
+        flow_id: Option<String>,
+    },
+    User {
+        user_id: Uuid,
+        role: UserRole,
+    },
+}
+
+/// What a bearer looks like before any lookup.
+#[derive(Debug, PartialEq, Eq)]
+enum BearerKind {
+    AgentToken,
+    MaybeUser,
+}
+
+fn classify_bearer(token: &str) -> BearerKind {
+    if token.starts_with("ngt_") {
+        BearerKind::AgentToken
+    } else {
+        BearerKind::MaybeUser
+    }
+}
+
+fn role_for(is_superuser: bool, is_workspace_admin: bool) -> UserRole {
+    if is_superuser {
+        UserRole::Superuser
+    } else if is_workspace_admin {
+        UserRole::WorkspaceAdmin
+    } else {
+        UserRole::Member
+    }
+}
+
+/// Validate `token` as a user JWT (same rules as `validate_bearer`).
+/// `None` = not a user credential; caller falls through to the agent path.
+async fn user_caller(state: &AppState, token: &str) -> Option<(Uuid, UserRole)> {
+    if classify_bearer(token) == BearerKind::AgentToken {
+        return None;
+    }
+    let claims = crate::auth::middleware::validate_session_token(state, token)
+        .await
+        .ok()?;
+    if claims.device_id.is_some() {
+        return None;
+    }
+    let user_id = claims.user_uuid().ok()?;
+    let admin = !claims.is_superuser && crate::auth::rbac::is_workspace_admin(state, &claims).await;
+    Some((user_id, role_for(claims.is_superuser, admin)))
+}
+
+fn client_name(headers: &HeaderMap, body: &Value) -> Option<String> {
+    body.pointer("/params/clientInfo/name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+}
+
+/// JSON-RPC handling for a human caller: no agent, no flow. Tools gated by
+/// `user_policy` (default deny) on top of the user's own connector reach.
+async fn handle_user_request(
+    state: &AppState,
+    user_id: Uuid,
+    role: UserRole,
+    body: &Value,
+) -> Option<Value> {
+    use nasiko_mcp_gateway::permissions::{EffectiveAccess, PermissionContext};
+    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+    let req_id = body.get("id").cloned()?;
+    if !protocol::implements(method) {
+        return Some(protocol::rpc_error(
+            &req_id,
+            codes::METHOD_NOT_FOUND,
+            format!("Method not found: {method}"),
+        ));
+    }
+    if method == "ping" {
+        return Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+    }
+    let fail = |code: i64, msg: String| Some(protocol::rpc_error(&req_id, code, msg));
+    let mcp = &state.mcp;
+    if method == "initialize" {
+        return Some(protocol::handle_initialize(
+            &req_id,
+            body,
+            &mcp.config.gateway_instructions,
+            &[],
+        ));
+    }
+    let accessible = match mcp
+        .authorizer
+        .list_accessible_connectors(&mcp.db, user_id)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return fail(codes::INTERNAL_ERROR, e.to_string()),
+    };
+    let perms = PermissionContext {
+        agent_id: Uuid::nil(),
+        enabled_connectors: accessible.iter().map(|c| c.id).collect(),
+        rules: Vec::new(),
+        hash: String::new(),
+    };
+    let ent = nasiko_mcp_gateway::UserEntitlement::Unrestricted;
+    let access = EffectiveAccess::new(&perms, &ent);
+    let mut resolved = match nasiko_mcp_gateway::session::resolve_session(mcp, user_id).await {
+        Ok(r) => r,
+        Err(e) => return fail(e.json_rpc_code(), e.to_json_rpc().message),
+    };
+    if resolved.servers.iter().any(|s| s.system) {
+        let signed = nasiko_mcp_gateway::identity::SignedIdentity::new(Uuid::nil(), user_id, None)
+            .sign(&mcp.config.identity_signing_key);
+        for s in resolved.servers.iter_mut().filter(|s| s.system) {
+            s.headers.insert(
+                nasiko_mcp_gateway::identity::IDENTITY_HEADER.to_string(),
+                signed.clone(),
+            );
+        }
+    }
+    let tools = match nasiko_mcp_gateway::aggregator::aggregate_tools(
+        mcp,
+        user_id,
+        &resolved.servers,
+        &resolved.connected_toolkits,
+        &resolved.toolkit_to_connector,
+        &access,
+        None,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => return fail(e.json_rpc_code(), e.to_json_rpc().message),
+    };
+    if method == "tools/list" {
+        let tools = user_policy::filter_user_tools(tools, role);
+        return Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": { "tools": tools } }));
+    }
+    // tools/call: the invoked tool (unwrapping `nasiko_call_tool`) must be in
+    // the user's listing and pass the policy.
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    let name = protocol::invoked_tool_name(&params);
+    let Some(spec) = tools
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    else {
+        return fail(codes::TOOL_BLOCKED, "This tool is not available to users".into());
+    };
+    if let Err(msg) = user_policy::authorize_user_tool(spec, role) {
+        return fail(codes::TOOL_BLOCKED, msg);
+    }
+    Some(
+        protocol::handle_tools_call(mcp, user_id, &req_id, &params, &resolved, &access, None, None)
+            .await,
+    )
+}
 
 /// Build a well-formed `traceparent` for a flow id from a session token, so the
 /// rest of the gateway (flow events, tool-approval context) sees the same W3C
@@ -727,6 +932,41 @@ fn record_tool_usage(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn ngt_tokens_are_agent_credentials() {
+        assert_eq!(classify_bearer("ngt_abc"), BearerKind::AgentToken);
+        assert_eq!(classify_bearer("eyJhbGciOi.x.y"), BearerKind::MaybeUser);
+        assert_eq!(classify_bearer("NGT_abc"), BearerKind::MaybeUser);
+        assert_eq!(classify_bearer(""), BearerKind::MaybeUser);
+    }
+
+    #[test]
+    fn role_mapping() {
+        assert_eq!(role_for(true, false), UserRole::Superuser);
+        assert_eq!(role_for(true, true), UserRole::Superuser);
+        assert_eq!(role_for(false, true), UserRole::WorkspaceAdmin);
+        assert_eq!(role_for(false, false), UserRole::Member);
+    }
+
+    #[test]
+    fn client_name_prefers_client_info() {
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::USER_AGENT, "curl".parse().unwrap());
+        let b = json!({"params": {"clientInfo": {"name": "claude-code"}}});
+        assert_eq!(client_name(&h, &b).as_deref(), Some("claude-code"));
+        assert_eq!(client_name(&h, &json!({})).as_deref(), Some("curl"));
+        assert_eq!(client_name(&HeaderMap::new(), &json!({})), None);
+    }
+
+    #[test]
+    fn caller_variants_distinct() {
+        let u = Uuid::nil();
+        assert_ne!(
+            GatewayCaller::User { user_id: u, role: UserRole::Member },
+            GatewayCaller::Agent { agent_id: u, user_id: u, flow_id: None }
+        );
+    }
 
     #[test]
     fn tool_result_unwraps_the_text_envelope_and_parses_inner_json() {
