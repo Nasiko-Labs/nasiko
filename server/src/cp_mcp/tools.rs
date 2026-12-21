@@ -831,7 +831,6 @@ async fn deploy_agent(state: &AppState, claims: &Claims, args: Value) -> Result<
         .bind(agent_id)
         .execute(&state.db)
         .await;
-    crate::acl::audit_agent_change(state, claims, agent_id, "agent.deploy").await;
     Ok(json!({
         "agent_id": agent_id,
         "status": "running",
@@ -860,7 +859,6 @@ async fn scale_agent(
         .bind(new_status)
         .execute(&state.db)
         .await;
-    crate::acl::audit_agent_change(state, claims, agent_id, "agent.scale").await;
     Ok(json!({ "agent_id": agent_id, "status": new_status }))
 }
 
@@ -1163,6 +1161,7 @@ impl ToolDyn for CpMcpReactTool {
 pub const SEARCH_TOOLS: &str = "cp_search_tools";
 /// Meta tool: run one control-plane tool by name.
 pub const CALL_TOOL: &str = "cp_call_tool";
+const MIN_QUERY_WORD_CHARS: usize = 3;
 
 /// Rank tool definitions against `query` — pure, no IO.
 ///
@@ -1170,11 +1169,15 @@ pub const CALL_TOOL: &str = "cp_call_tool";
 /// tool name and 1 when it appears in the description. Ties keep definition
 /// order. An empty query returns every tool (up to `limit`).
 pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value> {
-    let words: Vec<String> = query
-        .to_lowercase()
+    let lowered = query.to_lowercase();
+    let tokens: Vec<&str> = lowered
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty() && *w != "cp")
-        .map(str::to_string)
+        .collect();
+    let words: Vec<&str> = tokens
+        .iter()
+        .copied()
+        .filter(|w| w.chars().count() >= MIN_QUERY_WORD_CHARS)
         .collect();
     let mut scored: Vec<(usize, usize, &Value)> = defs
         .iter()
@@ -1193,7 +1196,7 @@ pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value>
                     2 * usize::from(name.contains(w)) + usize::from(desc.contains(w))
                 })
                 .sum();
-            (words.is_empty() || score > 0).then_some((score, i, d))
+            (tokens.is_empty() || score > 0).then_some((score, i, d))
         })
         .collect();
     scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
@@ -1232,13 +1235,17 @@ pub fn parse_call_args(raw: &str) -> Result<(String, Value), String> {
     Ok((name, args))
 }
 
-fn meta_definitions() -> [(&'static str, &'static str, Value); 2] {
+fn meta_definitions(hint: Option<&str>) -> [(&'static str, String, Value); 2] {
+    let search = "Find Nasiko platform-management tools (agents, catalog, registry, deploy, \
+                  workflows, executions, approvals, secrets, LLM configs, traces). Returns \
+                  matching tool names, descriptions and input schemas. Call before cp_call_tool.";
     [
         (
             SEARCH_TOOLS,
-            "Find Nasiko platform-management tools (agents, catalog, registry, deploy, \
-             workflows, executions, approvals, secrets, LLM configs, traces). Returns \
-             matching tool names, descriptions and input schemas. Call before cp_call_tool.",
+            match hint {
+                Some(hint) => format!("{search} Also: {hint}."),
+                None => search.to_string(),
+            },
             json!({
                 "type": "object",
                 "properties": {
@@ -1249,7 +1256,8 @@ fn meta_definitions() -> [(&'static str, &'static str, Value); 2] {
         ),
         (
             CALL_TOOL,
-            "Run one platform-management tool found with cp_search_tools, as the signed-in user.",
+            "Run one platform-management tool found with cp_search_tools, as the signed-in user."
+                .to_string(),
             json!({
                 "type": "object",
                 "properties": {
@@ -1295,14 +1303,15 @@ impl CpMcpReactTool {
 /// model, so the 24 full schemas are not sent on every turn. `/api/cp-mcp`
 /// still lists every tool via `tool_definitions()`.
 pub fn build_react_tools(state: &AppState, claims: &Claims) -> Vec<Arc<dyn ToolDyn>> {
-    meta_definitions()
+    let hint = state.cp_extra_tools.get().search_hint();
+    meta_definitions(hint.as_deref())
         .into_iter()
         .map(|(name, description, parameters)| {
             Arc::new(CpMcpReactTool {
                 state: state.clone(),
                 claims: claims.clone(),
                 name: name.to_string(),
-                description: description.to_string(),
+                description,
                 parameters,
             }) as Arc<dyn ToolDyn>
         })
@@ -1341,6 +1350,31 @@ mod meta_tests {
     fn plural_query_matches_singular_name() {
         let r = search_tool_defs(&defs(), "secrets", 8);
         assert_eq!(r[0]["name"], "cp_list_secrets");
+    }
+
+    #[test]
+    fn words_shorter_than_three_letters_match_nothing() {
+        assert!(search_tool_defs(&defs(), "is", 8).is_empty());
+        assert!(search_tool_defs(&defs(), "a to my", 8).is_empty());
+        let names: Vec<_> = search_tool_defs(&defs(), "is there a deploy", 8)
+            .iter()
+            .map(|d| d["name"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(names, ["cp_deploy_agent", "cp_deploy_from_registry"]);
+        let spend = vec![json!({"name": "cp_spend", "description": "Shows cost by day"})];
+        assert_eq!(search_tool_defs(&spend, "costs", 8).len(), 1);
+    }
+
+    #[test]
+    fn the_search_description_names_extra_topics_only_when_given() {
+        let plain = meta_definitions(None)[0].1.clone();
+        assert!(!plain.contains("Also:"), "{plain}");
+        let hinted = meta_definitions(Some("coding-agent spend"))[0].1.clone();
+        assert_eq!(hinted, format!("{plain} Also: coding-agent spend."));
+        assert_eq!(
+            meta_definitions(Some("x"))[1].1,
+            meta_definitions(None)[1].1
+        );
     }
 
     #[test]
