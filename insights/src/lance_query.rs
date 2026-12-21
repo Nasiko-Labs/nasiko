@@ -25,9 +25,10 @@ use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
+use arrow_array::types::{Decimal128Type, DecimalType};
 use arrow_array::{
-    Array, BooleanArray, Date32Array, Float32Array, Float64Array, Int16Array, Int32Array,
-    Int64Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
+    Array, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array, Int16Array,
+    Int32Array, Int64Array, LargeStringArray, RecordBatch, StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{DateTime, TimeDelta, Utc};
@@ -43,8 +44,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 use sqlparser::ast::{
-    BinaryOperator, DescribeAlias, Expr, Query, SetExpr, Statement, TableFactor, TableWithJoins,
-    visit_expressions, visit_relations,
+    BinaryOperator, DescribeAlias, Expr, Query, Select, SetExpr, Statement, TableFactor,
+    TableWithJoins, Visit, Visitor, visit_expressions, visit_relations,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -142,6 +143,11 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
     }
 
     let cte_names = collect_cte_names(query);
+    // The hidden raw-provider names are never addressable, not even as a CTE name: a CTE named
+    // like one would be exempt from the relation check below and read the unscoped raw table.
+    if let Some(reserved) = cte_names.iter().find(|n| n.starts_with(RAW_PREFIX)) {
+        return Err(reserved_name(reserved));
+    }
     let mut datasets: BTreeMap<&str, &'static LanceDataset> = BTreeMap::new();
     let mut bad_relation: Option<String> = None;
     let _ = visit_relations(statement, |name| {
@@ -247,6 +253,13 @@ fn read_only_query(statement: &Statement) -> Result<(&Query, Option<Explain>), Q
             statement_kind(other)
         ))),
     }
+}
+
+fn reserved_name(name: &str) -> QueryError {
+    QueryError::new(
+        code::UNKNOWN_RELATION,
+        format!("the name {name} is reserved (prefix {RAW_PREFIX}); pick another CTE name"),
+    )
 }
 
 fn not_allowed(message: impl Into<String>) -> QueryError {
@@ -595,21 +608,24 @@ async fn enforce_bounded_scan(
     if !scope.all {
         return Ok(());
     }
-    let filters = Filters::of(&guarded.statement);
-    if ID_COLUMNS.iter().any(|c| filters.points.contains(*c)) {
-        return Ok(());
-    }
     let max_days = i64::from(limits.lance_max_days_without_id_filter);
     let mut too_wide: Vec<&str> = Vec::new();
-    for d in &guarded.datasets {
+    // Every scan of a dataset is judged on its own: a union branch, a CTE or a subquery cannot
+    // borrow a bound from another one.
+    let all_scans: Vec<Scan> = scans(&guarded.statement);
+    for scan in all_scans {
+        if ID_COLUMNS.iter().any(|c| scan.filters.points.contains(*c)) {
+            continue;
+        }
+        let d = scan.dataset;
         let Some(cold_max) = bounds.cold_max(d.bounds_table) else {
             continue;
         };
-        if filters.points.contains(d.time_column) {
+        if scan.filters.points.contains(d.time_column) {
             continue;
         }
-        let lower = latest(filters.lower(d.time_column)).await;
-        let upper = earliest(filters.upper(d.time_column))
+        let lower = latest(scan.filters.lower(d.time_column)).await;
+        let upper = earliest(scan.filters.upper(d.time_column))
             .await
             .map_or(cold_max, |u| u.min(cold_max));
         let within = lower.is_some_and(|l| upper - l <= TimeDelta::days(max_days));
@@ -628,31 +644,176 @@ async fn enforce_bounded_scan(
     )))
 }
 
-/// The conditions every row of a query must meet, by column: the `AND`ed conditions of each
-/// `WHERE` in the statement (the main query, its CTEs, subqueries in `FROM` and set operations).
+/// One occurrence of a Lance dataset in a `FROM`, with the conditions every row it yields must meet.
+struct Scan {
+    dataset: &'static LanceDataset,
+    filters: Filters,
+}
+
+/// Every dataset scan in the statement. The filters of a scan are the `AND`ed conditions of its own
+/// `SELECT`'s `WHERE`, plus those of the `SELECT`s enclosing it as a `FROM` subquery. A CTE body, a
+/// set-operation branch or a subquery inside an expression inherits nothing from its siblings.
+fn scans(statement: &Statement) -> Vec<Scan> {
+    let query: &Query = match statement {
+        Statement::Query(q) => q,
+        Statement::Explain { statement, .. } => match statement.as_ref() {
+            Statement::Query(q) => q,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    let mut inherited: BTreeMap<*const Query, Vec<Expr>> = BTreeMap::new();
+    inherit_in_query(query, &[], &mut inherited);
+
+    struct Collector {
+        inherited: BTreeMap<*const Query, Vec<Expr>>,
+        out: Vec<Scan>,
+    }
+    impl Visitor for Collector {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            let ctx: Vec<Expr> = self
+                .inherited
+                .get(&(q as *const Query))
+                .cloned()
+                .unwrap_or_default();
+            let mut selects: Vec<&Select> = Vec::new();
+            select_leaves(&q.body, &mut selects);
+            for select in selects {
+                let mut conds: Vec<Expr> = ctx.clone();
+                if let Some(w) = &select.selection {
+                    conds.push(w.clone());
+                }
+                for from in &select.from {
+                    scan_from(from, &conds, &mut self.out);
+                }
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    // Lifetimes: the visitor only reads `statement`, which outlives the returned scans.
+    let mut collector = Collector {
+        inherited,
+        out: Vec::new(),
+    };
+    let _ = statement.visit(&mut collector);
+    collector.out
+}
+
+fn select_leaves<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) {
+    match body {
+        SetExpr::Select(s) => out.push(s),
+        SetExpr::SetOperation { left, right, .. } => {
+            select_leaves(left, out);
+            select_leaves(right, out);
+        }
+        _ => {}
+    }
+}
+
+fn scan_from(from: &TableWithJoins, conds: &[Expr], out: &mut Vec<Scan>) {
+    scan_table(&from.relation, conds, out);
+    for join in &from.joins {
+        scan_table(&join.relation, conds, out);
+    }
+}
+
+fn scan_table(table: &TableFactor, conds: &[Expr], out: &mut Vec<Scan>) {
+    match table {
+        TableFactor::Table { name, .. } => {
+            let parts: Vec<String> = name
+                .0
+                .iter()
+                .filter_map(|p| p.as_ident().map(|i| i.value.to_ascii_lowercase()))
+                .collect();
+            // A CTE reference has no dataset of that name worth scanning here: its body is scanned
+            // where it is defined. (A CTE shadowing a dataset name is judged as the dataset: stricter.)
+            if let [one] = parts.as_slice()
+                && let Some(d) = dataset(one)
+            {
+                out.push(Scan {
+                    dataset: d,
+                    filters: Filters::from_conds(conds),
+                });
+            }
+        }
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => scan_from(table_with_joins, conds, out),
+        _ => {}
+    }
+}
+
+/// Record, for each `FROM`-subquery under `query`, the conditions of the `SELECT`s that enclose it.
+fn inherit_in_query(query: &Query, ctx: &[Expr], map: &mut BTreeMap<*const Query, Vec<Expr>>) {
+    if let Some(with) = &query.with {
+        for cte in &with.cte_tables {
+            map.insert(&*cte.query as *const Query, ctx.to_vec());
+            inherit_in_query(&cte.query, ctx, map);
+        }
+    }
+    inherit_in_set(&query.body, ctx, map);
+}
+
+fn inherit_in_set(body: &SetExpr, ctx: &[Expr], map: &mut BTreeMap<*const Query, Vec<Expr>>) {
+    match body {
+        SetExpr::Select(select) => {
+            let mut conds: Vec<Expr> = ctx.to_vec();
+            if let Some(w) = &select.selection {
+                conds.push(w.clone());
+            }
+            for from in &select.from {
+                inherit_in_from(from, &conds, map);
+            }
+        }
+        SetExpr::Query(q) => {
+            map.insert(&**q as *const Query, ctx.to_vec());
+            inherit_in_query(q, ctx, map);
+        }
+        SetExpr::SetOperation { left, right, .. } => {
+            inherit_in_set(left, ctx, map);
+            inherit_in_set(right, ctx, map);
+        }
+        _ => {}
+    }
+}
+
+fn inherit_in_from(
+    from: &TableWithJoins,
+    conds: &[Expr],
+    map: &mut BTreeMap<*const Query, Vec<Expr>>,
+) {
+    let mut tables: Vec<&TableFactor> = vec![&from.relation];
+    tables.extend(from.joins.iter().map(|j| &j.relation));
+    for t in tables {
+        match t {
+            TableFactor::Derived { subquery, .. } => {
+                map.insert(&**subquery as *const Query, conds.to_vec());
+                inherit_in_query(subquery, conds, map);
+            }
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => inherit_in_from(table_with_joins, conds, map),
+            _ => {}
+        }
+    }
+}
+
+/// The conditions every row of one dataset scan must meet, by column (see [`scans`]).
 #[derive(Default)]
-struct Filters<'a> {
+struct Filters {
     /// Columns under an `=` or `IN`.
     points: BTreeSet<String>,
     /// `(column, lower bound)`: `column > x`, `column >= x`, `x < column`, `BETWEEN x AND …`.
-    lowers: Vec<(String, &'a Expr)>,
+    lowers: Vec<(String, Expr)>,
     /// `(column, upper bound)`, the same the other way round.
-    uppers: Vec<(String, &'a Expr)>,
+    uppers: Vec<(String, Expr)>,
 }
 
-impl<'a> Filters<'a> {
-    fn of(statement: &'a Statement) -> Self {
+impl Filters {
+    /// The facts in the `AND`ed conditions of each given `WHERE` expression.
+    fn from_conds(wheres: &[Expr]) -> Self {
         let mut filters = Self::default();
-        let query = match statement {
-            Statement::Query(q) => q.as_ref(),
-            Statement::Explain { statement, .. } => match statement.as_ref() {
-                Statement::Query(q) => q.as_ref(),
-                _ => return filters,
-            },
-            _ => return filters,
-        };
-        let mut wheres = Vec::new();
-        wheres_of_query(query, &mut wheres);
         for w in wheres {
             let mut conds = Vec::new();
             conjuncts(w, &mut conds);
@@ -663,12 +824,12 @@ impl<'a> Filters<'a> {
         filters
     }
 
-    fn note(&mut self, cond: &'a Expr) {
+    fn note(&mut self, cond: &Expr) {
         match cond {
             Expr::BinaryOp { left, op, right } => {
                 let (col, bound, op) = match (column_of(left), column_of(right)) {
-                    (Some(c), None) => (c, right.as_ref(), op.clone()),
-                    (None, Some(c)) => (c, left.as_ref(), flip(op)),
+                    (Some(c), None) => (c, right.as_ref().clone(), op.clone()),
+                    (None, Some(c)) => (c, left.as_ref().clone(), flip(op)),
                     _ => return,
                 };
                 match op {
@@ -687,8 +848,8 @@ impl<'a> Filters<'a> {
                 high,
             } => {
                 if let Some(col) = column_of(expr) {
-                    self.lowers.push((col.clone(), low));
-                    self.uppers.push((col, high));
+                    self.lowers.push((col.clone(), (**low).clone()));
+                    self.uppers.push((col, (**high).clone()));
                 }
             }
             Expr::InList {
@@ -704,19 +865,19 @@ impl<'a> Filters<'a> {
         }
     }
 
-    fn lower(&self, col: &str) -> Vec<&'a Expr> {
+    fn lower(&self, col: &str) -> Vec<&Expr> {
         self.lowers
             .iter()
             .filter(|(c, _)| c == col)
-            .map(|(_, e)| *e)
+            .map(|(_, e)| e)
             .collect()
     }
 
-    fn upper(&self, col: &str) -> Vec<&'a Expr> {
+    fn upper(&self, col: &str) -> Vec<&Expr> {
         self.uppers
             .iter()
             .filter(|(c, _)| c == col)
-            .map(|(_, e)| *e)
+            .map(|(_, e)| e)
             .collect()
     }
 }
@@ -745,50 +906,6 @@ fn conjuncts<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
         }
         Expr::Nested(inner) => conjuncts(inner, out),
         other => out.push(other),
-    }
-}
-
-/// Every `WHERE` in a query: its body, set operations, CTEs and subqueries in `FROM`.
-fn wheres_of_query<'a>(query: &'a Query, out: &mut Vec<&'a Expr>) {
-    if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
-            wheres_of_query(&cte.query, out);
-        }
-    }
-    wheres_of_set(&query.body, out);
-}
-
-fn wheres_of_set<'a>(body: &'a SetExpr, out: &mut Vec<&'a Expr>) {
-    match body {
-        SetExpr::Select(select) => {
-            out.extend(select.selection.as_ref());
-            for from in &select.from {
-                wheres_of_from(from, out);
-            }
-        }
-        SetExpr::Query(query) => wheres_of_query(query, out),
-        SetExpr::SetOperation { left, right, .. } => {
-            wheres_of_set(left, out);
-            wheres_of_set(right, out);
-        }
-        _ => {}
-    }
-}
-
-fn wheres_of_from<'a>(from: &'a TableWithJoins, out: &mut Vec<&'a Expr>) {
-    wheres_of_table(&from.relation, out);
-    for join in &from.joins {
-        wheres_of_table(&join.relation, out);
-    }
-}
-
-fn wheres_of_table<'a>(table: &'a TableFactor, out: &mut Vec<&'a Expr>) {
-    match table {
-        TableFactor::Derived { subquery, .. } => wheres_of_query(subquery, out),
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => wheres_of_from(table_with_joins, out),
-        _ => {}
     }
 }
 
@@ -1063,6 +1180,18 @@ fn cell(col: &dyn Array, row: usize) -> Value {
         DataType::Float64 => down::<Float64Array>(col)
             .and_then(|a| Number::from_f64(a.value(row)))
             .map_or(Value::Null, Value::Number),
+        // `token_usage.cost_usd` is Decimal128(18, 8). Emitted as a JSON number: an f64 holds its
+        // ~15 significant digits exactly enough for a chart; a value f64 cannot hold goes out as
+        // the exact decimal string.
+        DataType::Decimal128(precision, scale) => {
+            down::<Decimal128Array>(col).map_or(Value::Null, |a| {
+                let text: String = Decimal128Type::format_decimal(a.value(row), *precision, *scale);
+                text.parse::<f64>()
+                    .ok()
+                    .and_then(Number::from_f64)
+                    .map_or(Value::String(text), Value::Number)
+            })
+        }
         DataType::Utf8 => down::<StringArray>(col)
             .map_or(Value::Null, |a| Value::String(a.value(row).to_string())),
         DataType::LargeUtf8 => down::<LargeStringArray>(col)
@@ -1337,6 +1466,66 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[test]
+    fn rejects_a_cte_named_like_a_hidden_raw_relation() {
+        for sql in [
+            "WITH __ins_raw_trace_usage AS (SELECT 1 AS x) SELECT * FROM __ins_raw_trace_usage",
+            "SELECT * FROM (WITH __INS_RAW_trace_usage AS (SELECT 1 AS x) \
+               SELECT * FROM __INS_RAW_trace_usage) t, trace_usage WHERE started_at < now()",
+            "WITH a AS (WITH __ins_raw_flows AS (SELECT 1) SELECT 1) \
+               SELECT * FROM trace_usage WHERE started_at < now()",
+        ] {
+            let e = err(sql);
+            assert_eq!(e.code, code::UNKNOWN_RELATION, "{sql}: {e:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn every_scan_branch_needs_its_own_bound() {
+        let refused = [
+            // the second branch is unbounded; the first one's bound must not cover it
+            "SELECT user_id FROM trace_usage WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00' \
+             UNION ALL SELECT user_id FROM trace_usage WHERE started_at < now()",
+            "WITH a AS (SELECT user_id FROM trace_usage WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00'), \
+                  b AS (SELECT user_id FROM trace_usage WHERE started_at < now()) \
+             SELECT * FROM a UNION ALL SELECT * FROM b",
+            // an id filter in one branch does not cover another
+            "SELECT 1 FROM trace_usage WHERE started_at < now() AND agent_id = 'a' \
+             UNION ALL SELECT 1 FROM trace_usage WHERE started_at < now()",
+            // a subquery inside an expression
+            "SELECT 1 FROM flows WHERE created_at >= TIMESTAMP '2026-06-15 00:00:00' \
+               AND session_id IN (SELECT session_id FROM trace_usage WHERE started_at < now())",
+        ];
+        for sql in refused {
+            let e = bounded(sql, &Scope::superuser()).await.expect_err(sql);
+            assert_eq!(e.code, code::NARROW_QUERY, "{sql}: {e:?}");
+        }
+        let allowed = [
+            "SELECT 1 FROM trace_usage WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00' \
+             UNION ALL SELECT 1 FROM trace_usage WHERE started_at >= TIMESTAMP '2026-06-20 00:00:00'",
+            // an enclosing SELECT's bound covers its FROM subquery
+            "SELECT count(*) FROM (SELECT * FROM trace_usage) t \
+             WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00'",
+        ];
+        for sql in allowed {
+            bounded(sql, &Scope::superuser())
+                .await
+                .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+    }
+
+    #[test]
+    fn decimal128_decodes_with_its_scale() {
+        let arr = Decimal128Array::from(vec![Some(123_456_789_i128), None])
+            .with_precision_and_scale(18, 8)
+            .unwrap();
+        assert_eq!(
+            cell(&arr, 0),
+            Value::Number(Number::from_f64(1.23456789).unwrap())
+        );
+        assert_eq!(cell(&arr, 1), Value::Null);
     }
 
     #[test]

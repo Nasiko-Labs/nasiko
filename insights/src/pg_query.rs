@@ -15,7 +15,9 @@
 //! an identity to a [`Scope`] is the adapter's job. This module only applies the `Scope` it is
 //! given, and refuses a `user_id` filter that names someone outside it ([`crate::scope`]).
 
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use tokio::sync::{Semaphore, SemaphorePermit};
 
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -24,7 +26,8 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sqlparser::ast::{
-    Expr, ObjectName, Query, SetExpr, Statement, TableFactor, visit_expressions, visit_relations,
+    Expr, ObjectName, Query, SetExpr, Statement, TableFactor, Visit, Visitor, visit_expressions,
+    visit_relations,
 };
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser;
@@ -161,6 +164,9 @@ struct Guarded {
     views: Vec<String>,
     /// The users its `user_id` filters name, for `run` to check against the scope.
     named_users: Vec<Uuid>,
+    /// The parsed statement serialized back to SQL: no trailing `;` or comment, so it can be
+    /// wrapped in a subquery. This, not the caller's text, is what runs.
+    sql: String,
 }
 
 /// Parse and check the SQL. On success, the `insights.*` views it reads.
@@ -182,6 +188,12 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
     };
     if top_select_into(query) {
         return Err(QueryError::rejected("SELECT INTO is not allowed"));
+    }
+
+    if let Some(kind) = function_table_factor(statement) {
+        return Err(QueryError::rejected(format!(
+            "{kind} in FROM is not allowed; select from insights.* views only"
+        )));
     }
 
     let cte_names = collect_cte_names(query);
@@ -226,7 +238,39 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
     Ok(Guarded {
         views: views.into_iter().collect(),
         named_users: scope::named_user_ids(statement),
+        sql: query.to_string(),
     })
+}
+
+/// A table factor that calls a function (`FROM set_config(..)`, `generate_series`, `UNNEST`, …),
+/// found anywhere in the statement. Only plain named tables, subqueries and joins are allowed, so
+/// a CTE named like a function cannot smuggle a call past the function allow-list.
+fn function_table_factor(statement: &Statement) -> Option<String> {
+    struct Finder(Option<String>);
+    impl Visitor for Finder {
+        type Break = ();
+        fn pre_visit_table_factor(&mut self, factor: &TableFactor) -> ControlFlow<()> {
+            let bad: Option<String> = match factor {
+                TableFactor::Table {
+                    name,
+                    args: Some(_),
+                    ..
+                } => Some(format!("function call {name}(..)")),
+                TableFactor::Table { .. }
+                | TableFactor::Derived { .. }
+                | TableFactor::NestedJoin { .. } => None,
+                _ => Some("table function".to_string()),
+            };
+            if bad.is_some() {
+                self.0 = bad;
+                return ControlFlow::Break(());
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut finder = Finder(None);
+    let _ = statement.visit(&mut finder);
+    finder.0
 }
 
 enum Relation {
@@ -334,6 +378,24 @@ pub(crate) fn statement_kind(statement: &Statement) -> String {
         .to_string()
 }
 
+/// Calls allowed in flight at once ([`LIMITS`]`.pg_concurrent_calls`), across guard and execution.
+static SLOTS: Semaphore = Semaphore::const_new(LIMITS.pg_concurrent_calls as usize);
+/// How long a call waits for a slot before it is refused as busy.
+const SLOT_WAIT: Duration = Duration::from_secs(5);
+
+async fn acquire_slot() -> Result<SemaphorePermit<'static>, QueryError> {
+    match tokio::time::timeout(SLOT_WAIT, SLOTS.acquire()).await {
+        Ok(Ok(permit)) => Ok(permit),
+        _ => Err(QueryError::new(
+            "rate_limited",
+            format!(
+                "{} insights_pg_query calls are already running; retry shortly",
+                LIMITS.pg_concurrent_calls
+            ),
+        )),
+    }
+}
+
 /// Guard, then execute under the read-only role with the caller's scope. On `validate`, `EXPLAIN`
 /// only. Every failure is a [`QueryError`] the agent can read and fix.
 pub async fn run(
@@ -341,9 +403,10 @@ pub async fn run(
     input: &PgQueryInput,
     scope: &Scope,
 ) -> Result<QueryResult, QueryError> {
+    let started = Instant::now();
+    let _permit = acquire_slot().await?;
     let guarded = guarded(&input.sql)?;
     scope.refuse_outside(&guarded.named_users)?;
-    let started = Instant::now();
     let mut tx = pool.begin().await.map_err(internal)?;
 
     // Read-only transaction, bounded, then drop to the role that can read only insights.* .
@@ -358,7 +421,7 @@ pub async fn run(
     exec(&mut tx, &format!("SET LOCAL ROLE {READONLY_ROLE}")).await?;
 
     if input.validate {
-        let plan = explain(&mut tx, &input.sql).await?;
+        let plan = explain(&mut tx, &guarded.sql).await?;
         drop(tx);
         return Ok(QueryResult {
             rows: Vec::new(),
@@ -374,7 +437,7 @@ pub async fn run(
     let cap = LIMITS.max_rows;
     let wrapped = format!(
         "SELECT * FROM ( {} ) AS insights_q LIMIT {}",
-        input.sql,
+        guarded.sql,
         cap + 1
     );
     let mut rows = sqlx::query(&wrapped)
@@ -455,6 +518,7 @@ async fn explain(tx: &mut sqlx::PgConnection, sql: &str) -> Result<Plan, QueryEr
     let guarded = Guarded {
         views: Vec::new(),
         named_users: Vec::new(),
+        sql: String::new(),
     };
     let row = sqlx::query(&format!("EXPLAIN (FORMAT JSON) {sql}"))
         .fetch_one(&mut *tx)
@@ -802,6 +866,30 @@ mod tests {
     #[test]
     fn a_syntax_error_passes_the_postgres_sqlstate() {
         assert_eq!(err("SELECT 1 FROM insights.flows WHERE").code, "42601");
+    }
+
+    #[test]
+    fn rejects_a_function_table_factor_even_when_a_cte_shares_its_name() {
+        let e = err("WITH set_config AS (SELECT 1 AS x) \
+             SELECT * FROM set_config('insights.scope_all', '1', true)");
+        assert!(e.message.contains("not allowed"), "{}", e.message);
+        assert!(guard("SELECT * FROM generate_series(1, 3)").is_err());
+        assert!(guard("SELECT * FROM insights.flows, LATERAL set_config('a','b',true)").is_err());
+    }
+
+    #[test]
+    fn a_cte_reference_without_args_is_still_fine() {
+        guard("WITH t AS (SELECT 1 AS x) SELECT * FROM t").unwrap();
+    }
+
+    #[test]
+    fn guarded_sql_drops_trailing_semicolon_and_comment() {
+        for raw in ["SELECT 1;", "SELECT 1 -- trailing", "SELECT 1; -- c"] {
+            let g = guarded(raw).unwrap();
+            assert_eq!(g.sql, "SELECT 1", "{raw}");
+            let wrapped = format!("SELECT * FROM ( {} ) AS insights_q LIMIT 1", g.sql);
+            assert!(Parser::parse_sql(&PostgreSqlDialect {}, &wrapped).is_ok());
+        }
     }
 
     #[test]

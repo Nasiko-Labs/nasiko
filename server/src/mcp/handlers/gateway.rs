@@ -66,14 +66,35 @@ pub async fn mcp_gateway(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    // Rule 1: authenticate the agent by its deploy-time gateway credential.
-    let Some(token) = bearer_token(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing Authorization: Bearer <MCP_GATEWAY_TOKEN>",
-        )
-            .into_response();
+    // Rule 1: authenticate the agent by its deploy-time gateway credential, or the user by their
+    // bearer JWT. A browser has neither in script reach (its session is the HttpOnly
+    // `access_token` cookie), so with no `Authorization` header at all the cookie is read as a
+    // user session, behind the same cross-origin write check as the REST API.
+    let token: String = match bearer_token(&headers) {
+        Some(t) => t.to_string(),
+        None => {
+            let Some(cookie) = cookie_session_token(&headers) else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "missing Authorization: Bearer <MCP_GATEWAY_TOKEN>",
+                )
+                    .into_response();
+            };
+            if crate::auth::middleware::is_cross_origin_cookie_write(
+                &state,
+                &axum::http::Method::POST,
+                &headers,
+            ) {
+                return crate::auth::middleware::cross_origin_refused();
+            }
+            // A cookie is only ever a user session: never an agent or session-harness token.
+            if user_caller(&state, &cookie).await.is_none() {
+                return (StatusCode::UNAUTHORIZED, "invalid or expired session").into_response();
+            }
+            cookie
+        }
     };
+    let token: &str = &token;
     dispatch(&state, token, &headers, body, true).await
 }
 
@@ -620,6 +641,15 @@ fn user_path_allowed(allow_user: bool, token: &str) -> bool {
     allow_user && classify_bearer(token) == BearerKind::MaybeUser
 }
 
+/// The `access_token` session cookie, only when the request has no `Authorization` header at all
+/// (an unusable `Authorization` value is a failed bearer, never a reason to fall back to a cookie).
+fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return None;
+    }
+    crate::auth::middleware::extract_token(headers)
+}
+
 /// A device-bound JWT is not a user credential for the gateway.
 fn claims_usable_as_user(device_id: Option<Uuid>) -> bool {
     device_id.is_none()
@@ -940,6 +970,28 @@ fn record_tool_usage(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cookie_session_is_read_only_without_an_authorization_header() {
+        let mut h = HeaderMap::new();
+        assert_eq!(cookie_session_token(&h), None);
+        h.insert(
+            axum::http::header::COOKIE,
+            "a=b; access_token=jwt.1.2".parse().unwrap(),
+        );
+        assert_eq!(cookie_session_token(&h).as_deref(), Some("jwt.1.2"));
+        // any Authorization header (even a non-Bearer one) wins: the cookie is never a fallback
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Basic xyz".parse().unwrap(),
+        );
+        assert_eq!(cookie_session_token(&h), None);
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer ngt_1".parse().unwrap(),
+        );
+        assert_eq!(cookie_session_token(&h), None);
+    }
 
     #[test]
     fn ngt_tokens_are_agent_credentials() {
