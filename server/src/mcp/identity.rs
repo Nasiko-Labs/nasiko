@@ -163,17 +163,9 @@ pub async fn session_identity(
         }
     };
 
-    let agent_id = match Uuid::parse_str(&claims.agent_id) {
-        Ok(id) => id,
-        Err(_) => {
-            return SessionResolution::Deny(deny("session token agent_id is not a UUID".into()));
-        }
-    };
-    let user_id = match Uuid::parse_str(&claims.user_id) {
-        Ok(id) => id,
-        Err(_) => {
-            return SessionResolution::Deny(deny("session token user_id is not a UUID".into()));
-        }
+    let (agent_id, user_id) = match parse_session_ids(&claims.agent_id, &claims.user_id) {
+        Ok(ids) => ids,
+        Err(msg) => return SessionResolution::Deny(deny(msg.into())),
     };
 
     match is_session_token_revoked(&state.db, &claims.jti).await {
@@ -203,6 +195,20 @@ pub async fn session_identity(
     }
 }
 
+/// Agent and user ids of a session token. A nil id is rejected (defence in depth): nil is the
+/// gateway's marker for a user-direct call and must never come from a token.
+fn parse_session_ids(agent_id: &str, user_id: &str) -> Result<(Uuid, Uuid), &'static str> {
+    let agent = Uuid::parse_str(agent_id).map_err(|_| "session token agent_id is not a UUID")?;
+    let user = Uuid::parse_str(user_id).map_err(|_| "session token user_id is not a UUID")?;
+    if agent.is_nil() {
+        return Err("session token agent_id is nil");
+    }
+    if user.is_nil() {
+        return Err("session token user_id is nil");
+    }
+    Ok((agent, user))
+}
+
 /// True if this `jti` has been revoked.
 async fn is_session_token_revoked(db: &sqlx::PgPool, jti: &str) -> sqlx::Result<bool> {
     let found: Option<i32> =
@@ -211,4 +217,21 @@ async fn is_session_token_revoked(db: &sqlx::PgPool, jti: &str) -> sqlx::Result<
             .fetch_optional(db)
             .await?;
     Ok(found.is_some())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn session_ids_reject_nil_and_garbage() {
+        let a = Uuid::new_v4().to_string();
+        let u = Uuid::new_v4().to_string();
+        let nil = Uuid::nil().to_string();
+        assert!(parse_session_ids(&a, &u).is_ok());
+        assert!(parse_session_ids(&nil, &u).is_err());
+        assert!(parse_session_ids(&a, &nil).is_err());
+        assert!(parse_session_ids("x", &u).is_err());
+        assert!(parse_session_ids(&a, "x").is_err());
+    }
 }

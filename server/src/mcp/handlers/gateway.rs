@@ -279,7 +279,7 @@ async fn dispatch(
         }
         SessionResolution::Deny(resp) => return resp,
         SessionResolution::NotSession => {
-            let user = if allow_user {
+            let user = if user_path_allowed(allow_user, token) {
                 user_caller(state, token).await
             } else {
                 None
@@ -615,6 +615,16 @@ fn role_for(is_superuser: bool, is_workspace_admin: bool) -> UserRole {
     }
 }
 
+/// The user-JWT path is only for `/api/mcp` (not the `/s/{token}` route) and never for `ngt_` tokens.
+fn user_path_allowed(allow_user: bool, token: &str) -> bool {
+    allow_user && classify_bearer(token) == BearerKind::MaybeUser
+}
+
+/// A device-bound JWT is not a user credential for the gateway.
+fn claims_usable_as_user(device_id: Option<Uuid>) -> bool {
+    device_id.is_none()
+}
+
 /// Validate `token` as a user JWT (same rules as `validate_bearer`).
 /// `None` = not a user credential; caller falls through to the agent path.
 async fn user_caller(state: &AppState, token: &str) -> Option<(Uuid, UserRole)> {
@@ -624,7 +634,7 @@ async fn user_caller(state: &AppState, token: &str) -> Option<(Uuid, UserRole)> 
     let claims = crate::auth::middleware::validate_session_token(state, token)
         .await
         .ok()?;
-    if claims.device_id.is_some() {
+    if !claims_usable_as_user(claims.device_id) {
         return None;
     }
     let user_id = claims.user_uuid().ok()?;
@@ -937,6 +947,20 @@ mod tests {
         assert_eq!(classify_bearer("eyJhbGciOi.x.y"), BearerKind::MaybeUser);
         assert_eq!(classify_bearer("NGT_abc"), BearerKind::MaybeUser);
         assert_eq!(classify_bearer(""), BearerKind::MaybeUser);
+    }
+
+    #[test]
+    fn device_bound_jwt_is_not_a_user_caller() {
+        assert!(!claims_usable_as_user(Some(Uuid::new_v4())));
+        assert!(claims_usable_as_user(None));
+    }
+
+    #[test]
+    fn token_path_never_takes_the_user_jwt_path() {
+        assert!(!user_path_allowed(false, "eyJhbGciOi.x.y"));
+        assert!(!user_path_allowed(false, "ngt_abc"));
+        assert!(!user_path_allowed(true, "ngt_abc"));
+        assert!(user_path_allowed(true, "eyJhbGciOi.x.y"));
     }
 
     #[test]
