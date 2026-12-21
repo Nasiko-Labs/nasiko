@@ -1,5 +1,6 @@
 import type { BrowserOptions, Breadcrumb, ErrorEvent } from '@sentry/react'
 import { ApiError, isAbortError, isTimeoutError } from '@nasiko/data-access/client'
+import { isBrowserNoise } from './noise'
 
 /**
  * What a report may say, applied in the browser before anything is sent. The server's tunnel can't read a compressed
@@ -96,11 +97,12 @@ function scrubRequest(event: ErrorEvent): ErrorEvent {
   }
 }
 
-/** `beforeSend`: drop expected failures, scrub the rest. */
+/** `beforeSend`: drop the browser's noise (noise.ts) and expected failures, scrub the rest. */
 export function scrubEvent(
   event: ErrorEvent,
   hint: { originalException?: unknown },
 ): ErrorEvent | null {
+  if (isBrowserNoise(event)) return null
   if (isExpectedFailure(hint.originalException)) return null
   return scrubRequest(event)
 }

@@ -1,0 +1,62 @@
+{
+  "//": [
+    "Errors that come from the visitor's browser, not from Nasiko's code: extensions, email link scanners and in-app browsers that inject scripts into the page. Nothing to fix, so they are dropped before they reach Sentry.",
+    "This file is the one list for every surface: the web app and the desktop app read it here (noise.ts), and nasiko-website keeps an exact copy in site/sentry-noise.js (its scripts/sync-sentry-noise.mjs writes it from this file, and --check tells when it is behind).",
+    "To add a rule: add it here with why and the Sentry issue it came from, add an example to drop, then run the website's sync script.",
+    "messages: a rule matches an exception's value or its 'Type: value'; contains is a plain substring, regex a JavaScript regular expression.",
+    "injectedFilenames: an error whose every stack frame has one of these file names ran from code injected as a string; Nasiko's code always runs from a file.",
+    "examples: each surface's tests check that every drop example is dropped and every keep example is kept."
+  ],
+  "messages": [
+    {
+      "contains": "Object Not Found Matching Id:",
+      "why": "Outlook Safe Links and Microsoft Defender open links in a CefSharp browser whose injected script rejects with this (getsentry/sentry-javascript#3440).",
+      "seen": "nasiko-website"
+    },
+    {
+      "regex": "^(Can't find variable: CONFIG|CONFIG is not defined)$",
+      "why": "A Safari extension or an iOS in-app browser injects a script that expects a CONFIG global; Nasiko has none.",
+      "seen": "nasiko-website"
+    },
+    {
+      "contains": "__firefox__",
+      "why": "Firefox for iOS injects its reader-mode script into every page; it breaks on its own.",
+      "seen": "nasiko-website"
+    },
+    {
+      "regex": "runtime\\.sendMessage\\(\\)",
+      "why": "Safari: an extension's content script messaged its extension after the tab closed or reloaded ('Invalid call to runtime.sendMessage(). Tab not found.').",
+      "seen": "NASIKO-WEBSITE-F"
+    },
+    {
+      "contains": "Extension context invalidated",
+      "why": "Chrome: the extension was reloaded or updated under the page.",
+      "seen": "common in Chrome"
+    },
+    {
+      "contains": "Could not establish connection. Receiving end does not exist",
+      "why": "Chrome: an extension's content script messaged a listener that is not there.",
+      "seen": "common in Chrome"
+    }
+  ],
+  "injectedFilenames": ["<anonymous>"],
+  "examples": {
+    "drop": [
+      { "type": "UnhandledRejection", "value": "Object Not Found Matching Id:2, MethodName:update, ParamCount:4" },
+      { "type": "ReferenceError", "value": "Can't find variable: CONFIG" },
+      { "type": "ReferenceError", "value": "CONFIG is not defined" },
+      { "type": "TypeError", "value": "undefined is not an object (evaluating 'window.__firefox__.reader')" },
+      { "type": "Error", "value": "Invalid call to runtime.sendMessage(). Tab not found." },
+      { "type": "Error", "value": "Extension context invalidated." },
+      { "type": "Error", "value": "Could not establish connection. Receiving end does not exist." },
+      { "type": "TypeError", "value": "a is not a function", "frames": ["<anonymous>", "<anonymous>"] }
+    ],
+    "keep": [
+      { "type": "TypeError", "value": "Failed to fetch" },
+      { "type": "TypeError", "value": "Cannot read properties of undefined (reading 'sendMessage')" },
+      { "type": "ReferenceError", "value": "CONFIG_URL is not defined" },
+      { "type": "TypeError", "value": "a is not a function", "frames": ["<anonymous>", "https://app.nasiko.com/assets/index.js"] },
+      { "type": "TypeError", "value": "a is not a function", "frames": [] }
+    ]
+  }
+}
