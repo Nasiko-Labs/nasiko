@@ -17,9 +17,9 @@
 //! - `GET    /api/custom-providers/{id}/models`— discovered models for the provider.
 //! - `POST   /api/custom-providers`            — register. Any authenticated user.
 //! - `POST   /api/custom-providers/test`       — probe an endpoint without storing. Any authenticated user.
-//! - `PATCH  /api/custom-providers/{id}`       — update (its creator or a superuser).
-//! - `DELETE /api/custom-providers/{id}`       — soft delete, blocked if referenced (creator or superuser).
-//! - `POST   /api/custom-providers/{id}/sync`  — refresh the model list now (creator or superuser).
+//! - `PATCH  /api/custom-providers/{id}`       — update (creator or a workspace manager).
+//! - `DELETE /api/custom-providers/{id}`       — soft delete, blocked if referenced (creator or a workspace manager).
+//! - `POST   /api/custom-providers/{id}/sync`  — refresh the model list now (creator or a workspace manager).
 //!
 //! Only a superuser may point a provider at a private address: the server calls the
 //! endpoint itself (probe, sync, every dispatch) and returns what it answers, so a
