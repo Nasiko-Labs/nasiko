@@ -18,16 +18,24 @@
 
 -- ── role + schema ────────────────────────────────────────────────────────────
 -- Roles are cluster-global; guard the create so a shared cluster (dev + test DBs)
--- does not fail the migration on the second database.
+-- does not fail the migration on the second database. Parallel migrations (one test
+-- DB per test) can both pass the NOT EXISTS check, so the loser's duplicate is ignored.
 DO $$ BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'insights_ro') THEN
         CREATE ROLE insights_ro NOLOGIN;
     END IF;
+EXCEPTION WHEN duplicate_object OR unique_violation THEN
+    NULL;
 END $$;
 
 -- The app connects as this role and drops to insights_ro with `SET LOCAL ROLE
 -- insights_ro` inside the read-only transaction, so it must be a member of it.
-GRANT insights_ro TO CURRENT_USER;
+-- Same race as above on pg_auth_members.
+DO $$ BEGIN
+    GRANT insights_ro TO CURRENT_USER;
+EXCEPTION WHEN duplicate_object OR unique_violation THEN
+    NULL;
+END $$;
 
 CREATE SCHEMA insights;
 REVOKE ALL ON SCHEMA insights FROM PUBLIC;
