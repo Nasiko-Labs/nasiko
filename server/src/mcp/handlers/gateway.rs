@@ -590,20 +590,6 @@ async fn dispatch(
 // `traceparent`.
 use crate::mcp::identity::{SessionResolution, bearer_token, flow_user, session_identity};
 
-/// Who is calling the gateway.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GatewayCaller {
-    Agent {
-        agent_id: Uuid,
-        user_id: Uuid,
-        flow_id: Option<String>,
-    },
-    User {
-        user_id: Uuid,
-        role: UserRole,
-    },
-}
-
 /// What a bearer looks like before any lookup.
 #[derive(Debug, PartialEq, Eq)]
 enum BearerKind {
@@ -969,22 +955,6 @@ mod tests {
         assert_eq!(client_name(&h, &b).as_deref(), Some("claude-code"));
         assert_eq!(client_name(&h, &json!({})).as_deref(), Some("curl"));
         assert_eq!(client_name(&HeaderMap::new(), &json!({})), None);
-    }
-
-    #[test]
-    fn caller_variants_distinct() {
-        let u = Uuid::nil();
-        assert_ne!(
-            GatewayCaller::User {
-                user_id: u,
-                role: UserRole::Member
-            },
-            GatewayCaller::Agent {
-                agent_id: u,
-                user_id: u,
-                flow_id: None
-            }
-        );
     }
 
     #[test]
