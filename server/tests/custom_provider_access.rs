@@ -1,5 +1,6 @@
-//! Custom providers: any signed-in user may register one, but only its creator or a
-//! superuser may change it, and only a superuser may point one at a private address
+//! Custom providers: any signed-in user may register one, but only its creator, a superuser
+//! or a workspace admin (not on a superuser's) may change it; anyone but the creator must
+//! send the key with a new URL, and only a superuser may point one at a private address
 //! (the server calls the endpoint and relays what it answers). A member's provider is
 //! private to them, since a call through it spends their key; a superuser's is shared.
 //!
@@ -66,19 +67,52 @@ async fn send(rb: reqwest::RequestBuilder, body: Option<&Value>) -> StatusCode {
     rb.send().await.unwrap().status()
 }
 
+/// A workspace admin: `common::sign_token` ignores the role, so it is set in the database.
+async fn admin(server: &common::TestServer) -> String {
+    let id = user(server, false).await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1::uuid")
+        .bind(&id)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    id
+}
+
+/// PATCH the provider as `who`, signed as a superuser when they are one.
+async fn patch(
+    server: &common::TestServer,
+    who: &str,
+    id: Uuid,
+    body: &Value,
+) -> reqwest::Response {
+    let is_superuser: bool =
+        sqlx::query_scalar("SELECT is_superuser FROM users WHERE id = $1::uuid")
+            .bind(who)
+            .fetch_one(&server.db)
+            .await
+            .unwrap();
+    server
+        .client
+        .patch(server.url(&format!("/api/custom-providers/{id}")))
+        .bearer_auth(common::sign_token(who, "u", is_superuser, "member"))
+        .json(body)
+        .send()
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 #[serial]
-async fn only_its_creator_or_a_superuser_changes_a_provider() {
+async fn only_its_creator_a_superuser_or_a_workspace_admin_changes_a_provider() {
     let server = common::TestServer::start().await;
-    let (owner, other, admin) = (
+    let (owner, other, superuser, ws_admin) = (
         user(&server, false).await,
         user(&server, false).await,
         user(&server, true).await,
+        admin(&server).await,
     );
-    let url = server.url(&format!(
-        "/api/custom-providers/{}",
-        provider(&server, &owner).await.0
-    ));
+    let id = provider(&server, &owner).await.0;
+    let url = server.url(&format!("/api/custom-providers/{id}"));
     let rename = json!({ "display_name": "Renamed" });
     let c = &server.client;
 
@@ -98,8 +132,122 @@ async fn only_its_creator_or_a_superuser_changes_a_provider() {
 
     let as_owner = common::as_member(c.patch(&url), &owner, "owner");
     assert_eq!(send(as_owner, Some(&rename)).await, StatusCode::OK);
-    let as_admin = common::as_superuser(c.patch(&url), &admin, "admin");
-    assert_eq!(send(as_admin, Some(&rename)).await, StatusCode::OK);
+    let as_su = common::as_superuser(c.patch(&url), &superuser, "su");
+    assert_eq!(send(as_su, Some(&rename)).await, StatusCode::OK);
+
+    assert_eq!(
+        patch(&server, &ws_admin, id, &rename).await.status(),
+        StatusCode::OK
+    );
+    // The sync calls out and fails here; what matters is that it is not refused.
+    let sync = common::as_member(c.post(format!("{url}/sync")), &ws_admin, "a");
+    assert_ne!(send(sync, None).await, StatusCode::FORBIDDEN);
+    let delete = common::as_member(c.delete(&url), &ws_admin, "a");
+    assert_eq!(send(delete, None).await, StatusCode::OK);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_workspace_admin_does_not_change_a_superusers_provider() {
+    let server = common::TestServer::start().await;
+    let (superuser, ws_admin) = (user(&server, true).await, admin(&server).await);
+    let id = provider(&server, &superuser).await.0;
+
+    let r = patch(
+        &server,
+        &ws_admin,
+        id,
+        &json!({ "display_name": "Mine now" }),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[serial]
+async fn anyone_but_the_creator_sends_the_key_with_a_new_url() {
+    let server = common::TestServer::start().await;
+    let (owner, superuser, ws_admin) = (
+        user(&server, false).await,
+        user(&server, true).await,
+        admin(&server).await,
+    );
+    let id = provider(&server, &owner).await.0;
+    let moved = json!({ "base_url": "https://example.com/v1" });
+
+    for who in [&ws_admin, &superuser] {
+        let r = patch(&server, who, id, &moved).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["code"], "api_key_required");
+    }
+    // The creator needs no key; the stored URL sent again is no change.
+    let real = json!({ "base_url": "https://example.org/v1" });
+    assert_eq!(
+        patch(&server, &owner, id, &real).await.status(),
+        StatusCode::OK
+    );
+    let same = json!({ "base_url": "https://example.org/v1", "display_name": "Same" });
+    assert_eq!(
+        patch(&server, &ws_admin, id, &same).await.status(),
+        StatusCode::OK
+    );
+    let with_key = json!({ "base_url": "https://example.com/v1", "api_key": "new" });
+    assert_eq!(
+        patch(&server, &ws_admin, id, &with_key).await.status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+#[serial]
+async fn managed_scope_lists_members_providers_for_a_workspace_admin_only() {
+    let server = common::TestServer::start().await;
+    let (owner, superuser, ws_admin) = (
+        user(&server, false).await,
+        user(&server, true).await,
+        admin(&server).await,
+    );
+    let (_, members) = provider(&server, &owner).await;
+    let (_, superusers) = provider(&server, &superuser).await;
+    let (_, admins) = provider(&server, &ws_admin).await;
+
+    let get = |who: String, path: &'static str| {
+        let rb = common::as_member(server.client.get(server.url(path)), &who, "u");
+        async move { rb.send().await.unwrap() }
+    };
+    let rows = |body: Value| -> Vec<Value> { body["data"].as_array().unwrap().clone() };
+
+    let managed = rows(
+        get(ws_admin.clone(), "/api/custom-providers?scope=managed")
+            .await
+            .json()
+            .await
+            .unwrap(),
+    );
+    let row = |label: &str| managed.iter().find(|r| r["label"] == label).cloned();
+    let m = row(&members).expect("member's provider listed");
+    assert_eq!(m["can_manage"], true);
+    assert!(m["owner_name"].as_str().is_some());
+    assert!(row(&admins).is_some());
+    assert!(row(&superusers).is_none());
+
+    // The default list is what the admin may route through.
+    let default = seen(&server, &ws_admin, "/api/custom-providers", "label").await;
+    assert!(default.contains(&admins) && !default.contains(&members));
+
+    let r = get(owner.clone(), "/api/custom-providers?scope=managed").await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
+    let r = get(ws_admin.clone(), "/api/custom-providers?scope=everything").await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+
+    // Managing is not using: no config of the admin's routes through the member's provider.
+    let config = common::as_member(server.client.post(server.url("/api/llm-configs")), &ws_admin, "a")
+        .json(&json!({ "name": format!("c-{}", Uuid::new_v4().simple()), "provider": members, "model": "m" }));
+    assert_eq!(
+        config.send().await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[tokio::test]
