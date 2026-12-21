@@ -1,9 +1,120 @@
 mod common;
 
+use std::sync::{Arc, Mutex};
+
+use axum::{
+    Router,
+    extract::Request,
+    response::{IntoResponse, Response},
+};
 use serde_json::{Value, json};
 use serial_test::serial;
 use sqlx::PgPool;
 use uuid::Uuid;
+
+struct FakeModel {
+    requests: Arc<Mutex<Vec<Value>>>,
+}
+
+impl FakeModel {
+    async fn start() -> Self {
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = Router::new().fallback(move |req: Request| {
+            let seen = seen.clone();
+            async move {
+                let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+                    .await
+                    .unwrap_or_default();
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+                let stream = body["stream"] == json!(true);
+                let first = {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(body);
+                    seen.len() == 1
+                };
+                model_reply(first, stream)
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        unsafe {
+            std::env::set_var("OPENAI_BASE_URL", &url);
+            std::env::set_var("OPENAI_API_KEY", "test-key-for-router-flow");
+        }
+        Self { requests }
+    }
+
+    fn requests(&self) -> Vec<Value> {
+        self.requests.lock().unwrap().clone()
+    }
+}
+
+impl Drop for FakeModel {
+    fn drop(&mut self) {
+        unsafe {
+            std::env::remove_var("OPENAI_BASE_URL");
+            std::env::remove_var("OPENAI_API_KEY");
+        }
+    }
+}
+
+fn model_reply(first: bool, stream: bool) -> Response {
+    let finish = if first { "tool_calls" } else { "stop" };
+    let message = if first {
+        json!({"role": "assistant", "tool_calls": [{
+            "index": 0,
+            "id": "call-1",
+            "type": "function",
+            "function": {
+                "name": "cp_search_tools",
+                "arguments": json!({ "query": "agents" }).to_string()
+            }
+        }]})
+    } else {
+        json!({"role": "assistant", "content": "All done."})
+    };
+    if stream {
+        let chunk = json!({"id": "cmpl-1", "model": "test", "choices": [{
+            "index": 0, "delta": message, "finish_reason": finish
+        }]});
+        return format!("data: {chunk}\n\ndata: [DONE]\n\n").into_response();
+    }
+    axum::Json(json!({
+        "id": "cmpl-1", "object": "chat.completion", "created": 0, "model": "test",
+        "choices": [{"index": 0, "finish_reason": finish, "message": message}],
+        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+    }))
+    .into_response()
+}
+
+async fn assert_answered_with_its_own_tools(model: &FakeModel, resp: reqwest::Response) {
+    assert_eq!(resp.status(), 200);
+    let text = resp.text().await.unwrap();
+    assert!(
+        text.contains("All done."),
+        "the orchestrator answered: {text}"
+    );
+    let requests = model.requests();
+    assert!(
+        requests.len() >= 2,
+        "the model was asked again after the tool ran"
+    );
+    let mut offered: Vec<&str> = requests[0]["tools"]
+        .as_array()
+        .expect("tools offered to the model")
+        .iter()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .collect();
+    offered.sort_unstable();
+    assert_eq!(offered, ["cp_call_tool", "cp_search_tools"]);
+    assert!(
+        requests[1].to_string().contains("input_schema"),
+        "the search result reached the model: {}",
+        requests[1]
+    );
+}
 
 // ─── helpers ────────────────────────────────────────────────────────────────
 
@@ -49,12 +160,12 @@ fn stream_body_for_agent(text: &str, agent_id: &str) -> Value {
 
 // ─── tests ──────────────────────────────────────────────────────────────────
 
-/// Routing engine returns NoAgentsAvailable when DB has no running agents → 503.
 #[tokio::test]
 #[serial]
-async fn test_routing_engine_no_agents_returns_503() {
+async fn with_no_agents_the_orchestrator_answers_with_its_own_tools() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
+    let model = FakeModel::start().await;
 
     let resp = as_superuser(
         server
@@ -66,20 +177,16 @@ async fn test_routing_engine_no_agents_returns_503() {
     .await
     .unwrap();
 
-    assert_eq!(resp.status(), 503);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], -32603);
-
+    assert_answered_with_its_own_tools(&model, resp).await;
     server.cleanup().await;
 }
 
-/// Explicit `agent_id = "orchestrator"` goes to the ReAct orchestrator path.
-/// With no agents registered the orchestrator has nothing to call → 503.
 #[tokio::test]
 #[serial]
-async fn test_explicit_orchestrator_no_agents_returns_503() {
+async fn naming_the_orchestrator_with_no_agents_still_answers_with_its_own_tools() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
+    let model = FakeModel::start().await;
 
     let resp = as_superuser(
         server
@@ -91,10 +198,7 @@ async fn test_explicit_orchestrator_no_agents_returns_503() {
     .await
     .unwrap();
 
-    assert_eq!(resp.status(), 503);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], -32603);
-
+    assert_answered_with_its_own_tools(&model, resp).await;
     server.cleanup().await;
 }
 
@@ -303,13 +407,12 @@ async fn test_upload_empty_query_returns_400() {
     server.cleanup().await;
 }
 
-/// Upload endpoint with a valid query but no running agents returns 503.
-/// Verifies the upload path also flows through the routing engine.
 #[tokio::test]
 #[serial]
-async fn test_upload_valid_query_no_agents_returns_503() {
+async fn an_upload_with_no_agents_is_answered_with_the_orchestrators_own_tools() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
+    let model = FakeModel::start().await;
 
     let form = reqwest::multipart::Form::new().text("query", "summarize this document");
 
@@ -323,10 +426,7 @@ async fn test_upload_valid_query_no_agents_returns_503() {
     .await
     .unwrap();
 
-    assert_eq!(resp.status(), 503);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], -32603);
-
+    assert_answered_with_its_own_tools(&model, resp).await;
     server.cleanup().await;
 }
 
@@ -377,15 +477,13 @@ async fn insert_internal_agent(db: &PgPool, name: &str) -> Uuid {
     .expect("insert internal agent")
 }
 
-/// An `is_internal` agent is the ONLY running agent — the routing engine
-/// must still report NoAgentsAvailable (503), proving the exclusion actually
-/// removes it from the candidate pool rather than just hiding it from a list.
 #[tokio::test]
 #[serial]
 async fn test_routing_excludes_internal_tagged_agent() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
     insert_internal_agent(&server.db, "internal-only-agent").await;
+    let model = FakeModel::start().await;
 
     let resp = as_superuser(
         server
@@ -397,12 +495,7 @@ async fn test_routing_excludes_internal_tagged_agent() {
     .await
     .unwrap();
 
-    assert_eq!(
-        resp.status(),
-        503,
-        "an is_internal agent must never be a routing candidate, even as the only one"
-    );
-
+    assert_answered_with_its_own_tools(&model, resp).await;
     server.cleanup().await;
 }
 
