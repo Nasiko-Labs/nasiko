@@ -4,7 +4,7 @@
 //! visible or callable. `_meta["nasiko/minRole"]` gates by role; destructive
 //! tools default to `workspace_admin`.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 pub const META_USER_CALLABLE: &str = "nasiko/userCallable";
 pub const META_MIN_ROLE: &str = "nasiko/minRole";
@@ -74,7 +74,8 @@ pub fn authorize_user_tool(tool: &Value, role: UserRole) -> Result<(), String> {
     if !tool_is_user_callable(tool) {
         return Err("This tool is not available to users".to_string());
     }
-    let need = required_role(tool).map_err(|_| "This tool is not available to users".to_string())?;
+    let need =
+        required_role(tool).map_err(|_| "This tool is not available to users".to_string())?;
     if role.rank() < need.rank() {
         return Err(format!("This tool requires the {} role", need.as_str()));
     }
@@ -191,11 +192,19 @@ mod tests {
         mark_user_callable(&mut admin, Some(WorkspaceAdmin));
         let tools = vec![tool("hidden"), callable("open"), admin];
         let names = |v: Vec<Value>| -> Vec<String> {
-            v.iter().map(|t| t["name"].as_str().unwrap().to_string()).collect()
+            v.iter()
+                .map(|t| t["name"].as_str().unwrap().to_string())
+                .collect()
         };
         assert_eq!(names(filter_user_tools(tools.clone(), Member)), ["open"]);
-        assert_eq!(names(filter_user_tools(tools.clone(), WorkspaceAdmin)), ["open", "admin"]);
-        assert_eq!(names(filter_user_tools(tools, Superuser)), ["open", "admin"]);
+        assert_eq!(
+            names(filter_user_tools(tools.clone(), WorkspaceAdmin)),
+            ["open", "admin"]
+        );
+        assert_eq!(
+            names(filter_user_tools(tools, Superuser)),
+            ["open", "admin"]
+        );
         assert!(filter_user_tools(vec![], Member).is_empty());
     }
 

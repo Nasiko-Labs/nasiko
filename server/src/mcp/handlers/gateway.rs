@@ -287,83 +287,90 @@ async fn dispatch(
             if let Some((uid, role)) = user {
                 (Uuid::nil(), uid, None, None, Some(role))
             } else {
-            let agent_id = match nasiko_mcp_gateway::agent_tokens::authenticate(&state.db, token)
+                let agent_id = match nasiko_mcp_gateway::agent_tokens::authenticate(
+                    &state.db, token,
+                )
                 .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return (StatusCode::UNAUTHORIZED, "unknown or revoked gateway token")
-                        .into_response();
-                }
-                // Rule 5: identity store unreachable → fail closed (403, not
-                // a retryable 5xx that could be read as "try without auth"),
-                // matching FlowGuard's GuardUnavailable posture.
-                Err(e) => {
-                    tracing::error!(error = %e, "mcp gateway: token lookup failed — failing closed");
-                    return (StatusCode::FORBIDDEN, "identity store unavailable").into_response();
-                }
-            };
-
-            // Resolve the user identity. `tools/call` (rules 3+4) requires the
-            // traceparent to name a live flow this agent was dispatched into —
-            // the flow's user is the authorization subject — except for a
-            // CLI-bound local coding-agent row or a discovered A2A agent (rule
-            // 3b, `agent_owner` below), which has no flow to require and
-            // resolves to its owner instead.
-            // Read-only methods (initialize/ping/tools/list, rule 2) work
-            // agent-only: the flow user when one resolves, else the agent's
-            // owner (startup-time tool discovery happens outside any flow).
-            let (user_id, verified_flow_id) = match flow_user(state, header_traceparent, agent_id)
-                .await
-            {
-                Ok((user_id, flow_id)) => (user_id, Some(flow_id)),
-                Err(denial) => match agent_owner(state, agent_id).await {
-                    // Deliberate policy (MCP_GATEWAY_AGENT_AUTH.md §5, rule
-                    // 3b): a local coding agent — a row the CLI bound with
-                    // `coding_agent_integration_id` — or an A2A agent the CLI
-                    // discovered (`discovered_on`) is never dispatched
-                    // through the proxy, so it never has a flow; it acts as
-                    // its owner instead, even for `tools/call`. Same
-                    // predicate the LLM router uses for the same rows
-                    // (`oss/llm-router/src/resolver/mod.rs`,
-                    // `coding_agent_integration_id IS NOT NULL` /
-                    // `discovered_on IS NOT NULL`), so the
-                    // gateway and the router agree on which rows count as
-                    // "personal desks" — though not on how they're billed:
-                    // the router always attributes these rows to their
-                    // owner with no flow at all, while the gateway takes a
-                    // verified flow first (above) and only reaches this
-                    // fallback when one doesn't resolve. That difference is
-                    // unreachable today: a coding-agent row is never
-                    // dispatched into, so nothing ever has an endpoint of
-                    // its own to route a flow to.
-                    Ok(Some((owner, true))) => (owner, None),
-                    // Every other flow-less `tools/call` stays denied
-                    // (rules 3+4).
-                    Ok(_) if method == "tools/call" => return denial,
-                    // Read-only methods (rule 2): agent-only identity via
-                    // the owner — unchanged from before the coding-agent
-                    // policy existed.
-                    Ok(Some((owner, false))) => (owner, None),
+                {
+                    Ok(Some(id)) => id,
                     Ok(None) => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            "agent no longer exists — gateway token is stale",
-                        )
+                        return (StatusCode::UNAUTHORIZED, "unknown or revoked gateway token")
                             .into_response();
                     }
-                    // Rule 5 again: an unreachable identity store is not
-                    // "the agent is gone". Reporting 401 here would tell a
-                    // healthy agent its credential is stale and trigger a
-                    // pointless rotate/redeploy.
+                    // Rule 5: identity store unreachable → fail closed (403, not
+                    // a retryable 5xx that could be read as "try without auth"),
+                    // matching FlowGuard's GuardUnavailable posture.
                     Err(e) => {
-                        tracing::error!(error = %e, %agent_id, "mcp gateway: owner lookup failed — failing closed");
+                        tracing::error!(error = %e, "mcp gateway: token lookup failed — failing closed");
                         return (StatusCode::FORBIDDEN, "identity store unavailable")
                             .into_response();
                     }
-                },
-            };
-            (agent_id, user_id, verified_flow_id, None, None)
+                };
+
+                // Resolve the user identity. `tools/call` (rules 3+4) requires the
+                // traceparent to name a live flow this agent was dispatched into —
+                // the flow's user is the authorization subject — except for a
+                // CLI-bound local coding-agent row or a discovered A2A agent (rule
+                // 3b, `agent_owner` below), which has no flow to require and
+                // resolves to its owner instead.
+                // Read-only methods (initialize/ping/tools/list, rule 2) work
+                // agent-only: the flow user when one resolves, else the agent's
+                // owner (startup-time tool discovery happens outside any flow).
+                let (user_id, verified_flow_id) = match flow_user(
+                    state,
+                    header_traceparent,
+                    agent_id,
+                )
+                .await
+                {
+                    Ok((user_id, flow_id)) => (user_id, Some(flow_id)),
+                    Err(denial) => match agent_owner(state, agent_id).await {
+                        // Deliberate policy (MCP_GATEWAY_AGENT_AUTH.md §5, rule
+                        // 3b): a local coding agent — a row the CLI bound with
+                        // `coding_agent_integration_id` — or an A2A agent the CLI
+                        // discovered (`discovered_on`) is never dispatched
+                        // through the proxy, so it never has a flow; it acts as
+                        // its owner instead, even for `tools/call`. Same
+                        // predicate the LLM router uses for the same rows
+                        // (`oss/llm-router/src/resolver/mod.rs`,
+                        // `coding_agent_integration_id IS NOT NULL` /
+                        // `discovered_on IS NOT NULL`), so the
+                        // gateway and the router agree on which rows count as
+                        // "personal desks" — though not on how they're billed:
+                        // the router always attributes these rows to their
+                        // owner with no flow at all, while the gateway takes a
+                        // verified flow first (above) and only reaches this
+                        // fallback when one doesn't resolve. That difference is
+                        // unreachable today: a coding-agent row is never
+                        // dispatched into, so nothing ever has an endpoint of
+                        // its own to route a flow to.
+                        Ok(Some((owner, true))) => (owner, None),
+                        // Every other flow-less `tools/call` stays denied
+                        // (rules 3+4).
+                        Ok(_) if method == "tools/call" => return denial,
+                        // Read-only methods (rule 2): agent-only identity via
+                        // the owner — unchanged from before the coding-agent
+                        // policy existed.
+                        Ok(Some((owner, false))) => (owner, None),
+                        Ok(None) => {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                "agent no longer exists — gateway token is stale",
+                            )
+                                .into_response();
+                        }
+                        // Rule 5 again: an unreachable identity store is not
+                        // "the agent is gone". Reporting 401 here would tell a
+                        // healthy agent its credential is stale and trigger a
+                        // pointless rotate/redeploy.
+                        Err(e) => {
+                            tracing::error!(error = %e, %agent_id, "mcp gateway: owner lookup failed — failing closed");
+                            return (StatusCode::FORBIDDEN, "identity store unavailable")
+                                .into_response();
+                        }
+                    },
+                };
+                (agent_id, user_id, verified_flow_id, None, None)
             }
         }
     };
@@ -738,14 +745,19 @@ async fn handle_user_request(
         .iter()
         .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
     else {
-        return fail(codes::TOOL_BLOCKED, "This tool is not available to users".into());
+        return fail(
+            codes::TOOL_BLOCKED,
+            "This tool is not available to users".into(),
+        );
     };
     if let Err(msg) = user_policy::authorize_user_tool(spec, role) {
         return fail(codes::TOOL_BLOCKED, msg);
     }
     Some(
-        protocol::handle_tools_call(mcp, user_id, &req_id, &params, &resolved, &access, None, None)
-            .await,
+        protocol::handle_tools_call(
+            mcp, user_id, &req_id, &params, &resolved, &access, None, None,
+        )
+        .await,
     )
 }
 
@@ -963,8 +975,15 @@ mod tests {
     fn caller_variants_distinct() {
         let u = Uuid::nil();
         assert_ne!(
-            GatewayCaller::User { user_id: u, role: UserRole::Member },
-            GatewayCaller::Agent { agent_id: u, user_id: u, flow_id: None }
+            GatewayCaller::User {
+                user_id: u,
+                role: UserRole::Member
+            },
+            GatewayCaller::Agent {
+                agent_id: u,
+                user_id: u,
+                flow_id: None
+            }
         );
     }
 
