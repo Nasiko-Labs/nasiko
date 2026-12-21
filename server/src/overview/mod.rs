@@ -265,7 +265,7 @@ impl Scope {
 
 /// Marks each of `problems` the caller may decide for everyone who sees it (`may_decide`): a
 /// superuser may decide any; anyone else only one about an agent, harness, workflow or MCP server
-/// they own, about a custom provider they added (a member's provider is private to them), or about
+/// they own (a workspace manager also one about an agent or MCP server they manage), about a custom provider they added (a member's provider is private to them), or about
 /// their own sign-in (which no one else sees). Problems about a model, or a provider only a
 /// superuser manages, are the whole workspace's, so only a superuser decides those. One query each.
 async fn mark_decidable(
@@ -284,14 +284,18 @@ async fn mark_decidable(
     let owned: HashSet<Uuid> = if subjects.is_empty() {
         HashSet::new()
     } else {
-        // Harnesses are agent rows too, so the agents table covers them.
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT id FROM agents WHERE id = ANY($1) AND owner_id = $2 \
+        // Harnesses are agent rows too, so the agents table covers them. A workspace manager
+        // also decides about agents and MCP servers in reach (never a harness or a superuser's).
+        sqlx::query_scalar::<_, Uuid>(&format!(
+            "SELECT id FROM agents WHERE id = ANY($1) AND (owner_id = $2 OR ($3 AND {})) \
              UNION SELECT id FROM mafs WHERE id = ANY($1) AND user_id = $2 \
-             UNION SELECT id FROM mcp_connectors WHERE id = ANY($1) AND owner_id = $2",
-        )
+             UNION SELECT id FROM mcp_connectors c WHERE id = ANY($1) AND (owner_id = $2 OR ($3 \
+               AND NOT EXISTS (SELECT 1 FROM users su WHERE su.id = c.owner_id AND su.is_superuser)))",
+            crate::acl::workspace_reach_sql("agents"),
+        ))
         .bind(&subjects)
         .bind(scope.me)
+        .bind(scope.manages)
         .fetch_all(db)
         .await?
         .into_iter()

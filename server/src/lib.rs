@@ -948,6 +948,8 @@ struct MeResponse {
     claims: Claims,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
+    /// The caller manages every user's agents, MCP servers and providers (`acl::manages_all`).
+    manages_all_resources: bool,
 }
 
 async fn me(
@@ -971,5 +973,10 @@ async fn me(
             Err(e) => tracing::warn!(%e, "me: role lookup failed"),
         }
     }
-    Json(MeResponse { claims, role })
+    let manages_all_resources = crate::acl::manages_all(&state, &claims).await;
+    Json(MeResponse {
+        claims,
+        role,
+        manages_all_resources,
+    })
 }

@@ -323,3 +323,32 @@ async fn a_demoted_admin_is_refused_on_the_next_request() {
 
     server.cleanup().await;
 }
+
+#[tokio::test]
+#[serial]
+async fn me_says_who_manages_every_users_resources() {
+    let server = common::TestServer::start().await;
+    for (role, is_superuser, expected) in [
+        ("admin", false, true),
+        ("member", true, true),
+        ("member", false, false),
+    ] {
+        let id = user(&server, role, is_superuser).await;
+        let body: Value = common::as_member(
+            server.client.get(server.url("/api/me")),
+            &id.to_string(),
+            "u",
+        )
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+        assert_eq!(
+            body["manages_all_resources"], expected,
+            "{role} {is_superuser}: {body}"
+        );
+    }
+    server.cleanup().await;
+}

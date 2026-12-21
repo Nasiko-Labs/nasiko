@@ -1288,7 +1288,7 @@ fn requested_session_cap(
     request_body = UpdateAgent,
     responses(
         (status = 200, description = "Updated agent", body = Agent),
-        (status = 403, description = "Caller cannot manage this agent"),
+        (status = 403, description = "Caller cannot manage this agent, or `code_change_not_allowed`: `image`, `version` or `url` from someone other than the owner or a superuser"),
         (status = 404, description = "No agent with this id"),
     ),
 )]

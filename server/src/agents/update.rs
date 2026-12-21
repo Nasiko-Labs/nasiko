@@ -96,7 +96,7 @@ pub(crate) struct UpdateAgentForm {
     responses(
         (status = 202, description = "Build queued", body = UpdateAgentResponse),
         (status = 400, description = "Invalid version/strategy or parking_policy, non-.zip or empty source, or an unreadable upload"),
-        (status = 403, description = "Caller cannot manage this agent"),
+        (status = 403, description = "Caller cannot manage this agent, or `code_change_not_allowed`: only the owner or a superuser changes its code"),
         (status = 404, description = "No such agent"),
         (status = 409, description = "Version already exists or is not greater than current"),
         (status = 413, description = "Upload larger than 100 MiB"),
@@ -827,7 +827,7 @@ pub async fn execute_agent_update(
     responses(
         (status = 202, description = "Rollback queued", body = RollbackResponse),
         (status = 400, description = "Target version is not rollback-eligible"),
-        (status = 403, description = "Caller cannot manage this agent"),
+        (status = 403, description = "Caller cannot manage this agent, or `code_change_not_allowed`: only the owner or a superuser changes its code"),
         (status = 404, description = "No such agent, or no such target version"),
         (status = 409, description = "No eligible rollback version"),
         (status = 422, description = "Invalid JSON body"),
