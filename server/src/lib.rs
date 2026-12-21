@@ -385,7 +385,6 @@ where
     let degradable_routes = Router::new()
         .nest("/containers", admin::degradable_router())
         .nest("/agents", agents::degradable_router())
-        .nest("/xray", agents::xray::api_router())
         .merge(build::degradable_router());
 
     // Fixed-window limiters — see rate_limit.rs for why this app has none of
