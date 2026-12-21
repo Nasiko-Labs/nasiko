@@ -336,8 +336,8 @@ impl KeyOwner {
 
 /// A provider refusing the key it was sent (401, 403, or Gemini's 400 `API_KEY_INVALID`),
 /// reworded to say whose key it was and where to fix it, or `None` for any other failure.
-/// A 400 ([`GatewayError::KeyRejected`]): the caller's own token is fine, and no retry fixes a
-/// stored key. The provider's raw body is in the attempt log, not here.
+/// Stays a 502: the caller's own token is fine, and a 401 would send SDKs into a
+/// credential-refresh loop. The provider's raw body is in the attempt log, not here.
 pub(crate) fn rejected_key_error(
     err: &ProviderError,
     provider: &str,
@@ -369,7 +369,7 @@ pub(crate) fn rejected_key_error(
             "Ask your admin to update it in LLM router.".to_string(),
         ),
     };
-    Some(GatewayError::KeyRejected(format!(
+    Some(GatewayError::Upstream(format!(
         "provider '{provider}' rejected {whose} (HTTP {status}). {fix}"
     )))
 }
@@ -418,6 +418,30 @@ impl From<ProviderError> for GatewayError {
             ProviderError::TimedOut(message) => GatewayError::UpstreamTimeout(message),
             other => GatewayError::Upstream(other.to_string()),
         }
+    }
+}
+
+/// Start of a [`ProviderError::Status`] as text, which a status that doesn't pass through keeps
+/// inside [`GatewayError::Upstream`].
+const UPSTREAM_STATUS_PREFIX: &str = "provider returned ";
+
+/// The HTTP status the provider answered with behind `error`, when one answered: a status that
+/// passes through, or one kept as text in [`GatewayError::Upstream`] (401, 403, 5xx). `None` for a
+/// transport failure, a timeout or an error of the gateway's own. A key the provider refused with a
+/// 400 (Gemini's answer to a bad key) reads as 401.
+pub fn upstream_status(error: &GatewayError) -> Option<u16> {
+    match error {
+        GatewayError::Provider { status, .. } => Some(status.as_u16()),
+        GatewayError::Upstream(text) => {
+            let (status, message) = text.strip_prefix(UPSTREAM_STATUS_PREFIX)?.split_once(':')?;
+            let status: u16 = status.trim().parse().ok()?;
+            Some(if is_bad_key_400(status, message) {
+                401
+            } else {
+                status
+            })
+        }
+        _ => None,
     }
 }
 
@@ -474,6 +498,46 @@ pub trait ProviderClient: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn gateway_error(status: u16, message: &str) -> GatewayError {
+        GatewayError::from(ProviderError::Status {
+            status,
+            message: message.into(),
+            retryable: false,
+        })
+    }
+
+    #[test]
+    fn upstream_status_reads_the_providers_status_whether_or_not_it_passes_through() {
+        assert_eq!(
+            upstream_status(&gateway_error(404, "no such model")),
+            Some(404)
+        );
+        assert_eq!(upstream_status(&gateway_error(429, "slow down")), Some(429));
+        assert_eq!(upstream_status(&gateway_error(401, "bad key")), Some(401));
+        assert_eq!(upstream_status(&gateway_error(403, "no access")), Some(403));
+        assert_eq!(
+            upstream_status(&gateway_error(503, "overloaded")),
+            Some(503)
+        );
+        assert_eq!(
+            upstream_status(&gateway_error(
+                400,
+                "API key not valid. Please pass a valid API key."
+            )),
+            Some(401),
+            "a key refused with a 400 is a key problem"
+        );
+    }
+
+    #[test]
+    fn upstream_status_is_none_when_no_provider_answered() {
+        let transport = GatewayError::from(ProviderError::Transport("connection refused".into()));
+        assert_eq!(upstream_status(&transport), None);
+        let timeout = GatewayError::from(ProviderError::TimedOut("no answer".into()));
+        assert_eq!(upstream_status(&timeout), None);
+        assert_eq!(upstream_status(&GatewayError::BadRequest("x".into())), None);
+    }
 
     #[test]
     fn retryability_rules() {
@@ -560,7 +624,7 @@ mod tests {
             KeyOwner::CustomProvider,
         )
         .unwrap();
-        assert_eq!(custom.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(custom.status(), axum::http::StatusCode::BAD_GATEWAY);
         assert_eq!(
             custom.to_string(),
             "Upstream LLM error: provider 'my-gw' rejected the API key stored for this provider \

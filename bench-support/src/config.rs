@@ -165,6 +165,7 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         coding_agent_otlp_endpoint: None,
         coding_agent_ingest: Default::default(),
         evals: Default::default(),
+        embedding_fallback: Default::default(),
         tempo_url: "http://localhost:3200".into(),
         loki_url: "http://localhost:3100".into(),
         // Off for benches so they never reach out to a provider or to Portkey.
@@ -188,7 +189,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
-        harness_runs: Default::default(),
         sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
         harness_sessions_enabled: true,
         build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
@@ -236,7 +236,6 @@ pub fn build_bench_config(database_url: String, mock_llm_base_url: &str) -> Conf
         git_clone_allowed_hosts: vec![],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
-        preview_base_domain: None,
         // Bench agents are loopback mock servers.
         agent_allow_private_urls: true,
         mcp_private_networks: Vec::new(),

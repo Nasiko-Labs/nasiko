@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 // ─── Infra endpoints — overridable via env for CI ────────────────────────────
 
-fn pg_admin_url() -> String {
+pub fn pg_admin_url() -> String {
     std::env::var("TEST_PG_URL")
         .unwrap_or_else(|_| "postgres://nasiko:nasiko@localhost:5432/nasiko_dev".into())
 }
@@ -586,7 +586,7 @@ pub struct TestServer {
 /// DSM segments per connection for parallel workers, and a per-test admin pool
 /// of default size (10) quickly exhausts the system's shared-memory budget
 /// when many test DBs are created in sequence.
-fn minimal_pool_opts() -> PgPoolOptions {
+pub fn minimal_pool_opts() -> PgPoolOptions {
     PgPoolOptions::new()
         .max_connections(1)
         .min_connections(0)
@@ -1084,6 +1084,7 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
             ..Default::default()
         },
         evals: Default::default(),
+        embedding_fallback: Default::default(),
         tempo_url: "http://localhost:3200".into(),
         loki_url: "http://localhost:3100".into(),
         observability_enabled: false,
@@ -1109,7 +1110,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         coding_agent_idle_ttl_secs: 0,
         coding_agent_turn_lease_secs: 60,
         coding_agent_lease_heartbeat_secs: 20,
-        harness_runs: Default::default(),
         sandbox_provider: nasiko_config::SandboxProviderSetting::Docker,
         harness_sessions_enabled: true,
         build_sandbox_smoke: nasiko_config::BuildSandboxSmoke::Off,
@@ -1166,7 +1166,6 @@ fn test_config(db_url: String, redis_url: String, s3_endpoint: String) -> Config
         ],
         registry_import_allowed_hosts: vec![],
         cors_allowed_origins: vec![],
-        preview_base_domain: None,
         // Tests register agents at loopback mock servers. The SSRF guard's own
         // test (`agent_url_ssrf`) turns this off.
         agent_allow_private_urls: true,

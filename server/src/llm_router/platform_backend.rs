@@ -8,8 +8,13 @@ use async_trait::async_trait;
 use nasiko_llm_router::error::GatewayError;
 use nasiko_llm_router::inbound::{InboundFormat, inbound_for};
 use nasiko_llm_router::ir::{ChatRequest, EmbeddingsRequest, EmbeddingsResponse};
-use nasiko_llm_router::platform::{PlatformCall, PlatformLlm, TranscribeRequest, Transcript};
-use nasiko_orchestrator::llm_backend::{LlmBackend, LlmCallContext, LlmError};
+use nasiko_llm_router::platform::{
+    EmbeddingRoute, PlatformCall, PlatformLlm, TranscribeRequest, Transcript,
+};
+use nasiko_llm_router::providers::upstream_status;
+use nasiko_orchestrator::llm_backend::{
+    EmbedFailure, EmbedFailureKind, LlmBackend, LlmCallContext, LlmError, provider_model_identity,
+};
 
 pub struct RouterBackend {
     llm: PlatformLlm,
@@ -37,6 +42,23 @@ pub(crate) fn llm_error(e: GatewayError) -> LlmError {
         _ => None,
     };
     LlmError::failed(status, e.to_string())
+}
+
+/// What a failed platform embedding call means: the provider's own status when it answered; a
+/// refusal at the router itself (no platform key for the provider) as our setup; anything else
+/// (a failed connection, a timeout) as an outage.
+fn sorted_failure(error: GatewayError) -> EmbedFailure {
+    let kind = match upstream_status(&error) {
+        Some(status) => EmbedFailureKind::from_status(status),
+        None if matches!(error, GatewayError::BadRequest(_)) => EmbedFailureKind::Setup,
+        None => EmbedFailureKind::Outage,
+    };
+    EmbedFailure::new(kind, error.to_string())
+}
+
+/// The identity of the provider and model an embedding call was routed to.
+fn route_identity(route: &EmbeddingRoute) -> String {
+    provider_model_identity(&route.provider, &route.model)
 }
 
 /// Vectors from an OpenAI-shaped embeddings response, in input order.
@@ -82,6 +104,17 @@ impl LlmBackend for RouterBackend {
         model: &str,
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, String> {
+        self.embed_sorted(call, model, texts)
+            .await
+            .map_err(|failure| failure.message)
+    }
+
+    async fn embed_sorted(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
         let req = EmbeddingsRequest {
             model: Some(model.to_string()),
             input: serde_json::json!(texts),
@@ -91,13 +124,12 @@ impl LlmBackend for RouterBackend {
             .llm
             .embed(&platform_call(call), None, req)
             .await
-            .map_err(|e| e.to_string())?;
-        vectors(resp, texts.len())
+            .map_err(sorted_failure)?;
+        vectors(resp, texts.len()).map_err(EmbedFailure::unsorted)
     }
 
     fn embedding_identity(&self, model: &str) -> String {
-        let route = self.llm.resolve_embedding(model);
-        format!("{}/{}", route.provider, route.model)
+        route_identity(&self.llm.resolve_embedding(model))
     }
 
     fn can_embed(&self, model: &str) -> bool {
@@ -133,7 +165,62 @@ impl LlmBackend for RouterBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nasiko_llm_router::providers::ProviderError;
     use nasiko_orchestrator::llm_backend::LlmFailure;
+
+    fn provider_failure(status: u16) -> EmbedFailureKind {
+        sorted_failure(GatewayError::from(ProviderError::Status {
+            status,
+            message: "refused".into(),
+            retryable: false,
+        }))
+        .kind
+    }
+
+    #[test]
+    fn a_failed_embedding_is_sorted_by_what_the_provider_said() {
+        assert_eq!(provider_failure(429), EmbedFailureKind::Outage);
+        assert_eq!(provider_failure(503), EmbedFailureKind::Outage);
+        assert_eq!(provider_failure(401), EmbedFailureKind::Setup);
+        assert_eq!(provider_failure(403), EmbedFailureKind::Setup);
+        assert_eq!(provider_failure(404), EmbedFailureKind::Setup);
+        assert_eq!(provider_failure(400), EmbedFailureKind::Request);
+        assert_eq!(provider_failure(413), EmbedFailureKind::Request);
+        let unreachable = GatewayError::from(ProviderError::Transport("refused".into()));
+        assert_eq!(sorted_failure(unreachable).kind, EmbedFailureKind::Outage);
+        let no_key =
+            GatewayError::BadRequest("no platform credentials for provider 'openai'".into());
+        assert_eq!(sorted_failure(no_key).kind, EmbedFailureKind::Setup);
+    }
+
+    /// A user's own OpenAI key and the router serving the same OpenAI model must name it the
+    /// same way, or that user's vectors look stale to the platform and lose the fallback.
+    #[test]
+    fn a_users_own_key_and_the_router_give_one_identity() {
+        use nasiko_llm_router::GatewayConfig;
+        use nasiko_llm_router::platform::embedding_route;
+        use nasiko_orchestrator::direct_backend::DirectOpenAiBackend;
+
+        let model = "text-embedding-3-small";
+        let own_key = DirectOpenAiBackend::new(
+            reqwest::Client::new(),
+            "sk".into(),
+            "https://api.openai.com".into(),
+        );
+        for chat_provider in ["openai", "gemini"] {
+            let cfg = GatewayConfig {
+                default_provider: chat_provider.into(),
+                platform_openai_api_key: "sk".into(),
+                platform_gemini_api_key: "g".into(),
+                ..Default::default()
+            };
+            assert_eq!(
+                route_identity(&embedding_route(&cfg, model)),
+                own_key.embedding_identity(model),
+                "chat on {chat_provider}"
+            );
+        }
+    }
 
     fn resp(items: serde_json::Value) -> EmbeddingsResponse {
         serde_json::from_value(serde_json::json!({"data": items, "model": "m"})).unwrap()

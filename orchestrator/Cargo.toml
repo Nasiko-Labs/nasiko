@@ -38,6 +38,8 @@ nasiko-pricing.workspace = true
 utoipa = { workspace = true }
 # Shared direct-OpenAI model normalization (`openai_model`), also used by react-agent.
 nasiko-llm-router.workspace = true
+# `EmbedRole`, for the backend's search and storage embedding calls (the fallback seam).
+nasiko-embedder.workspace = true
 
 [dev-dependencies]
 nasiko-redis = { workspace = true }

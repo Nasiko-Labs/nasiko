@@ -189,6 +189,10 @@ pub struct AppState {
     /// Runs replay evals' containers. Refuses every job until the composition root installs a
     /// backend (`evals::runner`).
     pub batch_runner: Arc<crate::evals::runner::SwappableBatchRunner>,
+    /// The embedding fallback behind `llm_backend`'s embedding calls. Empty, so every call passes
+    /// through, until a composition root that carries the model and matrices installs one
+    /// (`llm_router::fallback_backend`).
+    pub embedding_fallback: Arc<crate::llm_router::fallback_backend::EmbeddingFallbackSlot>,
     /// Wakes the eval worker when a job is enqueued (`evals::jobs`).
     pub eval_jobs: Arc<tokio::sync::Notify>,
     /// Wakes the build worker immediately when a new job is enqueued.
@@ -315,9 +319,25 @@ impl AppState {
             &self.config.embedding_model,
             &base_url,
         );
-        VectorStore::for_embedding(
-            saved_key,
-            base_url,
+        // The user's key, behind the same embedding fallback as platform calls.
+        let direct: nasiko_orchestrator::llm_backend::SharedLlmBackend = Arc::new(
+            nasiko_orchestrator::direct_backend::DirectOpenAiBackend::new(
+                self.http_client.clone(),
+                saved_key,
+                base_url,
+            ),
+        );
+        VectorStore::for_embedding_routed(
+            nasiko_orchestrator::vector_store::RoutedEmbedder {
+                backend: self.llm_backend.wrap_embeddings(direct),
+                call: nasiko_orchestrator::llm_backend::LlmCallContext {
+                    user_id,
+                    component:
+                        nasiko_orchestrator::llm_backend::PlatformComponent::HistoryEmbedding
+                            .to_string(),
+                    session_id: None,
+                },
+            },
             model,
             self.history_embedding_cache.clone(),
         )
@@ -448,14 +468,22 @@ impl AppState {
 
         // Platform-key embeddings and agent selection go through the in-process LLM router,
         // so any configured provider (OpenAI, Vertex, ...) serves them and the router alone
-        // writes their usage.
+        // writes their usage. Its embedding calls pass through the fallback slot, which stays
+        // empty unless the composition root installs the assets.
+        let embedding_fallback =
+            Arc::new(crate::llm_router::fallback_backend::EmbeddingFallbackSlot::default());
         let routing_backend: nasiko_orchestrator::llm_backend::SharedLlmBackend =
-            Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
-                nasiko_llm_router::platform::PlatformLlm::new(nasiko_llm_router::LlmRouterCtx {
-                    ledger: usage_tracker.ledger(),
-                    payer: Arc::new(nasiko_llm_router::payer::CallerPays),
-                    ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
-                }),
+            Arc::new(crate::llm_router::fallback_backend::FallbackBackend::new(
+                Arc::new(crate::llm_router::platform_backend::RouterBackend::new(
+                    nasiko_llm_router::platform::PlatformLlm::new(
+                        nasiko_llm_router::LlmRouterCtx {
+                            ledger: usage_tracker.ledger(),
+                            payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+                            ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
+                        },
+                    ),
+                )),
+                Arc::clone(&embedding_fallback),
             ));
         let routing_engine: Arc<dyn RoutingEngine> = Arc::new(
             nasiko_orchestrator::OssRoutingEngine::from_config(&config, http_client.clone())
@@ -675,6 +703,7 @@ impl AppState {
             batch_runner: Arc::new(crate::evals::runner::SwappableBatchRunner::unavailable(
                 "no container backend runs batch jobs on this server (EVAL_ENABLED is off)",
             )),
+            embedding_fallback,
             eval_jobs: Arc::new(tokio::sync::Notify::new()),
             build_tx,
             hitl_store,
@@ -832,6 +861,20 @@ impl AppState {
         ));
 
         state
+    }
+
+    /// Installs the embedding fallback, then rebuilds the MCP tool index. The index was built
+    /// with the state, before any fallback: its rows are at the provider's full width, while
+    /// every query from here on is in the fallback's smaller space, and vectors of different
+    /// widths score 0 against each other.
+    pub async fn install_embedding_fallback(
+        &self,
+        fallback: crate::llm_router::fallback_backend::EmbeddingFallback,
+    ) {
+        self.embedding_fallback.install(fallback);
+        if let Err(e) = self.mcp.search_index.rebuild(&self.db).await {
+            tracing::error!(%e, "tool search index rebuild after installing the embedding fallback failed");
+        }
     }
 
     /// Run one-time initialization: bootstrap admin user, spawn seed agents in background,

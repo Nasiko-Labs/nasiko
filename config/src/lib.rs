@@ -3,15 +3,15 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
+mod embedding_fallback;
 mod evals;
-mod harness_runs;
-mod preview;
 pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
+pub use embedding_fallback::{
+    EmbeddingFallbackConfig, STORAGE_TIME_PER_TEXT, embedding_storage_timeout,
+};
 pub use evals::EvalsConfig;
-pub use harness_runs::{HARNESS_RUN_MAX_SECS, HarnessRunLimits};
-pub use preview::PreviewDomain;
 pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
@@ -244,6 +244,9 @@ pub struct Config {
     pub coding_agent_ingest: CodingAgentIngestConfig,
     /// Replay evals run by this server (`EVAL_*`).
     pub evals: EvalsConfig,
+    /// 384-wide search and the local-model fallback while the embedding provider is down
+    /// (`EMBEDDING_FALLBACK`, `EMBEDDING_PROVIDER_TIMEOUT_SECS`, `EMBEDDING_BREAKER_OPEN_SECS`).
+    pub embedding_fallback: EmbeddingFallbackConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -394,10 +397,6 @@ pub struct Config {
     /// `coding_agent_turn_lease_secs` so a live turn never lets its own lock
     /// lapse mid-turn.
     pub coding_agent_lease_heartbeat_secs: u64,
-    /// How long a harness turn, and the background phase its subagents keep going after it, may
-    /// run (`HARNESS_TURN_TIMEOUT_SECS`, `HARNESS_BACKGROUND_MAX_SECS`,
-    /// `HARNESS_BACKGROUND_IDLE_SECS`). Checked at startup with the rest of the session lifecycle.
-    pub harness_runs: HarnessRunLimits,
     /// How many times the `direct_chat`/`agent_proxy`/`orchestrator` resume dispatcher re-sends a
     /// resume the agent answered with "task not found" before it concludes the agent lost the
     /// paused task (`agent_lost_task`). A round-robin Service can send the first attempt to a
@@ -548,11 +547,6 @@ pub struct Config {
     /// own static handler in normal deployments, so cross-origin access is
     /// opt-in only for split dev servers or external integrations.
     pub cors_allowed_origins: Vec<String>,
-    /// Where coding-session app previews are served, from `PREVIEW_BASE_DOMAIN`: each preview
-    /// is its own origin, `<session>-<port>.<domain>`, never the dashboard's. Unset (the
-    /// default), previews are off. Startup fails on a value that is not a host name, or when a
-    /// `CORS_ALLOWED_ORIGINS` origin is under it.
-    pub preview_base_domain: Option<PreviewDomain>,
     /// Lets an agent registered by URL (one this platform does not deploy) point
     /// at a loopback, private or link-local address (`AGENT_ALLOW_PRIVATE_URLS`,
     /// default off). The agent proxy forwards to that address on the caller's
@@ -1007,6 +1001,7 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
             evals: EvalsConfig::from_env(),
+            embedding_fallback: EmbeddingFallbackConfig::from_env()?,
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
@@ -1064,7 +1059,6 @@ impl Config {
             harness_image_prefix: env_or("HARNESS_IMAGE_PREFIX", "nasiko/harness-"),
             coding_agent_turn_lease_secs: env_parse("CODING_AGENT_TURN_LEASE_SECS", 60),
             coding_agent_lease_heartbeat_secs: env_parse("CODING_AGENT_LEASE_HEARTBEAT_SECS", 20),
-            harness_runs: HarnessRunLimits::from_env(),
             hitl_lost_task_retries: env_parse("HITL_LOST_TASK_RETRIES", 3),
             agent_state_ttl_days: env_parse("AGENT_STATE_TTL_DAYS", 7).clamp(1, 365),
             agent_state_max_body_bytes: env_parse("AGENT_STATE_MAX_BODY_BYTES", 1_048_576).max(1),
@@ -1150,10 +1144,6 @@ impl Config {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect(),
-            preview_base_domain: nonempty_env("PREVIEW_BASE_DOMAIN")
-                .map(|raw| PreviewDomain::parse(&raw))
-                .transpose()
-                .map_err(anyhow::Error::msg)?,
             agent_allow_private_urls: env_bool("AGENT_ALLOW_PRIVATE_URLS", false),
             mcp_private_networks: parse_private_networks(
                 std::env::var("MCP_PRIVATE_NETWORKS").ok().as_deref(),
@@ -1255,11 +1245,6 @@ impl Config {
             config.trace_usage_max_window_secs,
         )
         .map_err(anyhow::Error::msg)?;
-        preview::validate_trusted_origins(
-            config.preview_base_domain.as_ref(),
-            &config.cors_allowed_origins,
-        )
-        .map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 
@@ -1268,8 +1253,7 @@ impl Config {
     /// `coding_agent_idle_ttl_secs`, so a non-zero TTL below the grace could never
     /// be satisfied and would silently disable suspension. `0` (suspension off) is
     /// always valid. Also checks the lease/heartbeat pair, the call timeout against the session
-    /// token, a harness turn and its background phase against the sandbox token, and the agent
-    /// park window against the call timeout.
+    /// token, and the agent park window against the call timeout.
     pub fn validate_session_lifecycle(&self) -> Result<(), String> {
         validate_idle_ttl_covers_grace(
             self.coding_agent_idle_ttl_secs,
@@ -1280,7 +1264,6 @@ impl Config {
             self.coding_agent_lease_heartbeat_secs,
         )?;
         validate_call_timeout_within_session_token(self.agent_call_timeout_secs)?;
-        self.harness_runs.validate(self.agent_call_timeout_secs)?;
         validate_park_idle_covers_a_call(
             self.agent_park_idle_secs,
             park_idle_floor_secs(

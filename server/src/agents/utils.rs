@@ -197,7 +197,35 @@ async fn embed_updated_agent(
     };
 
     let result = match (saved_key, backend) {
-        (Some(key), _) => {
+        // The owner's own key, behind the same embedding fallback as platform calls.
+        (Some(key), Some(backend)) => {
+            let direct_model: String =
+                nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
+            let direct: nasiko_orchestrator::llm_backend::SharedLlmBackend = std::sync::Arc::new(
+                nasiko_orchestrator::direct_backend::DirectOpenAiBackend::new(
+                    reqwest::Client::new(),
+                    key,
+                    base_url,
+                ),
+            );
+            let routed = nasiko_orchestrator::vector_store::RoutedEmbedder {
+                backend: backend.wrap_embeddings(direct),
+                call: nasiko_orchestrator::llm_backend::LlmCallContext {
+                    user_id: owner_id,
+                    component: nasiko_orchestrator::llm_backend::PlatformComponent::AgentEmbedding
+                        .to_string(),
+                    session_id: None,
+                },
+            };
+            nasiko_orchestrator::vector_store::embed_and_store_agent_routed(
+                db,
+                &agent,
+                &routed,
+                &direct_model,
+            )
+            .await
+        }
+        (Some(key), None) => {
             let direct_model: String =
                 nasiko_orchestrator::providers::direct_embedding_model(&model, &base_url);
             nasiko_orchestrator::embed_and_store_agent(db, &agent, &key, &base_url, &direct_model)
