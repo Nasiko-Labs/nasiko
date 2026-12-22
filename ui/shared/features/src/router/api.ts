@@ -136,20 +136,6 @@ export function useCustomProviders() {
   })
 }
 
-/**
- * `GET /api/custom-providers?scope=managed`: every provider the caller manages, for the Providers page's All providers
- * view (workspace managers only, 403 otherwise). Configs keep the default list: no one routes through a member's provider.
- */
-export function useManagedCustomProviders(enabled: boolean) {
-  return useQuery({
-    queryKey: [...routerKeys.custom, 'managed'],
-    queryFn: ({ signal }) =>
-      apiData<CustomProvider[]>('/api/custom-providers?scope=managed', { signal }),
-    ...list,
-    enabled,
-  })
-}
-
 /** The provider catalog, shared with TokenOps (same key and type), refetched on focus here. */
 export function useCatalog(enabled = true) {
   return useQuery({ ...providersQuery, enabled, refetchOnWindowFocus: true })
@@ -287,7 +273,7 @@ export function useSaveConfig() {
           }),
     gcTime: 0,
     onSuccess: (_data, v) => {
-      if (v.body.secret_value) productEvent('llm_key_saved', { mode: v.mode })
+      if (v.body.secret_value) productEvent('llm_key_saved', { mode: v.mode, kind: 'config' })
     },
     onSettled: (data, _err, v) => {
       const hadKey = !!v.body.secret_value
@@ -456,6 +442,10 @@ export function useSaveCustomProvider() {
             body: JSON.stringify(v.body),
           }),
     gcTime: 0,
+    // A custom provider carries its own key: count it like a key saved on a config (the Model providers page).
+    onSuccess: (_data, v) => {
+      if (v.body.api_key) productEvent('llm_key_saved', { mode: v.mode, kind: 'custom_provider' })
+    },
     onSettled: () => afterCustomWrite(qc),
   })
 }
