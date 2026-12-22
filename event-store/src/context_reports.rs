@@ -13,6 +13,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "context_reports";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "created_at";
 pub const INDEXES: [&str; 3] = ["id", "user_id", "trace_id"];
 pub const COLUMNS: &str = "id, user_id, agent_id, session_id, trace_id, span_id, strategy, level, \
      budget::bigint AS budget, fallback, pool_messages::bigint AS pool_messages, pool_tokens, \

@@ -16,6 +16,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "flows";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "created_at";
 pub const INDEXES: [&str; 4] = ["flow_id", "session_id", "user_id", "root_agent_id"];
 pub const COLUMNS: &str = "id, flow_id, user_id, session_id, parent_flow_id, root_agent_id, \
     root_agent_name, title, status, max_depth_reached, total_invocations, total_tokens_used, \

@@ -20,6 +20,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "tool_calls";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "started_at";
 pub const BODIES: &str = "tool_call_bodies";
 pub const INDEXES: [&str; 3] = ["row_key", "user_id", "session_id"];
 pub const BODY_INDEXES: [&str; 2] = ["row_key", "user_id"];

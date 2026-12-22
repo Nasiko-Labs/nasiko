@@ -13,6 +13,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "flow_participants";
+/// The row's time. Participants are not tiered, so no cold dataset carries a zone map on it yet.
+pub const TIME_COLUMN: &str = "created_at";
 pub const INDEXES: [&str; 4] = ["flow_id", "agent_id", "user_id", "row_key"];
 pub const COLUMNS: &str = "fp.flow_id, fp.agent_id, fp.created_at, f.user_id";
 

@@ -510,8 +510,13 @@ impl EventStore {
             .map(|r| trace_usage::row_key(&r.trace_id, &r.agent_name))
             .collect();
         let batch = trace_usage::to_record_batch(&rows, batch_id)?;
-        let version =
-            cold::append(&self.uri(trace_usage::TABLE), batch, &trace_usage::INDEXES).await?;
+        let version = cold::append_indexed(
+            &self.uri(trace_usage::TABLE),
+            batch,
+            &trace_usage::INDEXES,
+            &[trace_usage::TIME_COLUMN],
+        )
+        .await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
             .bind(batch_id)
             .bind(version as i64)
@@ -561,10 +566,11 @@ impl EventStore {
         if let Some(b) = batches.bodies {
             cold::append(&self.uri(tool_calls::BODIES), b, &tool_calls::BODY_INDEXES).await?;
         }
-        let version = cold::append(
+        let version = cold::append_indexed(
             &self.uri(tool_calls::TABLE),
             batches.main,
             &tool_calls::INDEXES,
+            &[tool_calls::TIME_COLUMN],
         )
         .await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
@@ -659,7 +665,13 @@ impl EventStore {
 
         flows::sort_rows(&mut rows);
         let batch = flows::to_record_batch(&rows, batch_id)?;
-        let version = cold::append(&self.uri(flows::TABLE), batch, &flows::INDEXES).await?;
+        let version = cold::append_indexed(
+            &self.uri(flows::TABLE),
+            batch,
+            &flows::INDEXES,
+            &[flows::TIME_COLUMN],
+        )
+        .await?;
 
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
             .bind(batch_id)
@@ -1066,7 +1078,13 @@ impl EventStore {
         usc::sort_rows(&mut rows);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let batch = usc::to_record_batch(&rows, batch_id)?;
-        let version = cold::append(&self.uri(usc::TABLE), batch, &usc::INDEXES).await?;
+        let version = cold::append_indexed(
+            &self.uri(usc::TABLE),
+            batch,
+            &usc::INDEXES,
+            &[usc::TIME_COLUMN],
+        )
+        .await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
             .bind(batch_id)
             .bind(version as i64)
@@ -1144,10 +1162,11 @@ impl EventStore {
         token_savings::sort_rows(&mut rows);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let batch = token_savings::to_record_batch(&rows, batch_id)?;
-        let version = cold::append(
+        let version = cold::append_indexed(
             &self.uri(token_savings::TABLE),
             batch,
             &token_savings::INDEXES,
+            &[token_savings::TIME_COLUMN],
         )
         .await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
@@ -1290,10 +1309,11 @@ impl EventStore {
         context_reports::sort_rows(&mut rows);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let batch = context_reports::to_record_batch(&rows, batch_id)?;
-        let version = cold::append(
+        let version = cold::append_indexed(
             &self.uri(context_reports::TABLE),
             batch,
             &context_reports::INDEXES,
+            &[context_reports::TIME_COLUMN],
         )
         .await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
@@ -1547,7 +1567,13 @@ impl EventStore {
         token_usage::sort_rows(&mut rows);
         let ids: Vec<Uuid> = rows.iter().map(|r| r.id).collect();
         let batch = token_usage::to_record_batch(&rows, batch_id)?;
-        let version = cold::append(&self.uri(TABLE), batch, &token_usage::INDEXES).await?;
+        let version = cold::append_indexed(
+            &self.uri(TABLE),
+            batch,
+            &token_usage::INDEXES,
+            &[token_usage::TIME_COLUMN],
+        )
+        .await?;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
             .bind(batch_id)
             .bind(version as i64)
@@ -1655,7 +1681,13 @@ impl EventStore {
         if let Some(b) = batches.bodies {
             cold::append(&self.uri(cm::BODIES), b, &cm::BODY_INDEXES).await?;
         }
-        let version = cold::append(&self.uri(cm::TABLE), batches.main, &cm::INDEXES).await?;
+        let version = cold::append_indexed(
+            &self.uri(cm::TABLE),
+            batches.main,
+            &cm::INDEXES,
+            &[cm::TIME_COLUMN],
+        )
+        .await?;
         self.ensure_chat_fts().await;
         sqlx::query("UPDATE tier_batches SET lance_version = $2 WHERE batch_id = $1")
             .bind(batch_id)

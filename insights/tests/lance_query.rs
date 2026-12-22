@@ -4,9 +4,11 @@
 //! `cold_max` cutoff (INS-6), content-column exclusion (INS-8), and the typed result envelope.
 //!
 //! No Postgres is touched — the engine reads the cold tier through the event store, which needs a
-//! pool only to exist, never to connect. These run on the normal `cargo test` set.
+//! pool only to exist, never to connect. These run on the normal `cargo test` set, except
+//! `the_tool_reads_an_object_store_cold_path`, which needs an `s3://` or `gs://` root and is
+//! `#[ignore]`d (NAS-2064).
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use arrow_array::{
     ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
@@ -35,16 +37,41 @@ fn row_micros() -> i64 {
         .timestamp_micros()
 }
 
-/// An event store pointing at `cold_path` with a pool that never connects (the engine only reads
+/// Where the cold datasets live: a root path plus the object-store options needed to reach it
+/// (empty for a local directory, so a plain `&str` converts).
+#[derive(Clone, Default)]
+struct ColdRoot {
+    path: String,
+    opts: HashMap<String, String>,
+}
+
+impl From<&str> for ColdRoot {
+    fn from(path: &str) -> Self {
+        Self {
+            path: path.to_string(),
+            opts: HashMap::new(),
+        }
+    }
+}
+
+impl From<&ColdRoot> for ColdRoot {
+    fn from(root: &ColdRoot) -> Self {
+        root.clone()
+    }
+}
+
+/// An event store pointing at `cold` with a pool that never connects (the engine only reads
 /// Lance files; it never queries Postgres).
-fn store_at(cold_path: &str) -> EventStore {
+fn store_at(cold: impl Into<ColdRoot>) -> EventStore {
+    let cold = cold.into();
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://nasiko:nasiko@127.0.0.1:1/none")
         .expect("lazy pool");
     EventStore::new(
         pool,
         TieringConfig {
-            cold_path: cold_path.to_string(),
+            cold_path: cold.path,
+            storage_options: cold.opts,
             ..Default::default()
         },
     )
@@ -52,12 +79,15 @@ fn store_at(cold_path: &str) -> EventStore {
 
 /// Write `n` rows of `dataset`: the given columns as given, the time columns at [`row_micros`], and
 /// every other column a filler value.
-async fn write_rows(cold_path: &str, dataset: &str, n: usize, given: Vec<(&str, ArrayRef)>) {
-    let schema = (LANCE_DATASETS
-        .iter()
-        .find(|d| d.name == dataset)
-        .unwrap()
-        .schema)();
+async fn write_rows(
+    cold: impl Into<ColdRoot>,
+    dataset: &str,
+    n: usize,
+    given: Vec<(&str, ArrayRef)>,
+) {
+    let cold = cold.into();
+    let spec = LANCE_DATASETS.iter().find(|d| d.name == dataset).unwrap();
+    let schema = (spec.schema)();
     let arrays: Vec<ArrayRef> = schema
         .fields()
         .iter()
@@ -70,8 +100,12 @@ async fn write_rows(cold_path: &str, dataset: &str, n: usize, given: Vec<(&str, 
         })
         .collect();
     let batch = RecordBatch::try_new(schema.clone(), arrays).expect("batch");
-    let uri = cold::dataset_uri(cold_path, dataset);
-    cold::append(uri.as_str(), batch, &["user_id"])
+    let loc = cold::Loc {
+        uri: cold::dataset_uri(&cold.path, dataset),
+        opts: cold.opts,
+    };
+    // The dataset's own indexes, as the tiering writer builds them.
+    cold::append_indexed(loc, batch, spec.indexes, &[spec.time_column])
         .await
         .expect("write cold dataset");
 }
@@ -82,7 +116,7 @@ fn strings(values: &[&str]) -> ArrayRef {
 
 /// Write a two-row `trace_usage` dataset: trace `t-a` for user A costing 1.0, trace `t-b` for user
 /// B costing 2.0.
-async fn write_two_users(cold_path: &str) {
+async fn write_two_users(cold_path: impl Into<ColdRoot>) {
     let a = Uuid::from_u128(USER_A).to_string();
     let b = Uuid::from_u128(USER_B).to_string();
     write_rows(
@@ -100,7 +134,7 @@ async fn write_two_users(cold_path: &str) {
 }
 
 /// Write three `tool_calls` rows: two in user A's trace `t-a`, one in user B's trace `t-b`.
-async fn write_tool_calls(cold_path: &str) {
+async fn write_tool_calls(cold_path: impl Into<ColdRoot>) {
     let a = Uuid::from_u128(USER_A).to_string();
     let b = Uuid::from_u128(USER_B).to_string();
     write_rows(
@@ -753,4 +787,338 @@ async fn an_all_users_range_over_31_days_is_refused() {
     )
     .await
     .expect("a member's own five months run");
+}
+
+/// The object-store root for [`the_tool_reads_an_object_store_cold_path`]: `INSIGHTS_TEST_COLD_PATH`
+/// plus a fresh prefix per run, with the same options the server builds for an `s3://` cold path
+/// (`oss/server/src/state.rs::cold_storage_options`), read from the same `S3_*` variables. A
+/// `gs://` path gets no options: GCS reads Application Default Credentials.
+fn object_store_root() -> ColdRoot {
+    let base = std::env::var("INSIGHTS_TEST_COLD_PATH").expect(
+        "set INSIGHTS_TEST_COLD_PATH to an s3:// or gs:// root, e.g. s3://nasiko/insights-test",
+    );
+    let path = format!("{}/{}", base.trim_end_matches('/'), Uuid::new_v4());
+    let mut opts = HashMap::new();
+    if path.starts_with("s3://") {
+        let env = |key: &str, default: &str| std::env::var(key).unwrap_or_else(|_| default.into());
+        let endpoint = env("S3_ENDPOINT", "http://localhost:9000");
+        for (k, v) in [
+            ("aws_access_key_id", env("S3_ACCESS_KEY", "nasiko")),
+            ("aws_secret_access_key", env("S3_SECRET_KEY", "nasiko123")),
+            ("aws_region", env("S3_REGION", "us-east-1")),
+            ("allow_http", endpoint.starts_with("http://").to_string()),
+            ("aws_endpoint", endpoint),
+            ("aws_virtual_hosted_style_request", "false".into()),
+        ] {
+            opts.insert(k.to_string(), v);
+        }
+    }
+    ColdRoot { path, opts }
+}
+
+/// NAS-2064 (TECH-2026-050 A7): the tool on a real object store, not a temp directory. The
+/// `trace_usage` rows go in over three appends, as daily tiering writes them, so the BTREE index is
+/// built on the first and brought up to date over the object store on the others. Then the same
+/// guarantees the local tests prove: scope, the `cold_max` cutoff, a join, and the scope filter
+/// pushed into the Lance scan.
+#[tokio::test]
+#[ignore = "needs object storage: set INSIGHTS_TEST_COLD_PATH (and S3_* for s3://)"]
+async fn the_tool_reads_an_object_store_cold_path() {
+    let root = object_store_root();
+    let a = Uuid::from_u128(USER_A).to_string();
+    let b = Uuid::from_u128(USER_B).to_string();
+    for (user, trace, cost) in [(&a, "t-a", 1.0), (&b, "t-b", 2.0), (&a, "t-a", 4.0)] {
+        write_rows(
+            &root,
+            "trace_usage",
+            1,
+            vec![
+                ("user_id", strings(&[user])),
+                ("trace_id", strings(&[trace])),
+                ("cost_usd", Arc::new(Float64Array::from(vec![cost]))),
+            ],
+        )
+        .await;
+    }
+    write_tool_calls(&root).await;
+    let store = store_at(&root);
+    let member = Scope::member(Uuid::from_u128(USER_A));
+
+    let own = run(&store, &bounds_future(), &spend_by_user(), &member)
+        .await
+        .expect("a member's query runs on the object store");
+    assert_eq!(
+        own.rows.len(),
+        1,
+        "member sees only their row: {:?}",
+        own.rows
+    );
+    assert_eq!(own.rows[0]["user_id"], serde_json::json!(a));
+    assert_eq!(
+        own.rows[0]["cost"],
+        serde_json::json!(5.0),
+        "both of A's appends"
+    );
+
+    let all = run(
+        &store,
+        &bounds_future(),
+        &spend_bounded(),
+        &Scope::superuser(),
+    )
+    .await
+    .expect("a bounded superuser query runs");
+    assert_eq!(
+        all.rows.len(),
+        2,
+        "a superuser sees both users: {:?}",
+        all.rows
+    );
+
+    let before_rows = TierBounds::new([(
+        "trace_usage".to_string(),
+        Utc.with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap(),
+    )]);
+    let cut = run(&store, &before_rows, &spend_bounded(), &Scope::superuser())
+        .await
+        .expect("query runs");
+    assert!(
+        cut.rows.is_empty(),
+        "rows after cold_max leak: {:?}",
+        cut.rows
+    );
+
+    let join = LanceQueryInput {
+        sql: "SELECT tu.trace_id, count(tc.call_id) AS calls \
+              FROM trace_usage tu JOIN tool_calls tc ON tc.trace_id = tu.trace_id \
+              WHERE tu.started_at > now() - interval '3650 days' \
+                AND tc.started_at > now() - interval '3650 days' \
+              GROUP BY tu.trace_id"
+            .to_string(),
+        validate: false,
+    };
+    let joined = run(&store, &bounds_future(), &join, &member)
+        .await
+        .expect("a member's join runs on the object store");
+    assert_eq!(joined.rows.len(), 1, "{:?}", joined.rows);
+    assert_eq!(joined.rows[0]["trace_id"], "t-a");
+    // Two `trace_usage` rows for t-a times two `tool_calls` rows.
+    assert_eq!(joined.rows[0]["calls"], 4);
+
+    let explain = LanceQueryInput {
+        sql: format!("EXPLAIN {}", spend_by_user().sql),
+        validate: false,
+    };
+    let plan = run(&store, &bounds_future(), &explain, &member)
+        .await
+        .expect("explain runs");
+    let physical = plan
+        .rows
+        .iter()
+        .find(|r| r["plan_type"] == "physical_plan")
+        .and_then(|r| r["plan"].as_str())
+        .expect("a physical plan");
+    let scan = physical
+        .lines()
+        .find(|l| l.contains("LanceRead") || l.contains("FilteredRead") || l.contains("LanceScan"))
+        .unwrap_or_else(|| panic!("no Lance scan in:\n{physical}"));
+    assert!(
+        scan.contains(&a),
+        "scope not pushed into the scan:\n{physical}"
+    );
+    eprintln!("physical plan on {}:\n{physical}", root.path);
+}
+
+/// The physical plan of `sql` under `scope`: every line, so a test can find the Lance scan and
+/// the index query under it.
+async fn physical_plan(store: &EventStore, sql: &str, scope: &Scope) -> String {
+    let explain = LanceQueryInput {
+        sql: format!("EXPLAIN {sql}"),
+        validate: false,
+    };
+    let res = run(store, &bounds_future(), &explain, scope)
+        .await
+        .unwrap_or_else(|e| panic!("explain of {sql} fails: {e:?}"));
+    res.rows
+        .iter()
+        .find(|r| r["plan_type"] == "physical_plan")
+        .and_then(|r| r["plan"].as_str())
+        .expect("a physical plan")
+        .to_string()
+}
+
+/// NAS-2064 (TECH-2026-050 A7): the scope filter and the key filters an agent adds are answered by
+/// the dataset's BTREE indexes, not by reading every row. Each case names the index lookups its
+/// `ScalarIndexQuery` must hold: a member's `=`, an admin's `IN (...) OR IS NULL` (members plus
+/// unattributed rows), a key filter combined with either, an `OR` across two indexed columns, a
+/// `LIKE` prefix, and both sides of a join.
+#[tokio::test]
+async fn scope_and_key_filters_are_answered_by_btree_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    let a = Uuid::from_u128(USER_A).to_string();
+    let b = Uuid::from_u128(USER_B).to_string();
+    let agent = Uuid::from_u128(0xA6).to_string();
+    write_rows(
+        cold_path,
+        "trace_usage",
+        3,
+        vec![
+            (
+                "user_id",
+                Arc::new(StringArray::from(vec![
+                    Some(a.as_str()),
+                    Some(b.as_str()),
+                    None,
+                ])),
+            ),
+            ("agent_id", strings(&[&agent, &agent, ""])),
+            ("session_id", strings(&["s1", "s2", "s3"])),
+            ("trace_id", strings(&["t-a", "t-b", "t-x"])),
+        ],
+    )
+    .await;
+    write_tool_calls(cold_path).await;
+    let store = store_at(cold_path);
+    let member = Scope::member(Uuid::from_u128(USER_A));
+    let admin = Scope::members(vec![Uuid::from_u128(USER_A), Uuid::from_u128(USER_B)]);
+    let superuser = Scope::superuser();
+    let window = "started_at >= TIMESTAMP '2024-02-15 00:00:00' \
+                  AND started_at < TIMESTAMP '2024-03-15 00:00:00'";
+    let count =
+        |filter: &str| format!("SELECT count(*) AS n FROM trace_usage WHERE {window}{filter}");
+    let cases: Vec<(&str, &Scope, String, Vec<String>)> = vec![
+        (
+            "member scope",
+            &member,
+            count(""),
+            vec![format!("user_id = {a}")],
+        ),
+        (
+            "admin scope",
+            &admin,
+            count(""),
+            vec![
+                format!("user_id = {a}"),
+                format!("user_id = {b}"),
+                "user_id IS NULL".into(),
+            ],
+        ),
+        (
+            "member scope and agent_id",
+            &member,
+            count(&format!(" AND agent_id = '{agent}'")),
+            vec![format!("user_id = {a}"), format!("agent_id = {agent}")],
+        ),
+        (
+            "admin scope and session_id",
+            &admin,
+            count(" AND session_id = 's1'"),
+            vec!["user_id IS NULL".into(), "session_id = s1".into()],
+        ),
+        (
+            "agent_id OR session_id",
+            &superuser,
+            count(&format!(" AND (agent_id = '{agent}' OR session_id = 's3')")),
+            vec![format!("agent_id = {agent}"), "session_id = s3".into()],
+        ),
+        (
+            "session_id LIKE prefix",
+            &superuser,
+            count(" AND session_id LIKE 's1%'"),
+            vec!["session_id LIKE 's1%'".into()],
+        ),
+    ];
+    for (label, scope, sql, lookups) in cases {
+        let plan = physical_plan(&store, &sql, scope).await;
+        let index = plan
+            .lines()
+            .find(|l| l.contains("ScalarIndexQuery"))
+            .unwrap_or_else(|| panic!("{label}: no index lookup, a full scan:\n{plan}"));
+        for lookup in lookups {
+            assert!(
+                index.contains(&lookup),
+                "{label}: `{lookup}` not answered by an index:\n{plan}"
+            );
+        }
+    }
+
+    // A join: each side reads its own dataset through the member's scope, and each scan looks the
+    // member up in that dataset's own `user_id` index.
+    let join = "SELECT count(*) AS n FROM trace_usage tu JOIN tool_calls tc ON tc.trace_id = tu.trace_id \
+                WHERE tu.started_at >= TIMESTAMP '2024-02-15 00:00:00' \
+                  AND tc.started_at >= TIMESTAMP '2024-02-15 00:00:00'";
+    let plan = physical_plan(&store, join, &member).await;
+    let lookups = plan
+        .lines()
+        .filter(|l| l.contains("ScalarIndexQuery") && l.contains(&format!("user_id = {a}")))
+        .count();
+    assert_eq!(
+        lookups, 2,
+        "both sides of the join use their index:\n{plan}"
+    );
+}
+
+/// NAS-2135: a time bound alone skips the data outside it. Two appends, as two tiering runs write
+/// them: a thousand rows from 2021 and a thousand from 2024. A superuser's one-month query in 2024
+/// has no key filter, so only the time column's zone map can narrow the scan: it must read the
+/// 2024 rows and not the 2021 ones, and say so in its plan.
+#[tokio::test]
+async fn a_time_bound_alone_skips_the_rows_outside_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    let a = Uuid::from_u128(USER_A).to_string();
+    let n = 1000;
+    for year in [2021, 2024] {
+        let at = Utc.with_ymd_and_hms(year, 3, 1, 0, 0, 0).unwrap();
+        write_rows(
+            cold_path,
+            "trace_usage",
+            n,
+            vec![
+                ("user_id", strings(&vec![a.as_str(); n])),
+                (
+                    "started_at",
+                    Arc::new(
+                        TimestampMicrosecondArray::from(vec![at.timestamp_micros(); n])
+                            .with_timezone("UTC"),
+                    ),
+                ),
+            ],
+        )
+        .await;
+    }
+    let store = store_at(cold_path);
+    let sql = "SELECT count(*) AS n FROM trace_usage \
+               WHERE started_at >= TIMESTAMP '2024-02-15 00:00:00' \
+                 AND started_at < TIMESTAMP '2024-03-15 00:00:00'";
+    let superuser = Scope::superuser();
+
+    let res = run(
+        &store,
+        &bounds_future(),
+        &LanceQueryInput {
+            sql: sql.to_string(),
+            validate: false,
+        },
+        &superuser,
+    )
+    .await
+    .expect("a one-month superuser query runs");
+    assert_eq!(res.rows[0]["n"], 1000, "{:?}", res.rows);
+    assert_eq!(
+        res.meta.scanned_rows,
+        Some(1000),
+        "the 2021 rows were read too: the time bound did not prune the scan"
+    );
+
+    let plan = physical_plan(&store, sql, &superuser).await;
+    let index = plan
+        .lines()
+        .find(|l| l.contains("ScalarIndexQuery"))
+        .unwrap_or_else(|| panic!("no index lookup for the time bound:\n{plan}"));
+    assert!(
+        index.contains(&cold::zone_map_index_name("started_at")),
+        "the time bound is not answered by the zone map:\n{plan}"
+    );
 }

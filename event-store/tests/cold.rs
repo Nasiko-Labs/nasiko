@@ -179,3 +179,72 @@ async fn s3_round_trip() {
         .unwrap();
     assert_eq!(cold::count(&loc, "user_id IS NOT NULL").await.unwrap(), 15);
 }
+
+/// NAS-2135: a dataset written before its table had a zone map gets one on its next append,
+/// built over every row, and keeps its BTREE index. Every cold dataset written before the fix is in
+/// this state, so this is how production gains time pruning. Names are deduplicated: an index can
+/// be listed once per segment after an append.
+#[tokio::test(flavor = "multi_thread")]
+async fn append_builds_a_missing_zone_map_on_an_existing_dataset() {
+    use arrow_array::{RecordBatch, StringArray, TimestampMicrosecondArray};
+    use arrow_schema::{DataType, Field, Schema, TimeUnit};
+    use lance::index::DatasetIndexExt;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let uri = cold::dataset_uri(dir.path().to_str().unwrap(), "evo");
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("user_id", DataType::Utf8, false),
+        Field::new(
+            "ts",
+            DataType::Timestamp(TimeUnit::Microsecond, Some("UTC".into())),
+            false,
+        ),
+    ]));
+    let batch = |user: &str, micros: i64| {
+        RecordBatch::try_new(
+            schema.clone(),
+            vec![
+                Arc::new(StringArray::from(vec![user])),
+                Arc::new(TimestampMicrosecondArray::from(vec![micros]).with_timezone("UTC")),
+            ],
+        )
+        .unwrap()
+    };
+
+    // Before the fix: BTREE indexes only.
+    cold::append(&uri, batch("a", 1), &["user_id"])
+        .await
+        .unwrap();
+    // After: the same table now also wants a zone map on its time column.
+    cold::append_indexed(&uri, batch("b", 2), &["user_id"], &["ts"])
+        .await
+        .unwrap();
+
+    let ds = cold::open(&uri).await.unwrap().expect("dataset exists");
+    let mut names: Vec<String> = ds
+        .load_indices()
+        .await
+        .unwrap()
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    assert_eq!(
+        names,
+        vec![
+            cold::zone_map_index_name("ts"),
+            cold::btree_index_name("user_id")
+        ]
+    );
+    assert_eq!(
+        cold::count(
+            &uri,
+            "ts >= arrow_cast(1, 'Timestamp(Microsecond, Some(\"UTC\"))')"
+        )
+        .await
+        .unwrap(),
+        2
+    );
+}

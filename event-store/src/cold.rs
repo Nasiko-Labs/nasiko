@@ -15,7 +15,10 @@ use lance::{
     },
     index::DatasetIndexExt,
 };
-use lance_index::{IndexType, scalar::ScalarIndexParams};
+use lance_index::{
+    IndexType,
+    scalar::{BuiltinIndexType, ScalarIndexParams},
+};
 use lance_io::object_store::{ObjectStoreParams, StorageOptionsAccessor};
 
 /// `<root>/<table>.lance`.
@@ -68,12 +71,27 @@ pub async fn open(loc: impl Into<Loc>) -> Result<Option<Dataset>> {
     }
 }
 
-/// Appends one batch (creating the dataset and its BTREE indexes on first write).
-/// Returns the new Lance version.
+/// Appends one batch with a BTREE index on each of `index_columns`. Returns the new Lance version.
 pub async fn append(
     loc: impl Into<Loc>,
     batch: RecordBatch,
     index_columns: &[&str],
+) -> Result<u64> {
+    append_indexed(loc, batch, index_columns, &[]).await
+}
+
+/// Appends one batch, creating the dataset on first write, with a BTREE index on each of
+/// `index_columns` and a zone map on each of `zone_map_columns`. Returns the new Lance version.
+///
+/// An index the dataset lacks is built over every row, so one added to a table's list reaches the
+/// datasets written before it on their next append; the others are brought up to date with the
+/// new fragments. A zone map keeps each zone's min and max, so a range filter on a time column
+/// skips the zones outside it instead of reading every row (NAS-2135).
+pub async fn append_indexed(
+    loc: impl Into<Loc>,
+    batch: RecordBatch,
+    index_columns: &[&str],
+    zone_map_columns: &[&str],
 ) -> Result<u64> {
     let loc = loc.into();
     let mut existing = open(&loc).await?;
@@ -98,22 +116,60 @@ pub async fn append(
         ..Default::default()
     };
     let mut ds = Dataset::write(reader, &loc.uri, Some(params)).await?;
-    if existing.is_none() {
-        for col in index_columns {
-            ds.create_index(
-                &[*col],
-                IndexType::BTree,
-                None,
-                &ScalarIndexParams::default(),
-                true,
-            )
-            .await?;
-        }
-    } else {
-        // New fragments are scanned, not indexed, until this runs (TRD §8).
+    create_missing_indexes(&mut ds, index_columns, zone_map_columns).await?;
+    if existing.is_some() {
+        // New fragments are scanned, not indexed, until this runs (TRD §8). It also covers the
+        // indexes built outside this list, such as the full-text ones.
         ds.optimize_indices(&Default::default()).await?;
     }
     Ok(ds.version().version)
+}
+
+/// Name of the BTREE index on `column` (Lance's default name, which the first indexes got).
+pub fn btree_index_name(column: &str) -> String {
+    format!("{column}_idx")
+}
+
+/// Name of the zone map on `column`.
+pub fn zone_map_index_name(column: &str) -> String {
+    format!("{column}_zone")
+}
+
+/// Builds each wanted index the dataset does not have yet.
+async fn create_missing_indexes(
+    ds: &mut Dataset,
+    index_columns: &[&str],
+    zone_map_columns: &[&str],
+) -> Result<()> {
+    let have: Vec<String> = ds
+        .load_indices()
+        .await?
+        .iter()
+        .map(|i| i.name.clone())
+        .collect();
+    let wanted = index_columns
+        .iter()
+        .map(|c| {
+            (
+                *c,
+                IndexType::BTree,
+                BuiltinIndexType::BTree,
+                btree_index_name(c),
+            )
+        })
+        .chain(zone_map_columns.iter().map(|c| {
+            let name = zone_map_index_name(c);
+            (*c, IndexType::ZoneMap, BuiltinIndexType::ZoneMap, name)
+        }));
+    for (column, index_type, builtin, name) in wanted {
+        if have.contains(&name) {
+            continue;
+        }
+        let params = ScalarIndexParams::for_builtin(builtin);
+        ds.create_index(&[column], index_type, Some(name), &params, true)
+            .await?;
+    }
+    Ok(())
 }
 
 /// Columns in `incoming` that the dataset lacks. Pure, unit-tested.

@@ -13,6 +13,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "user_setting_changes";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "changed_at";
 pub const INDEXES: [&str; 2] = ["id", "user_id"];
 pub const COLUMNS: &str = "id, user_id, field, from_value, to_value, changed_at";
 

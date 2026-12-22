@@ -16,6 +16,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "trace_usage";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "started_at";
 pub const INDEXES: [&str; 4] = ["user_id", "agent_id", "session_id", "row_key"];
 
 #[derive(Debug, Clone, PartialEq, sqlx::FromRow)]

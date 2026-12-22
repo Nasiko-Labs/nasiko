@@ -17,6 +17,8 @@ use rust_decimal::Decimal;
 use uuid::Uuid;
 
 pub const TABLE: &str = "token_usage";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "created_at";
 /// Scalar indexes of the cold dataset (user erasure, agent and session lookups).
 pub const INDEXES: [&str; 3] = ["user_id", "agent_id", "session_id"];
 const COST_SCALE: u32 = 8;

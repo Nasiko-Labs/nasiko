@@ -15,6 +15,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "token_savings";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "created_at";
 pub const INDEXES: [&str; 3] = ["id", "user_id", "flow_id"];
 pub const COLUMNS: &str = "id, user_id, agent_id, flow_id, session_id, provider, model, layer, \
      program, bytes_before, bytes_after, saved_input_tokens, saved_output_tokens, saved_cost_usd, \

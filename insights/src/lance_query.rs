@@ -1459,6 +1459,71 @@ fn valid_columns(guarded: &Guarded) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// The functions the shared allow-list ([`ALLOWED_FUNCTIONS`], written for Postgres) names that
+    /// DataFusion does not have, so on the cold tier they pass the guard and fail at planning with
+    /// "Invalid function" (NAS-2064). Cold-tier equivalents: `var_samp` for `variance`,
+    /// `percentile_cont` or `approx_percentile_cont` for `percentile_disc`, `bool_and` for
+    /// `every`, `ceil` for `ceiling`, `%` for `mod`, `signum` for `sign`, `/` on integers for
+    /// `div`, `make_date` / `to_timestamp` for `make_timestamp`, subtraction for `age`.
+    const NOT_IN_DATAFUSION: &[&str] = &[
+        "variance",
+        "percentile_disc",
+        "mode",
+        "every",
+        "age",
+        "make_timestamp",
+        // `EXTRACT(field FROM ts)` is syntax, not a call, and works; only the call form does not.
+        "extract",
+        "ceiling",
+        "mod",
+        "sign",
+        "div",
+        "format",
+    ];
+
+    /// Every function the Lance guard lets through is one DataFusion can run, apart from the
+    /// documented gaps. A new name in the shared list, or a DataFusion upgrade that adds one of
+    /// the gaps, fails here so the list and the gaps are looked at again.
+    #[test]
+    fn every_allowed_function_runs_on_datafusion_but_the_documented_gaps() {
+        let state = session().state();
+        let known = |f: &str| {
+            state.scalar_functions().contains_key(f)
+                || state.aggregate_functions().contains_key(f)
+                || state.window_functions().contains_key(f)
+        };
+        let missing: Vec<&str> = ALLOWED_FUNCTIONS
+            .iter()
+            .chain(EXTRA_FUNCTIONS)
+            .copied()
+            .filter(|f| !known(f))
+            .collect();
+        assert_eq!(missing, NOT_IN_DATAFUSION);
+    }
+
+    /// `to_char` exists on both tiers but takes different patterns: DataFusion's are chrono
+    /// (`%Y-%m`), Postgres's are `YYYY-MM`. A Postgres pattern on the cold tier is not an error,
+    /// it comes back as the literal pattern text (NAS-2064).
+    #[tokio::test]
+    async fn to_char_on_the_cold_tier_takes_chrono_patterns_not_postgres_ones() {
+        let one = |sql: &'static str| async move {
+            let batches = session().sql(sql).await.unwrap().collect().await.unwrap();
+            datafusion::arrow::util::pretty::pretty_format_batches(&batches)
+                .unwrap()
+                .to_string()
+        };
+        assert!(
+            one("SELECT to_char(TIMESTAMP '2024-03-01', '%Y-%m') AS v")
+                .await
+                .contains("2024-03")
+        );
+        assert!(
+            one("SELECT to_char(TIMESTAMP '2024-03-01', 'YYYY-MM') AS v")
+                .await
+                .contains("YYYY-MM")
+        );
+    }
+
     fn err(sql: &str) -> QueryError {
         guard(sql).expect_err("should be rejected")
     }

@@ -27,6 +27,8 @@ use chrono::{DateTime, Utc};
 use uuid::Uuid;
 
 pub const TABLE: &str = "chat_messages";
+/// The row's time: range filters on it are pruned by the dataset's zone map.
+pub const TIME_COLUMN: &str = "timestamp";
 pub const BODIES: &str = "chat_message_bodies";
 pub const INDEXES: [&str; 3] = ["id", "session_id", "user_id"];
 pub const BODY_INDEXES: [&str; 2] = ["id", "user_id"];
