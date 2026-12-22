@@ -17,6 +17,8 @@ use serde_json::json;
 use uuid::Uuid;
 
 use crate::auth::Claims;
+use crate::coding::proxy::CodingAgentKind;
+use crate::sessions::profile::{dialect, takes_effort};
 use crate::state::AppState;
 
 const EFFORTS: [&str; 3] = ["low", "medium", "high"];
@@ -83,6 +85,8 @@ struct Choices {
     decided_by: DecidedBy,
     models: Vec<ModelRef>,
     default: Option<ModelRef>,
+    /// What the chat's harness can be told to spend; empty for any other chat.
+    efforts: Vec<&'static str>,
 }
 
 impl Choices {
@@ -91,7 +95,19 @@ impl Choices {
             decided_by,
             models: Vec::new(),
             default: None,
+            efforts: Vec::new(),
         }
+    }
+
+    /// A coding session can run only models on its harness's provider dialect: offer just those,
+    /// and the efforts when the harness has a setting for one.
+    fn for_harness(mut self, kind: CodingAgentKind) -> Self {
+        let dialect = dialect(kind);
+        self.models.retain(|m| m.provider == dialect);
+        if takes_effort(kind) {
+            self.efforts = EFFORTS.to_vec();
+        }
+        self
     }
 
     /// Whether `model` may be set for this chat.
@@ -125,19 +141,47 @@ async fn choices(
         .choices_for(agent_id, caller)
         .await
         .map_err(IntoResponse::into_response)?;
-    Ok(match answer {
+    let choices = match answer {
         GrantChoices::None => Choices::without_models(DecidedBy::Nobody),
         GrantChoices::Open { models, default } => Choices {
             decided_by: DecidedBy::You,
             models: models.into_iter().map(ModelRef::from).collect(),
             default: Some(default.into()),
+            efforts: Vec::new(),
         },
         GrantChoices::AgentDecides { model } => Choices {
             decided_by: DecidedBy::Agent,
             models: Vec::new(),
             default: Some(model.into()),
+            efforts: Vec::new(),
         },
+    };
+    Ok(match harness_kind(state, agent_id).await? {
+        Some(kind) => choices.for_harness(kind),
+        None => choices,
     })
+}
+
+/// The harness `agent_id` runs when it is a harness agent; `None` for no agent or a framework
+/// agent.
+async fn harness_kind(
+    state: &AppState,
+    agent_id: Option<Uuid>,
+) -> Result<Option<CodingAgentKind>, Response> {
+    let Some(agent_id) = agent_id else {
+        return Ok(None);
+    };
+    let harness_id: Option<String> = sqlx::query_scalar(
+        "SELECT harness_id FROM agents WHERE id = $1 AND deleted_at IS NULL",
+    )
+    .bind(agent_id)
+    .fetch_optional(&state.db)
+    .await
+    .map_err(|e| internal("model pick: read the agent's harness", e))?
+    .flatten();
+    Ok(harness_id
+        .as_deref()
+        .and_then(|id| CodingAgentKind::from_harness_id(id).ok()))
 }
 
 fn check_effort(effort: &str) -> Result<(), Response> {
@@ -184,7 +228,6 @@ struct PickView {
     decided_by: DecidedBy,
     models: Vec<ModelRef>,
     default: Option<ModelRef>,
-    // Empty until the efforts a model supports are known.
     efforts: Vec<&'static str>,
     pick: Pick,
 }
@@ -203,7 +246,7 @@ fn view(choices: Choices, model: Option<String>, effort: Option<String>) -> Resp
             decided_by: choices.decided_by,
             models: choices.models,
             default: choices.default,
-            efforts: Vec::new(),
+            efforts: choices.efforts,
             pick: Pick {
                 model,
                 effort,

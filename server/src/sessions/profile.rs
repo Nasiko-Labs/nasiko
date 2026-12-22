@@ -68,7 +68,8 @@ impl ModelChoice {
 }
 
 /// The provider and model of the key grant that covers `agent_id` for `owner`, which the router
-/// runs instead of any config; else of the LLM config the router resolves for `agent_id` (the
+/// runs instead of any config (`model_pick`, the model its owner picked for the chat, is the
+/// grant's hint for which of its models to run); else of the LLM config the router resolves for `agent_id` (the
 /// config attached to the agent, else its owner's default: `nasiko_llm_router`'s registry); else
 /// the platform default. For a session bound to the user's own harness agent that is the user's
 /// choice.
@@ -82,10 +83,11 @@ pub async fn model_choice_for_agent(
     grants: &dyn KeyGrants,
     agent_id: Uuid,
     owner: Uuid,
+    model_pick: Option<&str>,
     gateway: &GatewayConfig,
 ) -> ModelChoice {
     let platform = ModelChoice::platform_default(gateway);
-    match grants.outlook_for(agent_id, owner, None).await {
+    match grants.outlook_for(agent_id, owner, model_pick).await {
         Ok(GrantOutlook::Granted(grant)) => {
             return ModelChoice {
                 provider: grant.provider,
@@ -176,6 +178,41 @@ impl HarnessProfile {
     }
 }
 
+/// How hard a harness should reason, as the chat's owner picked it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Effort {
+    Low,
+    Medium,
+    High,
+}
+
+impl Effort {
+    /// `None` for anything but the three values a chat may store.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "low" => Some(Self::Low),
+            "medium" => Some(Self::Medium),
+            "high" => Some(Self::High),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
+}
+
+/// Whether `kind` has an effort setting the platform can write. OpenCode has none we can
+/// verify for the config shape rendered here (its documented effort settings live under the
+/// newer `providers` key), so it is left out rather than written by guess.
+pub fn takes_effort(kind: CodingAgentKind) -> bool {
+    matches!(kind, CodingAgentKind::Codex | CodingAgentKind::ClaudeCode)
+}
+
 /// What [`render`] needs.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileInputs<'a> {
@@ -185,6 +222,8 @@ pub struct ProfileInputs<'a> {
     /// The router's base URL as the sandbox reaches it (no `/v1`).
     pub llm_base_url: &'a str,
     pub hitl: bool,
+    /// The effort the chat's owner picked; written only for a harness that [`takes_effort`].
+    pub effort: Option<Effort>,
 }
 
 /// Renders the profile for one harness kind.
@@ -198,7 +237,7 @@ pub fn render(inputs: ProfileInputs<'_>) -> HarnessProfile {
 }
 
 /// The provider dialect a harness speaks to the router, by the router's provider label.
-fn dialect(kind: CodingAgentKind) -> &'static str {
+pub(crate) fn dialect(kind: CodingAgentKind) -> &'static str {
     match kind {
         CodingAgentKind::OpenCode | CodingAgentKind::Codex | CodingAgentKind::Nasiko => "openai",
         CodingAgentKind::ClaudeCode => "anthropic",
@@ -303,6 +342,12 @@ fn codex(inputs: ProfileInputs<'_>) -> HarnessProfile {
     if let Some(model) = model_for(&inputs) {
         content.push_str(&format!("model = {}\n", toml_string(&model)));
     }
+    if let Some(effort) = inputs.effort {
+        content.push_str(&format!(
+            "model_reasoning_effort = {}\n",
+            toml_string(effort.as_str())
+        ));
+    }
     if let Some(base_url) = base_url {
         content.push_str(&format!(
             "\n[model_providers.{CODEX_PROVIDER}]\nname = {}\nbase_url = {}\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n",
@@ -321,7 +366,8 @@ fn codex(inputs: ProfileInputs<'_>) -> HarnessProfile {
 }
 
 /// Claude Code: env only. It reads `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` from the base env;
-/// this names the model and keeps it from calling anything but the router.
+/// this names the model and the effort (`CLAUDE_CODE_EFFORT_LEVEL`) and keeps it from calling
+/// anything but the router.
 fn claude_code(inputs: ProfileInputs<'_>) -> HarnessProfile {
     let mut env = HashMap::from([(
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
@@ -329,6 +375,12 @@ fn claude_code(inputs: ProfileInputs<'_>) -> HarnessProfile {
     )]);
     if let Some(model) = model_for(&inputs) {
         env.insert("ANTHROPIC_MODEL".to_owned(), model);
+    }
+    if let Some(effort) = inputs.effort {
+        env.insert(
+            "CLAUDE_CODE_EFFORT_LEVEL".to_owned(),
+            effort.as_str().to_owned(),
+        );
     }
     HarnessProfile {
         env,
@@ -405,6 +457,7 @@ mod tests {
             platform,
             llm_base_url: "https://cp.example/api/llm/",
             hitl,
+            effort: None,
         }
     }
 
@@ -514,6 +567,66 @@ mod tests {
             file.content,
             "model_provider = \"nasiko\"\nmodel = \"gpt-5.4\"\n\n[model_providers.nasiko]\nname = \"Nasiko LLM router\"\nbase_url = \"https://cp.example/api/llm/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
         );
+    }
+
+    #[test]
+    fn codex_writes_the_picked_effort() {
+        let user = choice("openai", "gpt-5.4", ModelSource::Configured);
+        let plat = platform();
+        let mut i = inputs(CodingAgentKind::Codex, &user, &plat, false);
+        i.effort = Some(Effort::High);
+        let content = render(i).files[0].content.clone();
+        assert!(content.contains("model_reasoning_effort = \"high\"\n"));
+        // A top-level key must precede the first table, or TOML reads it as the table's own.
+        let effort_at = content.find("model_reasoning_effort").unwrap();
+        assert!(effort_at < content.find("[model_providers").unwrap());
+
+        i.effort = None;
+        assert!(!render(i).files[0].content.contains("model_reasoning_effort"));
+    }
+
+    #[test]
+    fn claude_code_writes_the_picked_effort() {
+        let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::Configured);
+        let plat = platform();
+        let mut i = inputs(CodingAgentKind::ClaudeCode, &user, &plat, false);
+        i.effort = Some(Effort::Low);
+        assert_eq!(render(i).env["CLAUDE_CODE_EFFORT_LEVEL"], "low");
+
+        i.effort = None;
+        assert!(!render(i).env.contains_key("CLAUDE_CODE_EFFORT_LEVEL"));
+    }
+
+    #[test]
+    fn a_harness_without_an_effort_setting_writes_none() {
+        assert!(!takes_effort(CodingAgentKind::OpenCode));
+        let user = choice("openai", "gpt-4o", ModelSource::Configured);
+        let plat = platform();
+        let mut i = inputs(CodingAgentKind::OpenCode, &user, &plat, false);
+        i.effort = Some(Effort::High);
+        assert!(!render(i).env["OPENCODE_CONFIG_CONTENT"].contains("ffort"));
+    }
+
+    #[test]
+    fn efforts_parse_only_the_three_stored_values() {
+        for e in [Effort::Low, Effort::Medium, Effort::High] {
+            assert_eq!(Effort::parse(e.as_str()), Some(e));
+        }
+        assert_eq!(Effort::parse("max"), None);
+    }
+
+    #[test]
+    fn a_pick_off_the_harness_dialect_keeps_the_fallback() {
+        // The user's pick is an Anthropic model, the harness speaks the OpenAI dialect: the
+        // platform default is rendered, and the effort still applies.
+        let picked = choice("anthropic", "claude-sonnet-4-6", ModelSource::Granted);
+        let plat = platform();
+        let mut i = inputs(CodingAgentKind::Codex, &picked, &plat, false);
+        i.effort = Some(Effort::Medium);
+        let content = render(i).files[0].content.clone();
+        assert!(content.contains("model = \"gpt-4o-mini\"\n"));
+        assert!(!content.contains("claude-sonnet-4-6"));
+        assert!(content.contains("model_reasoning_effort = \"medium\"\n"));
     }
 
     #[test]

@@ -91,6 +91,20 @@ async fn seed_agent(server: &TestServer, owner: Uuid) -> Uuid {
     .expect("seed agent")
 }
 
+/// `owner`'s own harness agent for `harness_id` (`codex`, `claude-code`, `opencode`).
+async fn seed_harness_agent(server: &TestServer, owner: Uuid, harness_id: &str) -> Uuid {
+    sqlx::query_scalar(
+        "INSERT INTO agents (name, owner_id, status, workload_kind, harness_id) \
+         VALUES ($1, $2, 'running', 'harness', $3) RETURNING id",
+    )
+    .bind(format!("cmp-harness-{}", Uuid::new_v4().simple()))
+    .bind(owner)
+    .bind(harness_id)
+    .fetch_one(&server.db)
+    .await
+    .expect("seed harness agent")
+}
+
 /// A direct chat of `user` with `agent`.
 async fn seed_chat(server: &TestServer, user: Uuid, agent: Uuid) -> String {
     let session_id = format!("cmp-{}", Uuid::new_v4().simple());
@@ -440,6 +454,59 @@ async fn an_effort_outside_the_three_is_refused() {
     .await;
     assert_eq!(res.status(), 400);
     assert_eq!(res.json::<Value>().await.unwrap()["code"], "invalid_effort");
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn a_coding_chat_offers_efforts_and_only_its_dialects_models() {
+    let openai = GrantSummary {
+        provider: "openai".into(),
+        model: "gpt-x".into(),
+    };
+    let server = start_with(GrantChoices::Open {
+        models: vec![summary("model-a"), openai],
+        default: summary("model-a"),
+    })
+    .await;
+    let user = seed_user(&server).await;
+    let models_of = |view: &Value| -> Vec<String> {
+        view["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["model"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Codex speaks the OpenAI dialect: its chat offers the OpenAI model and the efforts.
+    let codex = seed_harness_agent(&server, user, "codex").await;
+    let sid = seed_chat(&server, user, codex).await;
+    let view = read_pick(&server, user, &sid).await;
+    assert_eq!(models_of(&view), ["gpt-x"]);
+    assert_eq!(view["efforts"], json!(["low", "medium", "high"]));
+
+    // A model of the other dialect is not one it may pick.
+    let res = put_pick(&server, &token(user, false), &sid, json!({"model": "model-a"})).await;
+    assert_eq!(res.status(), 409);
+    let res = put_pick(&server, &token(user, false), &sid, json!({"model": "gpt-x"})).await;
+    assert_eq!(res.status(), 200);
+
+    // Claude Code speaks the Anthropic one.
+    let claude = seed_harness_agent(&server, user, "claude-code").await;
+    let view = read_pick(&server, user, &seed_chat(&server, user, claude).await).await;
+    assert_eq!(models_of(&view), ["model-a"]);
+    assert_eq!(view["efforts"], json!(["low", "medium", "high"]));
+
+    // OpenCode has no effort setting, and a framework agent is no harness: nothing filtered.
+    let opencode = seed_harness_agent(&server, user, "opencode").await;
+    let plain = seed_agent(&server, user).await;
+    for agent in [opencode, plain] {
+        let view = read_pick(&server, user, &seed_chat(&server, user, agent).await).await;
+        assert_eq!(models_of(&view), ["model-a", "gpt-x"]);
+        assert_eq!(view["efforts"], json!([]));
+    }
 
     server.cleanup().await;
 }

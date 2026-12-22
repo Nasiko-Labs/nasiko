@@ -811,7 +811,9 @@ async fn a_session_profile_uses_the_grants_model() {
     let choose = |grants: Arc<FakeGrants>| {
         let db = server.db.clone();
         let gateway = gateway.clone();
-        async move { model_choice_for_agent(&db, grants.as_ref(), agent, owner, &gateway).await }
+        async move {
+            model_choice_for_agent(&db, grants.as_ref(), agent, owner, None, &gateway).await
+        }
     };
 
     let granted = choose(FakeGrants::with_outlook(summary)).await;
