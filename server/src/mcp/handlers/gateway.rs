@@ -729,7 +729,7 @@ async fn handle_user_request(
         rules: Vec::new(),
         hash: String::new(),
     };
-    // The user's own entitlement gates direct calls exactly as it gates their agents:
+    // The user's own access limits gate direct calls exactly as they gate their agents:
     // a connector tool denied to this user is neither listed nor callable here.
     let ent = match nasiko_mcp_gateway::entitlements::load_user_entitlement(mcp, user_id).await {
         Ok(e) => e,
