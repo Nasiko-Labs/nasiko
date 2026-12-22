@@ -157,10 +157,6 @@ impl QueryError {
             sqlstate: None,
         }
     }
-
-    pub(crate) fn rejected(message: impl Into<String>) -> Self {
-        Self::new("rejected", message)
-    }
 }
 
 /// The values of [`QueryError::code`].

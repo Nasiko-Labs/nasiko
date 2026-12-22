@@ -57,6 +57,7 @@ use nasiko_event_store::EventStore;
 
 use crate::catalog::{TierBounds, cold_end};
 use crate::limits::{LIMITS, Limits};
+use crate::metrics;
 use crate::pg_query::{
     ALLOWED_FUNCTIONS, between_quotes, collect_cte_names, last_ident, nearest, statement_kind,
     top_select_into,
@@ -373,6 +374,19 @@ pub async fn run_with_limits(
     limits: &Limits,
 ) -> Result<QueryResult, QueryError> {
     let started = Instant::now();
+    let result = run_unmetered(store, bounds, input, scope, limits, started).await;
+    metrics::metrics().call(crate::LANCE_QUERY_TOOL, started.elapsed(), &result);
+    result
+}
+
+async fn run_unmetered(
+    store: &EventStore,
+    bounds: &TierBounds,
+    input: &LanceQueryInput,
+    scope: &Scope,
+    limits: &Limits,
+    started: Instant,
+) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
     scope.refuse_outside(&guarded.named_users)?;
     enforce_bounded_scan(&guarded, scope, bounds, limits).await?;
@@ -478,10 +492,15 @@ async fn execute(
     if truncated {
         rows.truncate(cap as usize);
     }
+    let scanned = scanned_rows(&plan);
+    if let Some(n) = scanned {
+        let read: Vec<&str> = guarded.datasets.iter().map(|d| d.name).collect();
+        metrics::metrics().lance_scanned(read.join("+"), n);
+    }
     Ok(QueryResult {
         columns,
         rows,
-        meta: meta(guarded, bounds, scanned_rows(&plan), truncated, started),
+        meta: meta(guarded, bounds, scanned, truncated, started),
         plan: None,
         next_cursor: None,
         error: None,

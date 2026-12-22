@@ -9,8 +9,8 @@
 use std::sync::Arc;
 
 use arrow_array::{
-    ArrayRef, BooleanArray, Float64Array, Int32Array, Int64Array, RecordBatch, StringArray,
-    TimestampMicrosecondArray,
+    ArrayRef, BooleanArray, Decimal128Array, Float64Array, Int32Array, Int64Array, RecordBatch,
+    StringArray, TimestampMicrosecondArray,
 };
 use arrow_schema::{DataType, TimeUnit};
 use chrono::{TimeZone, Utc};
@@ -128,8 +128,17 @@ fn filler(ty: &DataType, n: usize) -> ArrayRef {
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
             Arc::new(TimestampMicrosecondArray::from(vec![0i64; n]).with_timezone("UTC"))
         }
+        DataType::Decimal128(precision, scale) => decimals(&vec![0; n], *precision, *scale),
         other => panic!("test filler has no case for {other:?}"),
     }
+}
+
+fn decimals(unscaled: &[i128], precision: u8, scale: i8) -> ArrayRef {
+    Arc::new(
+        Decimal128Array::from(unscaled.to_vec())
+            .with_precision_and_scale(precision, scale)
+            .expect("valid decimal type"),
+    )
 }
 
 /// Where the cold tier ends in most tests: far in the future, so the 2024 rows are inside it.
@@ -355,6 +364,79 @@ async fn the_raw_dataset_behind_the_view_cannot_be_named() {
     .await
     .expect_err("the unscoped provider is never reachable");
     assert_eq!(err.code, code::UNKNOWN_RELATION, "{err:?}");
+}
+
+/// `token_usage.cost_usd` is a `Decimal128(18, 8)` in Lance; it and a sum over it come back as JSON
+/// numbers typed `numeric`, not as null.
+#[tokio::test]
+async fn a_decimal_cost_comes_back_as_a_number() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    let a = Uuid::from_u128(USER_A).to_string();
+    write_rows(
+        cold_path,
+        "token_usage",
+        2,
+        vec![
+            ("user_id", strings(&[&a, &a])),
+            // 1.25 and 0.00000003 USD at scale 8.
+            ("cost_usd", decimals(&[125_000_000, 3], 18, 8)),
+        ],
+    )
+    .await;
+    let store = store_at(cold_path);
+    let bounds = TierBounds::new([("token_usage".to_string(), cold_end())]);
+    let input = LanceQueryInput {
+        sql: "SELECT cost_usd, sum(cost_usd) OVER () AS total FROM token_usage \
+              WHERE created_at > now() - interval '3650 days' ORDER BY cost_usd DESC"
+            .to_string(),
+        validate: false,
+    };
+    let res = run(
+        &store,
+        &bounds,
+        &input,
+        &Scope::member(Uuid::from_u128(USER_A)),
+    )
+    .await
+    .expect("query runs");
+
+    assert_eq!(res.rows[0]["cost_usd"], serde_json::json!(1.25));
+    assert_eq!(res.rows[1]["cost_usd"], serde_json::json!(0.00000003));
+    let total = res.rows[0]["total"].as_f64().expect("the sum is a number");
+    assert!((total - 1.25000003).abs() < 1e-12, "{total}");
+    let cost = res.columns.iter().find(|c| c.name == "cost_usd").unwrap();
+    assert_eq!(cost.unit.as_deref(), Some("usd"));
+}
+
+/// The PR 1456 finding: a nested `WITH` bound to the raw provider's name made the guard exempt a
+/// sibling reference to it, which DataFusion resolved to the unscoped dataset, so member A read
+/// user B's row and the excluded `metadata` column. It must be refused, not answered.
+#[tokio::test]
+async fn a_nested_with_cannot_reach_the_raw_dataset() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    write_two_users(cold_path).await;
+    let store = store_at(cold_path);
+    let input = LanceQueryInput {
+        sql: "SELECT r.user_id, r.metadata \
+              FROM (WITH __ins_raw_trace_usage AS (SELECT 1 AS x) \
+                    SELECT x FROM __ins_raw_trace_usage) s \
+              CROSS JOIN __ins_raw_trace_usage r CROSS JOIN trace_usage t \
+              WHERE t.started_at > now() - interval '3650 days'"
+            .to_string(),
+        validate: false,
+    };
+    let err = run(
+        &store,
+        &bounds_future(),
+        &input,
+        &Scope::member(Uuid::from_u128(USER_A)),
+    )
+    .await
+    .expect_err("another user's rows and content are never returned");
+    assert_eq!(err.code, code::UNKNOWN_RELATION, "{err:?}");
+    assert!(err.message.contains("reserved"), "{err:?}");
 }
 
 #[tokio::test]

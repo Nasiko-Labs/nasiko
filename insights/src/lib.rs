@@ -18,6 +18,7 @@ pub mod catalog;
 pub mod describe;
 pub mod lance_query;
 pub mod limits;
+pub mod metrics;
 pub mod pg_query;
 pub mod result;
 pub mod scope;

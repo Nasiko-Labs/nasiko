@@ -11,13 +11,18 @@
 //!     `work_mem` cap and a row cap. The role, the read-only transaction and the scoped views are
 //!     the real guarantee.
 //!
+//! What runs is the parsed statement printed back, never the caller's text, so a trailing `;` or
+//! comment cannot break the row-cap wrapper. At most
+//! [`LIMITS.pg_concurrent_calls`](crate::limits::Limits::pg_concurrent_calls) calls hold a
+//! connection at once in one server, so a burst cannot take the application's pool. Errors use the
+//! shared [`code`]s, with Postgres's SQLSTATE beside them and the position in the caller's text.
+//!
 //! The scope comes from the caller's identity, never from the arguments or the SQL (§7); resolving
 //! an identity to a [`Scope`] is the adapter's job. This module only applies the `Scope` it is
 //! given, and refuses a `user_id` filter that names someone outside it ([`crate::scope`]).
 
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
-
-use tokio::sync::{Semaphore, SemaphorePermit};
 
 use chrono::Utc;
 use rust_decimal::Decimal;
@@ -30,17 +35,32 @@ use sqlparser::ast::{
     visit_relations,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser;
-use sqlx::postgres::PgRow;
+use sqlparser::parser::{Parser, ParserError};
+use sqlx::error::DatabaseError;
+use sqlx::postgres::{PgDatabaseError, PgErrorPosition, PgRow};
 use sqlx::{Column, PgPool, Row, TypeInfo, ValueRef};
 use std::collections::BTreeSet;
 use std::ops::ControlFlow;
+use tokio::sync::{Semaphore, SemaphorePermit};
 use uuid::Uuid;
 
 use crate::limits::LIMITS;
-use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row as ResultRow};
+use crate::metrics;
+use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row as ResultRow, code};
 use crate::scope::{self, Scope};
 use crate::spec::{PG_VIEWS, PgView};
+
+/// The calls this server runs at once (§8). A call waits for a slot up to its own timeout, then is
+/// refused `rate_limited`. The slot is taken before a pooled connection, so waiting callers hold
+/// none. Each server replica keeps its own count.
+static RUNNING: LazyLock<Semaphore> =
+    LazyLock::new(|| Semaphore::new(LIMITS.pg_concurrent_calls as usize));
+
+/// What the row-cap wrapper puts before the query, so a Postgres error position can be read back
+/// into the query itself.
+const WRAP_PREFIX: &str = "SELECT * FROM ( ";
+/// The same for `validate`'s `EXPLAIN`.
+const EXPLAIN_PREFIX: &str = "EXPLAIN (FORMAT JSON) ";
 
 /// The read-only role the migration creates; `run` drops to it for the query itself.
 pub const READONLY_ROLE: &str = "insights_ro";
@@ -160,13 +180,14 @@ pub struct PgQueryInput {
 
 /// What a valid query is allowed to touch, gathered while guarding so `run` can name the source.
 struct Guarded {
+    /// The query to run, printed back from the parsed tree (never the caller's raw text).
+    query: String,
+    /// The caller's own text, to place an error's position where they wrote it.
+    text: String,
     /// The `insights.<view>` relations the query reads, for `meta.source`.
     views: Vec<String>,
     /// The users its `user_id` filters name, for `run` to check against the scope.
     named_users: Vec<Uuid>,
-    /// The parsed statement serialized back to SQL: no trailing `;` or comment, so it can be
-    /// wrapped in a subquery. This, not the caller's text, is what runs.
-    sql: String,
 }
 
 /// Parse and check the SQL. On success, the `insights.*` views it reads.
@@ -175,23 +196,22 @@ pub fn guard(sql: &str) -> Result<(), QueryError> {
 }
 
 fn guarded(sql: &str) -> Result<Guarded, QueryError> {
-    let statements = Parser::parse_sql(&PostgreSqlDialect {}, sql)
-        .map_err(|e| QueryError::new("42601", e.to_string()))?;
+    let statements =
+        Parser::parse_sql(&PostgreSqlDialect {}, sql).map_err(|e| invalid_sql(sql, &e))?;
     let [statement] = statements.as_slice() else {
-        return Err(QueryError::rejected("send exactly one statement"));
+        return Err(not_allowed("send exactly one statement"));
     };
     let Statement::Query(query) = statement else {
-        return Err(QueryError::rejected(format!(
+        return Err(not_allowed(format!(
             "only a read-only SELECT is allowed, not {}",
             statement_kind(statement)
         )));
     };
     if top_select_into(query) {
-        return Err(QueryError::rejected("SELECT INTO is not allowed"));
+        return Err(not_allowed("SELECT INTO is not allowed"));
     }
-
     if let Some(kind) = function_table_factor(statement) {
-        return Err(QueryError::rejected(format!(
+        return Err(not_allowed(format!(
             "{kind} in FROM is not allowed; select from insights.* views only"
         )));
     }
@@ -213,9 +233,15 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
         ControlFlow::Continue(())
     });
     if let Some(r) = bad_relation {
-        return Err(QueryError::rejected(format!(
-            "relation {r} is not allowed; query only insights.* views (see insights_catalog)"
-        )));
+        return Err(QueryError {
+            hint: Some(views_hint()),
+            ..QueryError::new(
+                code::UNKNOWN_RELATION,
+                format!(
+                    "relation {r} is not allowed; query only insights.* views (see insights_catalog)"
+                ),
+            )
+        });
     }
 
     let mut bad_function: Option<String> = None;
@@ -232,14 +258,54 @@ fn guarded(sql: &str) -> Result<Guarded, QueryError> {
         ControlFlow::Continue(())
     });
     if let Some(f) = bad_function {
-        return Err(QueryError::rejected(format!("function {f} is not allowed")));
+        return Err(not_allowed(format!("function {f} is not allowed")));
     }
 
     Ok(Guarded {
+        query: query.to_string(),
+        text: sql.to_string(),
         views: views.into_iter().collect(),
         named_users: scope::named_user_ids(statement),
-        sql: query.to_string(),
     })
+}
+
+fn not_allowed(message: impl Into<String>) -> QueryError {
+    QueryError::new(code::NOT_ALLOWED, message)
+}
+
+/// "the views are: insights.a, insights.b, …", for a query that named something else.
+fn views_hint() -> String {
+    let names: Vec<&str> = PG_VIEWS.iter().map(|v| v.name).collect();
+    format!("the views are: {}", names.join(", "))
+}
+
+/// A parse failure, with the 1-based character position sqlparser reports, when it reports one.
+/// Shared with the Lance tool, so both report a syntax error the same way.
+pub(crate) fn invalid_sql(sql: &str, e: &ParserError) -> QueryError {
+    let message = e.to_string();
+    QueryError {
+        position: parse_position(sql, &message),
+        ..QueryError::new(code::INVALID_SQL, message)
+    }
+}
+
+/// sqlparser ends its messages with `at Line: L, Column: C`; turn that into a character offset.
+fn parse_position(sql: &str, message: &str) -> Option<i32> {
+    let rest = &message[message.rfind("Line: ")? + "Line: ".len()..];
+    let (line, rest) = rest.split_once(", Column: ")?;
+    let line: usize = line.trim().parse().ok()?;
+    let column: usize = rest
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect::<String>()
+        .parse()
+        .ok()?;
+    let before: usize = sql
+        .split_inclusive('\n')
+        .take(line.checked_sub(1)?)
+        .map(|l| l.chars().count())
+        .sum();
+    i32::try_from(before + column).ok()
 }
 
 /// A table factor that calls a function (`FROM set_config(..)`, `generate_series`, `UNNEST`, …),
@@ -305,8 +371,9 @@ fn is_view(qualified_name: &str) -> bool {
 }
 
 /// The names bound by `WITH` anywhere in the query, so references to them are not rejected as
-/// unknown relations. The read-only role and views are the real guard, so missing a deeply nested
-/// CTE name only risks a false rejection, never a leak.
+/// unknown relations. The set ignores scope: a name bound in one subquery is exempt everywhere.
+/// Postgres is safe with that, since the read-only role reads nothing but the views; the Lance
+/// guard, where a name can reach a registered provider, refuses its reserved names before using it.
 pub(crate) fn collect_cte_names(query: &Query) -> BTreeSet<String> {
     let mut names = BTreeSet::new();
     walk_query(query, &mut names);
@@ -378,24 +445,6 @@ pub(crate) fn statement_kind(statement: &Statement) -> String {
         .to_string()
 }
 
-/// Calls allowed in flight at once ([`LIMITS`]`.pg_concurrent_calls`), across guard and execution.
-static SLOTS: Semaphore = Semaphore::const_new(LIMITS.pg_concurrent_calls as usize);
-/// How long a call waits for a slot before it is refused as busy.
-const SLOT_WAIT: Duration = Duration::from_secs(5);
-
-async fn acquire_slot() -> Result<SemaphorePermit<'static>, QueryError> {
-    match tokio::time::timeout(SLOT_WAIT, SLOTS.acquire()).await {
-        Ok(Ok(permit)) => Ok(permit),
-        _ => Err(QueryError::new(
-            "rate_limited",
-            format!(
-                "{} insights_pg_query calls are already running; retry shortly",
-                LIMITS.pg_concurrent_calls
-            ),
-        )),
-    }
-}
-
 /// Guard, then execute under the read-only role with the caller's scope. On `validate`, `EXPLAIN`
 /// only. Every failure is a [`QueryError`] the agent can read and fix.
 pub async fn run(
@@ -404,9 +453,21 @@ pub async fn run(
     scope: &Scope,
 ) -> Result<QueryResult, QueryError> {
     let started = Instant::now();
-    let _permit = acquire_slot().await?;
+    let result = run_unmetered(pool, input, scope).await;
+    metrics::metrics().call(crate::PG_QUERY_TOOL, started.elapsed(), &result);
+    result
+}
+
+async fn run_unmetered(
+    pool: &PgPool,
+    input: &PgQueryInput,
+    scope: &Scope,
+) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
     scope.refuse_outside(&guarded.named_users)?;
+    let started = Instant::now();
+    // The slot comes before the pooled connection and covers validation too.
+    let _slot = admit(&RUNNING, Duration::from_millis(LIMITS.pg_timeout_ms)).await?;
     let mut tx = pool.begin().await.map_err(internal)?;
 
     // Read-only transaction, bounded, then drop to the role that can read only insights.* .
@@ -421,7 +482,7 @@ pub async fn run(
     exec(&mut tx, &format!("SET LOCAL ROLE {READONLY_ROLE}")).await?;
 
     if input.validate {
-        let plan = explain(&mut tx, &guarded.sql).await?;
+        let plan = explain(&mut tx, &guarded).await?;
         drop(tx);
         return Ok(QueryResult {
             rows: Vec::new(),
@@ -433,17 +494,18 @@ pub async fn run(
         });
     }
 
-    // Wrap to enforce the row cap: one row over the cap means the result was cut.
+    // Wrap to enforce the row cap: one row over the cap means the result was cut. The parsed query,
+    // not the caller's text, goes inside, so a trailing `;` or `--` comment cannot break it.
     let cap = LIMITS.max_rows;
     let wrapped = format!(
-        "SELECT * FROM ( {} ) AS insights_q LIMIT {}",
-        guarded.sql,
+        "{WRAP_PREFIX}{} ) AS insights_q LIMIT {}",
+        guarded.query,
         cap + 1
     );
     let mut rows = sqlx::query(&wrapped)
         .fetch_all(&mut *tx)
         .await
-        .map_err(|e| db_error(e, &guarded))?;
+        .map_err(|e| db_error(e, &guarded, WRAP_PREFIX))?;
 
     let truncated = rows.len() as u64 > cap;
     if truncated {
@@ -514,16 +576,24 @@ async fn exec(tx: &mut sqlx::PgConnection, sql: &str) -> Result<(), QueryError> 
         .map_err(internal)
 }
 
-async fn explain(tx: &mut sqlx::PgConnection, sql: &str) -> Result<Plan, QueryError> {
-    let guarded = Guarded {
-        views: Vec::new(),
-        named_users: Vec::new(),
-        sql: String::new(),
-    };
-    let row = sqlx::query(&format!("EXPLAIN (FORMAT JSON) {sql}"))
+/// Wait up to `wait` for one of `slots`; a caller that gets none in time is told to come back.
+async fn admit(slots: &Semaphore, wait: Duration) -> Result<SemaphorePermit<'_>, QueryError> {
+    tokio::time::timeout(wait, slots.acquire())
+        .await
+        .map_err(|_| {
+            QueryError::new(
+                code::RATE_LIMITED,
+                "too many Postgres queries are running at once; try again shortly",
+            )
+        })?
+        .map_err(|e| QueryError::new(code::INTERNAL, e.to_string()))
+}
+
+async fn explain(tx: &mut sqlx::PgConnection, guarded: &Guarded) -> Result<Plan, QueryError> {
+    let row = sqlx::query(&format!("{EXPLAIN_PREFIX}{}", guarded.query))
         .fetch_one(&mut *tx)
         .await
-        .map_err(|e| db_error(e, &guarded))?;
+        .map_err(|e| db_error(e, guarded, EXPLAIN_PREFIX))?;
     let plan: Value = row.try_get(0).map_err(internal)?;
     let top = plan.get(0).and_then(|p| p.get("Plan"));
     Ok(Plan {
@@ -663,33 +733,118 @@ fn stringify<T: ToString>(got: Result<Option<T>, sqlx::Error>) -> Value {
 
 /// An internal failure (a connection, a `SET`) the agent cannot fix by rewriting the query.
 fn internal(e: sqlx::Error) -> QueryError {
-    QueryError::new("internal", e.to_string())
+    QueryError::new(code::INTERNAL, e.to_string())
 }
 
-/// Map a Postgres error on the query itself to the envelope, passing the SQLSTATE through and, for
-/// an unknown column or table, adding a did-you-mean hint from the views the query reads.
-fn db_error(e: sqlx::Error, guarded: &Guarded) -> QueryError {
+/// Map a Postgres error on the query itself to the envelope: one of the shared [`code`]s, the
+/// SQLSTATE beside it, the position in the caller's own text, and for an unknown column or table a
+/// did-you-mean hint from the views the query reads. `prefix` is what the query was wrapped in.
+fn db_error(e: sqlx::Error, guarded: &Guarded, prefix: &str) -> QueryError {
     let Some(db) = e.as_database_error() else {
         return internal(e);
     };
-    let code = db
-        .code()
-        .map(|c| c.into_owned())
-        .unwrap_or_else(|| "error".into());
+    let sqlstate = db.code().map(|c| c.into_owned());
+    let state = sqlstate.as_deref().unwrap_or_default();
     let message = db.message().to_string();
-    let hint = match code.as_str() {
-        // undefined_column
+    let hint = match state {
         "42703" => Some(column_hint(&message, guarded)),
-        // undefined_table
-        "42P01" => {
-            Some("query only the insights.* views; call insights_catalog for the list".into())
-        }
+        "42P01" => Some(views_hint()),
+        "57014" => Some(format!(
+            "the query ran longer than {} ms; use a rollup view, narrow the time range or aggregate",
+            LIMITS.pg_timeout_ms
+        )),
         _ => None,
     };
+    let position = error_position(db, state, &message, guarded, prefix);
+    let code = contract_code(state);
     QueryError {
         hint,
-        ..QueryError::new(&code, message)
+        position,
+        sqlstate,
+        ..QueryError::new(code, message)
     }
+}
+
+/// The shared error code for a Postgres SQLSTATE.
+fn contract_code(sqlstate: &str) -> &'static str {
+    match sqlstate {
+        "42703" => code::UNKNOWN_COLUMN,
+        "42P01" => code::UNKNOWN_RELATION,
+        "42601" => code::INVALID_SQL,
+        // query_canceled: the statement timeout.
+        "57014" => code::TIMEOUT,
+        // insufficient_privilege: something the read-only role may not read.
+        "42501" => code::NOT_ALLOWED,
+        // insufficient_resources (out of memory, disk) and program_limit_exceeded.
+        s if s.starts_with("53") || s.starts_with("54") => code::RESOURCE_EXHAUSTED,
+        _ => code::QUERY_FAILED,
+    }
+}
+
+/// Where in the caller's text the error is (1-based characters). Postgres counts in the wrapped,
+/// printed query; the caller wrote their own text, so the name or token Postgres points at is found
+/// again in that text rather than the offset reused.
+fn error_position(
+    db: &(dyn DatabaseError + 'static),
+    sqlstate: &str,
+    message: &str,
+    guarded: &Guarded,
+    prefix: &str,
+) -> Option<i32> {
+    if matches!(sqlstate, "42703" | "42P01")
+        && let Some(name) = between_quotes(message)
+        && let Some(at) = locate(&guarded.text, name)
+    {
+        return Some(at);
+    }
+    let pg = db.try_downcast_ref::<PgDatabaseError>()?;
+    let PgErrorPosition::Original(at) = pg.position()? else {
+        return None;
+    };
+    let in_query = at.checked_sub(prefix.chars().count())?;
+    locate(&guarded.text, &token_at(&guarded.query, in_query)?)
+}
+
+/// The identifier (or single symbol) at a 1-based character position.
+fn token_at(text: &str, position: usize) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let at = position.checked_sub(1)?;
+    let first = *chars.get(at)?;
+    if !is_word(first) {
+        return (!first.is_whitespace()).then(|| first.to_string());
+    }
+    let start = (0..at)
+        .rev()
+        .take_while(|&i| is_word(chars[i]))
+        .last()
+        .unwrap_or(at);
+    let end = (at..chars.len())
+        .take_while(|&i| is_word(chars[i]))
+        .last()?
+        + 1;
+    Some(chars[start..end].iter().collect())
+}
+
+/// The 1-based character position of `needle`'s first whole-word, case-insensitive occurrence.
+fn locate(text: &str, needle: &str) -> Option<i32> {
+    let hay: Vec<char> = text.chars().map(|c| c.to_ascii_lowercase()).collect();
+    let pin: Vec<char> = needle.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if pin.is_empty() || pin.len() > hay.len() {
+        return None;
+    }
+    let wordy = pin.iter().all(|c| is_word(*c));
+    (0..=hay.len() - pin.len())
+        .find(|&i| {
+            hay[i..i + pin.len()] == pin[..]
+                && (!wordy
+                    || ((i == 0 || !is_word(hay[i - 1]))
+                        && hay.get(i + pin.len()).is_none_or(|c| !is_word(*c))))
+        })
+        .and_then(|i| i32::try_from(i + 1).ok())
+}
+
+fn is_word(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
 }
 
 /// "column \"foo\" does not exist" → the nearest real column, then the columns of the views read.
@@ -845,7 +1000,7 @@ mod tests {
     #[test]
     fn rejects_a_disallowed_function() {
         let e = err("SELECT pg_sleep(10) FROM insights.flows");
-        assert_eq!(e.code, "rejected");
+        assert_eq!(e.code, code::NOT_ALLOWED);
         assert!(e.message.contains("pg_sleep"), "{e:?}");
         assert!(
             err("SELECT set_config('x','y',true) FROM insights.flows")
@@ -864,15 +1019,87 @@ mod tests {
     }
 
     #[test]
-    fn a_syntax_error_passes_the_postgres_sqlstate() {
-        assert_eq!(err("SELECT 1 FROM insights.flows WHERE").code, "42601");
+    fn a_syntax_error_is_invalid_sql_with_its_position() {
+        assert_eq!(
+            err("SELECT 1 FROM insights.flows WHERE").code,
+            code::INVALID_SQL
+        );
+        // sqlparser places an error inside the statement (not one at its end): the `)`.
+        let e = err("SELECT 1 FROM insights.flows WHERE )");
+        assert_eq!(e.code, code::INVALID_SQL);
+        assert_eq!(e.position, Some(36), "{e:?}");
+    }
+
+    #[test]
+    fn a_relation_outside_the_views_lists_the_views() {
+        let e = err("SELECT * FROM public.users");
+        assert_eq!(e.code, code::UNKNOWN_RELATION);
+        assert!(
+            e.hint
+                .as_deref()
+                .is_some_and(|h| h.contains("insights.trace_usage")),
+            "{e:?}"
+        );
+    }
+
+    #[test]
+    fn what_runs_is_the_parsed_query_without_a_trailing_semicolon_or_comment() {
+        for sql in [
+            "SELECT count(*) FROM insights.flows;",
+            "SELECT count(*) FROM insights.flows -- the total",
+            "SELECT count(*) FROM insights.flows; -- the total",
+        ] {
+            let g = guarded(sql).unwrap();
+            assert_eq!(g.query, "SELECT count(*) FROM insights.flows", "{sql}");
+            assert_eq!(g.text, sql);
+        }
+    }
+
+    #[test]
+    fn each_sqlstate_maps_to_a_shared_code() {
+        assert_eq!(contract_code("42703"), code::UNKNOWN_COLUMN);
+        assert_eq!(contract_code("42P01"), code::UNKNOWN_RELATION);
+        assert_eq!(contract_code("42601"), code::INVALID_SQL);
+        assert_eq!(contract_code("57014"), code::TIMEOUT);
+        assert_eq!(contract_code("42501"), code::NOT_ALLOWED);
+        assert_eq!(contract_code("53200"), code::RESOURCE_EXHAUSTED);
+        assert_eq!(contract_code("54001"), code::RESOURCE_EXHAUSTED);
+        assert_eq!(contract_code("22012"), code::QUERY_FAILED);
+    }
+
+    #[test]
+    fn a_position_is_found_again_in_the_callers_text() {
+        let text = "select  COST_USDD\nfrom insights.trace_usage";
+        assert_eq!(locate(text, "cost_usdd"), Some(9));
+        // whole words only: `cost` is not found inside `cost_usdd`
+        assert_eq!(locate(text, "cost"), None);
+        assert_eq!(
+            token_at("SELECT cost_usdd FROM x", 10).as_deref(),
+            Some("cost_usdd")
+        );
+        assert_eq!(token_at("SELECT a = b", 10).as_deref(), Some("="));
+        assert_eq!(token_at("SELECT a", 7), None);
+    }
+
+    #[tokio::test]
+    async fn a_call_with_no_free_slot_is_rate_limited() {
+        let slots = Semaphore::new(1);
+        let _held = slots.acquire().await.unwrap();
+        let e = admit(&slots, Duration::from_millis(20))
+            .await
+            .expect_err("every slot is taken");
+        assert_eq!(e.code, code::RATE_LIMITED);
+        drop(_held);
+        let _slot = admit(&slots, Duration::from_millis(20))
+            .await
+            .expect("a slot is free again");
     }
 
     #[test]
     fn rejects_a_function_table_factor_even_when_a_cte_shares_its_name() {
         let e = err("WITH set_config AS (SELECT 1 AS x) \
              SELECT * FROM set_config('insights.scope_all', '1', true)");
-        assert!(e.message.contains("not allowed"), "{}", e.message);
+        assert_eq!(e.code, code::NOT_ALLOWED, "{}", e.message);
         assert!(guard("SELECT * FROM generate_series(1, 3)").is_err());
         assert!(guard("SELECT * FROM insights.flows, LATERAL set_config('a','b',true)").is_err());
     }
@@ -883,11 +1110,11 @@ mod tests {
     }
 
     #[test]
-    fn guarded_sql_drops_trailing_semicolon_and_comment() {
+    fn guarded_query_drops_trailing_semicolon_and_comment() {
         for raw in ["SELECT 1;", "SELECT 1 -- trailing", "SELECT 1; -- c"] {
             let g = guarded(raw).unwrap();
-            assert_eq!(g.sql, "SELECT 1", "{raw}");
-            let wrapped = format!("SELECT * FROM ( {} ) AS insights_q LIMIT 1", g.sql);
+            assert_eq!(g.query, "SELECT 1", "{raw}");
+            let wrapped = format!("{WRAP_PREFIX}{} ) AS insights_q LIMIT 1", g.query);
             assert!(Parser::parse_sql(&PostgreSqlDialect {}, &wrapped).is_ok());
         }
     }

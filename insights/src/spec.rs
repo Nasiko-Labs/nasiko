@@ -237,8 +237,8 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
         exposed: &[
             c("trace_id").key(),
             c("agent_name").key(),
-            c("session_id").key(),
-            c("agent_id").key(),
+            c("session_id").key().note(PLATFORM_SESSION_NOTE),
+            c("agent_id").key().note(PLATFORM_AGENT_NOTE),
             c("user_id").key().note(UNATTRIBUTED_NOTE),
             c("model").key(),
             c("provider"),
@@ -450,7 +450,7 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
                 .key()
                 .note("decimal text here: CAST(cost_usd AS DOUBLE) before arithmetic"),
             c("usage_estimated"),
-            c("trace_id").key(),
+            c("trace_id").key().note(CHAT_TRACE_NOTE),
             c("cache_read_tokens").unit(Unit::Tokens),
             c("cache_creation_tokens").unit(Unit::Tokens),
         ],
@@ -512,12 +512,17 @@ pub const LANCE_DATASETS: &[LanceDataset] = &[
 
 const SOURCE_NOTE: &str =
     "'agent' (platform agents), 'coding' (local coding agents) or 'acp' (harness sessions)";
-const TOOL_STATUS_NOTE: &str = "'ok', 'failed' or 'unknown'";
+const TOOL_STATUS_NOTE: &str = "platform agents write 'ok', 'error' or 'unknown'; coding agents 'succeeded', 'failed', 'timed_out', 'denied', 'cancelled', 'pending', 'running' or 'unknown'. A failure is status IN ('error', 'failed', 'timed_out')";
 const FLOW_STATUS_NOTE: &str = "a finished flow is 'completed' or 'failed'";
 const FLOW_ID_NOTE: &str = "the flow's trace id: equal to trace_id";
 /// The trace materializer can write a row it cannot attribute to a user (TECH-2026-050 §7).
 const UNATTRIBUTED_NOTE: &str =
     "missing when the platform could not tell whose call it was; only admins see those rows";
+// Join-key nulls found by the A4 audit (NAS-2061); each note says which join loses rows.
+const PLATFORM_AGENT_NOTE: &str = "null for the platform's own calls (titling, history embedding, the orchestrator); group by agent_name to keep them";
+const PLATFORM_SESSION_NOTE: &str =
+    "null for platform calls outside a conversation (titling, history embedding)";
+const CHAT_TRACE_NOTE: &str = "set on agent replies only, never on the user's messages; join a whole conversation on session_id";
 const STRATEGY_NOTE: &str = "'pacms', 'topk' or 'lastk'";
 const LEVEL_NOTE: &str = "'low', 'medium' or 'high'";
 const BUDGET_NOTE: &str = "the token budget applied; pacms only";
@@ -586,8 +591,8 @@ pub const PG_VIEWS: &[PgView] = &[
         columns: &[
             c("trace_id").key().pg(TEXT),
             c("agent_name").key().pg(TEXT),
-            c("session_id").key().pg(TEXT),
-            c("agent_id").key().pg(UUID),
+            c("session_id").key().note(PLATFORM_SESSION_NOTE).pg(TEXT),
+            c("agent_id").key().note(PLATFORM_AGENT_NOTE).pg(UUID),
             c("user_id").key().note(UNATTRIBUTED_NOTE).pg(UUID),
             c("model").key().pg(TEXT),
             c("provider").pg(TEXT),
@@ -689,6 +694,37 @@ pub const PG_VIEWS: &[PgView] = &[
             c("raw_cost_usd").unit(Unit::Usd).pg(DOUBLE),
             c("priced_cost_usd").unit(Unit::Usd).key().pg(DOUBLE),
             c("unpriced_tokens").unit(Unit::Tokens).pg(BIGINT),
+        ],
+    },
+    PgView {
+        name: "insights.tool_calls_daily",
+        note: "Daily totals of tiered tool calls only; add insights.tool_calls over the same range for the rest.",
+        kind: ViewKind::TieredRollup,
+        grain: "one row per (day, user, agent, tool_kind, tool_name, status)",
+        time_column: "day",
+        dataset: Some(tool_calls::TABLE),
+        columns: &[
+            c("day").key().pg(DATE),
+            c("user_id").key().note(UNATTRIBUTED_NOTE).pg(UUID),
+            c("agent_id").key().pg(UUID),
+            c("agent_name").key().pg(TEXT),
+            c("tool_kind").pg(TEXT),
+            c("tool_name").key().pg(TEXT),
+            c("status").key().note(TOOL_STATUS_NOTE).pg(TEXT),
+            c("calls")
+                .unit(Unit::Count)
+                .key()
+                .note("tool calls rolled into this row")
+                .pg(BIGINT),
+            c("failures").unit(Unit::Count).key().pg(BIGINT),
+            c("total_ms")
+                .unit(Unit::Ms)
+                .note("mean duration = sum(total_ms) / sum(timed_calls)")
+                .pg(BIGINT),
+            c("timed_calls")
+                .unit(Unit::Count)
+                .note("calls that recorded a duration")
+                .pg(BIGINT),
         ],
     },
     // Built like `context_reports_spend` (migration 0079), plus the strategy, level and fallback
@@ -850,7 +886,7 @@ pub const PG_VIEWS: &[PgView] = &[
             c("duration_ms").unit(Unit::Ms).pg(INT),
             c("cost_usd").unit(Unit::Usd).key().pg(NUMERIC),
             c("usage_estimated").pg(BOOL),
-            c("trace_id").key().pg(TEXT),
+            c("trace_id").key().note(CHAT_TRACE_NOTE).pg(TEXT),
             c("cache_read_tokens").unit(Unit::Tokens).pg(INT),
             c("cache_creation_tokens").unit(Unit::Tokens).pg(INT),
         ],
@@ -873,6 +909,7 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("insights.trace_usage", "trace_id"),
             ("insights.tool_calls", "trace_id"),
             ("insights.context_reports", "trace_id"),
+            ("insights.context_reports_spend", "trace_id"),
             ("insights.chat_messages", "trace_id"),
         ],
     },
@@ -907,6 +944,7 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("insights.tool_calls", "session_id"),
             ("insights.token_savings", "session_id"),
             ("insights.context_reports", "session_id"),
+            ("insights.context_reports_spend", "session_id"),
             ("insights.flows", "session_id"),
             ("insights.chat_messages", "session_id"),
         ],
@@ -929,6 +967,7 @@ pub const JOIN_KEYS: &[JoinKey] = &[
             ("insights.tool_calls", "agent_id"),
             ("insights.token_savings", "agent_id"),
             ("insights.token_savings_daily", "agent_id"),
+            ("insights.tool_calls_daily", "agent_id"),
             ("insights.context_reports_spend", "agent_id"),
             ("insights.context_reports", "agent_id"),
             ("insights.flow_participants", "agent_id"),
@@ -953,7 +992,7 @@ LIMIT 10",
     Example {
         tool: PG_QUERY_TOOL,
         question: "Tools that failed most in the last 7 days (hot rows)",
-        sql: "SELECT tool_name, count(*) AS calls, count(*) FILTER (WHERE status = 'failed') AS failures
+        sql: "SELECT tool_name, count(*) AS calls, count(*) FILTER (WHERE status IN ('error', 'failed', 'timed_out')) AS failures
 FROM insights.tool_calls
 WHERE started_at >= now() - interval '7 days'
 GROUP BY tool_name
@@ -1155,6 +1194,62 @@ mod tests {
                 .collect();
             assert_eq!(pg.len(), 1, "{} has Postgres types {pg:?}", key.name);
         }
+    }
+
+    /// The join keys' column names, and the key each belongs to (`flows.root_agent_id` is an agent).
+    const KEY_COLUMNS: &[(&str, &str)] = &[
+        ("trace_id", "trace_id"),
+        ("flow_id", "flow_id"),
+        ("session_id", "session_id"),
+        ("agent_id", "agent_id"),
+        ("root_agent_id", "agent_id"),
+    ];
+
+    fn join_key(name: &str) -> &'static JoinKey {
+        JOIN_KEYS
+            .iter()
+            .find(|k| k.name == name)
+            .unwrap_or_else(|| panic!("no join key {name}"))
+    }
+
+    /// A4 (NAS-2061): the join-key table is complete. Every key column a Lance dataset or a
+    /// Postgres view has is listed under its key, so the catalog and descriptions miss no join, and
+    /// every listed Lance column is exposed, so a query can actually use it.
+    #[test]
+    fn every_key_column_is_listed_and_usable() {
+        let mut gaps = Vec::new();
+        for d in LANCE_DATASETS {
+            for field in (d.schema)().fields() {
+                let Some((col, key)) = KEY_COLUMNS.iter().find(|(c, _)| c == field.name()) else {
+                    continue;
+                };
+                if !join_key(key).lance.contains(&(d.name, *col)) {
+                    gaps.push(format!("Lance {}.{col} is not listed under {key}", d.name));
+                }
+            }
+        }
+        for key in JOIN_KEYS {
+            for (d, col) in key.lance {
+                let dataset = dataset(d).unwrap_or_else(|| panic!("{}: no dataset {d}", key.name));
+                if !dataset.exposed.iter().any(|c| c.name == *col) {
+                    gaps.push(format!("{}: Lance {d}.{col} is not exposed", key.name));
+                }
+            }
+        }
+        for v in PG_VIEWS {
+            for c in v.columns {
+                let Some((col, key)) = KEY_COLUMNS.iter().find(|(n, _)| *n == c.doc.name) else {
+                    continue;
+                };
+                if !join_key(key).postgres.contains(&(v.name, *col)) {
+                    gaps.push(format!(
+                        "Postgres {}.{col} is not listed under {key}",
+                        v.name
+                    ));
+                }
+            }
+        }
+        assert!(gaps.is_empty(), "join-key gaps:\n{}", gaps.join("\n"));
     }
 
     fn relations(sql: &str) -> Vec<&str> {

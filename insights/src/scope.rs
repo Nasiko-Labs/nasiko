@@ -50,6 +50,25 @@ impl Scope {
         }
     }
 
+    /// The scope of signed-in user `user_id`, the one rule every adapter (MCP and REST) uses
+    /// (INS-1): a superuser sees every user's rows (fleet), everyone else only the rows they
+    /// triggered. The role is read fresh on every call, so a demotion takes effect at once.
+    ///
+    /// Who else gets fleet scope, or an org admin's members ([`Scope::members`]), waits on the TRD
+    /// owner's decision (NAS-2057). Until then a workspace admin is scoped as a member, which only
+    /// ever narrows what they see.
+    pub async fn for_user(db: &sqlx::PgPool, user_id: Uuid) -> Result<Self, sqlx::Error> {
+        let is_superuser: bool = sqlx::query_scalar("SELECT is_superuser FROM users WHERE id = $1")
+            .bind(user_id)
+            .fetch_one(db)
+            .await?;
+        Ok(if is_superuser {
+            Self::superuser()
+        } else {
+            Self::member(user_id)
+        })
+    }
+
     /// An org admin: the given members, plus the unattributed rows admins may see.
     pub fn members(user_ids: Vec<Uuid>) -> Self {
         Self {

@@ -390,6 +390,11 @@ impl EventStore {
                 report.failed.push("session_erasure_requests".into());
             }
         }
+        if let Err(e) = self.backfill_tool_calls_daily().await {
+            metrics::metrics().failure("tool_calls_daily");
+            tracing::error!(target: "nasiko::tiering", error = %e, "tool_calls_daily backfill failed; retried next run");
+            report.failed.push("tool_calls_daily".into());
+        }
         let trace_base = trace_tier_cutoff(now, &self.cfg);
         let trace_hold: Result<Option<DateTime<Utc>>> = self.hold.trace_usage_read_to().await;
         let chat_cutoff = now - TimeDelta::days(self.cfg.chat_idle_days.max(1));
@@ -571,6 +576,9 @@ impl EventStore {
         Ok(keys.len() as u64)
     }
 
+    /// Delete the batch's hot rows and add exactly those rows to `tool_calls_daily`
+    /// (INS-12): one statement, so a call re-ingested in place between a rollup and a
+    /// delete cannot be counted in one and not the other.
     async fn finish_tool_calls_batch(&self, batch_id: Uuid, keys: &[String]) -> Result<()> {
         let (traces, calls): (Vec<String>, Vec<String>) = keys
             .iter()
@@ -581,10 +589,14 @@ impl EventStore {
         sqlx::query("SET LOCAL nasiko.tiering = 'on'")
             .execute(&mut *tx)
             .await?;
-        sqlx::query(
-            "DELETE FROM tool_calls tc USING unnest($1::text[], $2::text[]) AS k(t, c)
-             WHERE tc.trace_id = k.t AND tc.call_id = k.c",
-        )
+        sqlx::query(&format!(
+            "WITH gone AS (
+                 DELETE FROM tool_calls tc USING unnest($1::text[], $2::text[]) AS k(t, c)
+                 WHERE tc.trace_id = k.t AND tc.call_id = k.c
+                 RETURNING tc.started_at, tc.user_id, tc.agent_id, tc.agent_name,
+                           tc.tool_kind, tc.tool_name, tc.status, tc.duration_ms)
+             {TOOL_CALLS_DAILY_UPSERT}"
+        ))
         .bind(&traces)
         .bind(&calls)
         .execute(&mut *tx)
@@ -825,6 +837,64 @@ impl EventStore {
             out.extend(trace_usage::from_record_batch(&b)?);
         }
         Ok(out)
+    }
+
+    /// INS-12: adds the `tool_calls` batches tiered before `tool_calls_daily` existed
+    /// (listed by migration 0143) to it, read back from Lance. Each chunk's rollup and its
+    /// removal from the list commit together, so a crash repeats no batch and skips none.
+    async fn backfill_tool_calls_daily(&self) -> Result<u64> {
+        let mut done: u64 = 0;
+        loop {
+            let mut tx = self.db.begin().await?;
+            let ids: Vec<Uuid> = sqlx::query_scalar(
+                "SELECT batch_id FROM tool_calls_daily_backfill
+                 ORDER BY batch_id LIMIT $1 FOR UPDATE SKIP LOCKED",
+            )
+            .bind(BACKFILL_BATCHES)
+            .fetch_all(&mut *tx)
+            .await?;
+            if ids.is_empty() {
+                return Ok(done);
+            }
+            let listed: Vec<String> = ids.iter().map(|i| cold::lit(&i.to_string())).collect();
+            let filter = format!("batch_id IN ({})", listed.join(", "));
+            let mut rows: Vec<tool_calls::ToolCallRow> = Vec::new();
+            for b in cold::scan(&self.uri(tool_calls::TABLE), &filter).await? {
+                rows.extend(
+                    tool_calls::cold_from_record_batch(&b)?
+                        .into_iter()
+                        .map(|c| c.row),
+                );
+            }
+            sqlx::query(&format!(
+                "WITH gone AS (
+                     SELECT * FROM unnest($1::timestamptz[], $2::uuid[], $3::uuid[], $4::text[],
+                                          $5::text[], $6::text[], $7::text[], $8::int8[])
+                         AS r(started_at, user_id, agent_id, agent_name, tool_kind, tool_name,
+                              status, duration_ms))
+                 {TOOL_CALLS_DAILY_UPSERT}"
+            ))
+            .bind(rows.iter().map(|r| r.started_at).collect::<Vec<_>>())
+            .bind(rows.iter().map(|r| r.user_id).collect::<Vec<_>>())
+            .bind(rows.iter().map(|r| r.agent_id).collect::<Vec<_>>())
+            .bind(
+                rows.iter()
+                    .map(|r| r.agent_name.clone())
+                    .collect::<Vec<_>>(),
+            )
+            .bind(rows.iter().map(|r| r.tool_kind.clone()).collect::<Vec<_>>())
+            .bind(rows.iter().map(|r| r.tool_name.clone()).collect::<Vec<_>>())
+            .bind(rows.iter().map(|r| r.status.clone()).collect::<Vec<_>>())
+            .bind(rows.iter().map(|r| r.duration_ms).collect::<Vec<_>>())
+            .execute(&mut *tx)
+            .await?;
+            sqlx::query("DELETE FROM tool_calls_daily_backfill WHERE batch_id = ANY($1)")
+                .bind(&ids)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            done += ids.len() as u64;
+        }
     }
 
     /// Settles one `writing` `tool_calls` batch left by a crash.
@@ -2073,8 +2143,29 @@ impl EventStore {
     }
 }
 
+/// Adds the tool calls in the CTE `gone` to `tool_calls_daily` (INS-12, migration 0143):
+/// the tiering batch's deleted hot rows, or a backfilled batch read back from Lance.
+const TOOL_CALLS_DAILY_UPSERT: &str = "INSERT INTO tool_calls_daily AS d (day, user_id, agent_id,
+         agent_name, tool_kind, tool_name, status, calls, failures, total_ms, timed_calls)
+     SELECT (started_at AT TIME ZONE 'UTC')::date,
+            COALESCE(user_id, '00000000-0000-0000-0000-000000000000'::uuid),
+            COALESCE(agent_id, '00000000-0000-0000-0000-000000000000'::uuid),
+            agent_name, COALESCE(tool_kind, ''), tool_name, status,
+            count(*), count(*) FILTER (WHERE status IN ('error', 'failed', 'timed_out')),
+            COALESCE(sum(duration_ms), 0)::bigint, count(duration_ms)
+       FROM gone
+      GROUP BY 1, 2, 3, 4, 5, 6, 7
+     ON CONFLICT (day, user_id, agent_id, agent_name, tool_kind, tool_name, status) DO UPDATE SET
+         calls = d.calls + EXCLUDED.calls,
+         failures = d.failures + EXCLUDED.failures,
+         total_ms = d.total_ms + EXCLUDED.total_ms,
+         timed_calls = d.timed_calls + EXCLUDED.timed_calls";
+
+/// Tiered `tool_calls` batches one backfill transaction reads back from Lance.
+const BACKFILL_BATCHES: i64 = 32;
+
 /// Every Postgres table (raw and rollup) holding per-user tiered data.
-const HOT_TABLES: [&str; 11] = [
+const HOT_TABLES: [&str; 12] = [
     "trace_usage",
     "trace_usage_daily",
     "trace_totals",
@@ -2085,6 +2176,7 @@ const HOT_TABLES: [&str; 11] = [
     "context_reports",
     "context_reports_daily",
     "tool_calls",
+    "tool_calls_daily",
     "flows",
 ];
 

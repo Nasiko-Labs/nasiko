@@ -395,7 +395,99 @@ async fn tiers_tool_calls_and_reads_them_back() {
     );
     s.erase_user(u).await.unwrap();
     assert_eq!(scalar(&db, "SELECT count(*) FROM tool_calls").await, 0);
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM tool_calls_daily").await,
+        0
+    );
     assert!(s.session_tool_calls("s1").await.unwrap().is_empty());
+}
+
+/// `(calls, failures, total_ms, timed_calls)` summed over every `tool_calls_daily` row.
+async fn tool_totals(db: &PgPool) -> (i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT COALESCE(sum(calls), 0)::int8, COALESCE(sum(failures), 0)::int8,
+                COALESCE(sum(total_ms), 0)::int8, COALESCE(sum(timed_calls), 0)::int8
+           FROM tool_calls_daily",
+    )
+    .fetch_one(db)
+    .await
+    .unwrap()
+}
+
+/// INS-12: a tiered batch leaves its totals in `tool_calls_daily`, and a batch tiered
+/// before the rollup existed is backfilled from Lance exactly once.
+#[tokio::test]
+async fn tiered_tool_calls_leave_daily_totals_and_old_batches_are_backfilled() {
+    let db = fresh_db().await;
+    let dir = tempfile::tempdir().unwrap();
+    let u = user(&db).await;
+    for (c, d) in [("a", 100), ("b", 100), ("c", 95), ("d", 10)] {
+        tool_call(&db, u, c, d).await;
+    }
+    // A platform agent's failure is 'error', a coding agent's 'failed'; neither has to
+    // carry a duration.
+    sqlx::query("UPDATE tool_calls SET status = 'error', duration_ms = NULL WHERE call_id = 'b'")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tool_calls SET status = 'failed' WHERE call_id = 'c'")
+        .execute(&db)
+        .await
+        .unwrap();
+    let s = store(&db, &dir);
+    s.run_once(Utc::now()).await.unwrap().unwrap();
+    let tiered = (3, 2, 10, 2);
+    assert_eq!(tool_totals(&db).await, tiered);
+    assert_eq!(
+        scalar(
+            &db,
+            "SELECT count(*) FROM tool_calls_daily WHERE user_id IS NULL"
+        )
+        .await,
+        0
+    );
+    // The insights view shows the totals to their owner only.
+    for (who, calls) in [(u, 3), (Uuid::new_v4(), 0)] {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('insights.user_ids', $1, true)")
+            .bind(who.to_string())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let seen: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(sum(calls), 0)::int8 FROM insights.tool_calls_daily
+              WHERE tool_kind IS NULL AND agent_id IS NULL",
+        )
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(seen, calls, "{who}");
+    }
+
+    // As if the batch had been tiered before migration 0143: no totals, listed for backfill.
+    sqlx::query("DELETE FROM tool_calls_daily")
+        .execute(&db)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO tool_calls_daily_backfill
+         SELECT batch_id FROM tier_batches WHERE table_name = 'tool_calls'",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    s.run_once(Utc::now()).await.unwrap().unwrap();
+    assert_eq!(tool_totals(&db).await, tiered);
+    assert_eq!(
+        scalar(&db, "SELECT count(*) FROM tool_calls_daily_backfill").await,
+        0
+    );
+    s.run_once(Utc::now()).await.unwrap().unwrap();
+    assert_eq!(
+        tool_totals(&db).await,
+        tiered,
+        "backfilled once, not per run"
+    );
 }
 
 #[tokio::test]

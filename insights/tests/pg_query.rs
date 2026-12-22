@@ -175,24 +175,57 @@ async fn a_base_table_is_rejected_by_the_guard() {
     )
     .await
     .expect_err("base tables are not allowed");
-    assert_eq!(err.code, "rejected");
+    assert_eq!(err.code, "unknown_relation");
     assert!(err.message.contains("not allowed"), "{}", err.message);
 }
 
+/// The A8 contract: our own code, Postgres's SQLSTATE beside it, and the position where the caller
+/// wrote the name (not where it sits in the wrapped query that ran).
 #[tokio::test]
-async fn an_unknown_column_passes_the_sqlstate_with_a_hint() {
+async fn an_unknown_column_is_unknown_column_with_the_sqlstate_position_and_a_hint() {
     let db = fresh_db().await;
     let (a, _b) = seed(&db).await;
     let err = pg_query::run(
         &db,
-        &query("SELECT no_such_column FROM insights.trace_usage"),
+        &query("SELECT  no_such_column FROM insights.trace_usage"),
         &Scope::member(a),
     )
     .await
     .expect_err("undefined column");
-    assert_eq!(err.code, "42703");
+    assert_eq!(err.code, "unknown_column");
+    assert_eq!(err.sqlstate.as_deref(), Some("42703"));
+    assert_eq!(err.position, Some(9), "{err:?}");
     let hint = err.hint.unwrap_or_default();
     assert!(hint.contains("valid columns"), "{hint}");
+}
+
+/// What runs is the parsed query, so a trailing `;` or comment, which the guard accepts, no longer
+/// breaks the row-cap wrapper or `validate`'s EXPLAIN.
+#[tokio::test]
+async fn a_trailing_semicolon_or_comment_runs() {
+    let db = fresh_db().await;
+    let (a, _b) = seed(&db).await;
+    for sql in [
+        "SELECT count(*) AS n FROM insights.trace_usage;",
+        "SELECT count(*) AS n FROM insights.trace_usage -- mine",
+        "SELECT count(*) AS n FROM insights.trace_usage; -- mine",
+    ] {
+        let ran = pg_query::run(&db, &query(sql), &Scope::member(a))
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        assert_eq!(ran.rows[0]["n"], 2, "{sql}");
+        let validated = pg_query::run(
+            &db,
+            &PgQueryInput {
+                sql: sql.into(),
+                validate: true,
+            },
+            &Scope::member(a),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("validate {sql}: {e:?}"));
+        assert!(validated.plan.is_some(), "{sql}");
+    }
 }
 
 #[tokio::test]
@@ -248,7 +281,54 @@ async fn a_member_cannot_switch_the_scope_from_sql() {
         let err = pg_query::run(&db, &query(sql), &Scope::member(a))
             .await
             .expect_err(sql);
-        assert_eq!(err.code, "rejected", "{sql}: {err:?}");
+        assert_eq!(err.code, "not_allowed", "{sql}: {err:?}");
     }
     assert_eq!(count(&db, &Scope::member(a)).await, 2);
+}
+
+/// Migration 0142 promises each `insights.*` view is exactly one `spec::PG_VIEWS` entry, column
+/// for column; the descriptions and the catalog are generated from the spec, so a column the
+/// view lacks (or types differently) would be advertised to agents and then fail. Every view
+/// in the schema has an entry, and each entry's columns are the view's, in order, same types.
+#[tokio::test]
+async fn every_insights_view_matches_its_spec_entry() {
+    use nasiko_insights::spec::PG_VIEWS;
+    let db = fresh_db().await;
+    let mut gaps: Vec<String> = Vec::new();
+    let in_db: Vec<String> = sqlx::query_scalar(
+        "SELECT 'insights.' || table_name FROM information_schema.views
+          WHERE table_schema = 'insights' ORDER BY 1",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    for name in &in_db {
+        if !PG_VIEWS.iter().any(|v| v.name == name) {
+            gaps.push(format!("{name} has no spec entry"));
+        }
+    }
+    for v in PG_VIEWS {
+        let table = v.name.trim_start_matches("insights.");
+        let actual: Vec<(String, String)> = sqlx::query_as(
+            "SELECT column_name::text,
+                    CASE data_type WHEN 'timestamp with time zone' THEN 'timestamptz'
+                                   ELSE data_type END::text
+               FROM information_schema.columns
+              WHERE table_schema = 'insights' AND table_name = $1
+              ORDER BY ordinal_position",
+        )
+        .bind(table)
+        .fetch_all(&db)
+        .await
+        .unwrap();
+        let spec: Vec<(String, String)> = v
+            .columns
+            .iter()
+            .map(|c| (c.doc.name.to_string(), c.sql_type.to_string()))
+            .collect();
+        if actual != spec {
+            gaps.push(format!("{}:\n  view {actual:?}\n  spec {spec:?}", v.name));
+        }
+    }
+    assert!(gaps.is_empty(), "{}", gaps.join("\n"));
 }
