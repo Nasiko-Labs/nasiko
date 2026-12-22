@@ -34,7 +34,7 @@ fn catalog_text() -> String {
     format!(
         "Describe what {PG_QUERY_TOOL} and {LANCE_QUERY_TOOL} can read: the Postgres views and \
          Lance datasets with every column's type and unit, each dataset's cold_max (its newest \
-         row in Lance) and hot_from (the first instant not in Lance, where Postgres takes over), \
+         row in Lance) and how to read its two tiers together, \
          the join keys, the limits and example queries. \
          Call it before writing an insights query. Read-only; it returns no user data."
     )
@@ -46,8 +46,8 @@ fn pg_query_text() -> String {
             "Run one read-only SELECT (Postgres SQL) on the insights views: usage, spend, tool \
              calls, savings, history selection, settings changes, flows and chat metadata. Only \
              rows of users you may see come back; no query can widen that.\n\n\
-             Call {CATALOG_TOOL} first: it lists every column, and each dataset's hot_from, the \
-             first instant not yet in {LANCE_QUERY_TOOL}'s tier, where these views take over."
+             Call {CATALOG_TOOL} first: it lists every column, and each dataset's cold_max, the \
+             newest row in {LANCE_QUERY_TOOL}'s tier."
         ),
         section(
             "Views (time column, then key columns with [unit])",
@@ -64,15 +64,15 @@ fn pg_query_text() -> String {
             [
                 format!(
                     "Totals over any range: {} each cover all history in one query. Savings: \
-                     insights.token_savings_daily holds tiered days and insights.token_savings \
-                     the rows after.",
+                     add insights.token_savings_daily (tiered rows) and insights.token_savings \
+                     (the rest) over the same range.",
                     all_history_views()
                 ),
                 format!(
-                    "Rows, percentiles and columns no total keeps: the hot views of {} hold rows \
-                     from their dataset's hot_from on only. For earlier rows call \
-                     {LANCE_QUERY_TOOL} for [from, hot_from) and this tool for [hot_from, to), \
-                     then combine; never query a period in both.",
+                    "Rows, percentiles and columns no total keeps: the hot views of {} hold only \
+                     rows not yet moved to Lance. For a range reaching back to a dataset's cold_max \
+                     or earlier, query {LANCE_QUERY_TOOL} and this tool over the whole range and add \
+                     the results: each row is in exactly one, and older rows can still be here.",
                     names_with_split(&[Split::ByTime])
                 ),
                 format!(
@@ -104,7 +104,7 @@ fn lance_query_text() -> String {
              out of Postgres into Lance, kept forever. Joins across tables are allowed. Only rows \
              of users you may see come back; no query can widen that.\n\n\
              Call {CATALOG_TOOL} first: it lists every column, and each table's cold_max (its \
-             newest row here) and hot_from (the first instant not here)."
+             newest row here)."
         ),
         section(
             "Tables (time column, then key columns with [unit])",
@@ -126,7 +126,7 @@ fn lance_query_text() -> String {
                     "When results cover every user (an admin's), a query also needs = or IN on \
                      user_id, agent_id or session_id, or a range of at most {} days on each \
                      table's time column (a lower bound; with no upper bound the range runs to \
-                     hot_from), or it is refused (\"narrow the query: add user/agent filter or \
+                     cold_max), or it is refused (\"narrow the query: add user/agent filter or \
                      shorten the range\").",
                     LIMITS.lance_max_days_without_id_filter
                 ),
@@ -141,10 +141,9 @@ fn lance_query_text() -> String {
             "Choosing where to read",
             [
                 format!(
-                    "{}: rows up to cold_max are here, rows from hot_from (cold_max + 1 µs) on \
-                     are in the hot view; query this tool for [from, hot_from) and \
-                     {PG_QUERY_TOOL} for [hot_from, to), then combine; never query a period in \
-                     both. Totals over any range are cheaper from {}.",
+                    "{}: nothing after cold_max is here, and older rows can still be in the hot \
+                     view; query this tool and {PG_QUERY_TOOL} over the whole range and add the \
+                     results: each row is in exactly one. Totals over any range are cheaper from {}.",
                     names_with_split(&[Split::ByTime]),
                     all_history_views()
                 ),
@@ -207,8 +206,8 @@ fn view_line(v: &PgView) -> String {
     let split = v.dataset.and_then(spec::dataset).map(|d| d.split);
     let coverage = match (v.kind, split) {
         (ViewKind::AllHistory, _) => "all history",
-        (ViewKind::TieredRollup, _) => "tiered days, before hot_from",
-        (ViewKind::Hot, Some(Split::ByTime)) => "hot rows, from hot_from on",
+        (ViewKind::TieredRollup, _) => "tiered rows only",
+        (ViewKind::Hot, Some(Split::ByTime)) => "hot rows, not yet in Lance",
         (ViewKind::Hot, _) => "hot rows; not split by time",
     };
     let time_type = v.column(v.time_column).map_or("", |c| c.sql_type);

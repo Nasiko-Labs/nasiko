@@ -99,8 +99,8 @@ pub struct Meta {
     /// The store and the relations read, so an answer can say where its numbers came from.
     pub source: String,
     /// The time range of the tier that was read; `null` when not reported. A Lance read ends
-    /// (`to`, exclusive) at the `hot_from` of the datasets read; a Postgres read of a time-split
-    /// dataset's hot rows starts (`from`) at its `hot_from`; an open end is `null`.
+    /// (`to`, exclusive) just after the `cold_max` of the datasets read; older rows can still be in
+    /// Postgres, so it does not mean the range is complete. An open end is `null`.
     pub tier_range: Option<TierRange>,
     /// Rows read from storage to answer the query, when the store reports it; `null` otherwise.
     pub scanned_rows: Option<u64>,

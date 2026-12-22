@@ -1,5 +1,5 @@
 //! `insights_catalog` (TECH-2026-050 A5): what an agent needs before it writes a query. It lists
-//! the views and datasets with their columns, types and units, where each dataset's tiers meet,
+//! the views and datasets with their columns, types and units, how to read each dataset's two tiers,
 //! the join keys, the limits and worked examples.
 //!
 //! It holds no user data, so it is the same for every caller.
@@ -11,33 +11,64 @@ use chrono::{DateTime, TimeDelta, Utc};
 use schemars::JsonSchema;
 use serde::Serialize;
 use sqlx::PgPool;
+use uuid::Uuid;
 
 use crate::limits::{LIMITS, Limits};
 use crate::spec::{self, ColumnDoc, Example, JoinKey, LanceDataset, PgView, Split, Unit, ViewKind};
 
-/// The newest tiered row per `tier_batches.table_name`, which is every cold dataset's
-/// `cold_max`, read at once (`EventStore::cold_max` generalised, TECH-2026-050 INS-11).
+/// What each `tier_batches.table_name` has in Lance, read at once (`EventStore::cold_max`
+/// generalised, TECH-2026-050 INS-11).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct TierBounds(HashMap<String, DateTime<Utc>>);
+pub struct TierBounds {
+    /// The newest tiered row per table: every cold dataset's `cold_max`.
+    cold_max: HashMap<String, DateTime<Utc>>,
+    /// Batches still being tiered: their rows may be in Lance already but are still in Postgres,
+    /// so a Lance read leaves them out.
+    writing: HashMap<String, Vec<Uuid>>,
+}
 
 impl TierBounds {
     pub fn new(bounds: impl IntoIterator<Item = (String, DateTime<Utc>)>) -> Self {
-        Self(bounds.into_iter().collect())
+        Self {
+            cold_max: bounds.into_iter().collect(),
+            writing: HashMap::new(),
+        }
+    }
+
+    /// The same bounds with `batches` of `table` still being tiered.
+    pub fn with_writing(mut self, table: &str, batches: Vec<Uuid>) -> Self {
+        self.writing.insert(table.to_string(), batches);
+        self
     }
 
     /// Only `live` batches count: a `writing` batch may not be in Lance yet.
     pub async fn load(db: &PgPool) -> Result<Self, sqlx::Error> {
-        let rows: Vec<(String, DateTime<Utc>)> = sqlx::query_as(
-            "SELECT table_name, max(max_ts) FROM tier_batches WHERE state = 'live' \
-             GROUP BY table_name",
+        let rows: Vec<(String, Option<DateTime<Utc>>, Vec<Uuid>)> = sqlx::query_as(
+            "SELECT table_name, max(max_ts) FILTER (WHERE state = 'live'), \
+                    coalesce(array_agg(batch_id) FILTER (WHERE state = 'writing'), '{}') \
+             FROM tier_batches GROUP BY table_name",
         )
         .fetch_all(db)
         .await?;
-        Ok(Self::new(rows))
+        let mut bounds = Self::default();
+        for (table, cold_max, writing) in rows {
+            if let Some(at) = cold_max {
+                bounds.cold_max.insert(table.clone(), at);
+            }
+            if !writing.is_empty() {
+                bounds.writing.insert(table, writing);
+            }
+        }
+        Ok(bounds)
     }
 
     pub fn cold_max(&self, table: &str) -> Option<DateTime<Utc>> {
-        self.0.get(table).copied()
+        self.cold_max.get(table).copied()
+    }
+
+    /// The batches of `table` still being tiered.
+    pub fn writing(&self, table: &str) -> &[Uuid] {
+        self.writing.get(table).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -45,7 +76,7 @@ impl TierBounds {
 pub struct Catalog {
     /// What `insights_pg_query` reads.
     pub postgres: Vec<ViewEntry>,
-    /// What `insights_lance_query` reads, each dataset with where its tiers meet.
+    /// What `insights_lance_query` reads, each dataset with how to read its two tiers.
     pub lance: Vec<DatasetEntry>,
     pub join_keys: Vec<JoinKeyEntry>,
     pub limits: Limits,
@@ -83,12 +114,9 @@ pub struct DatasetEntry {
     pub note: &'static str,
     pub time_column: &'static str,
     pub split: Split,
-    /// The newest row in Lance; `null` until the first batch is tiered.
+    /// The newest row in Lance; `null` until the first batch is tiered. Nothing after it is here,
+    /// but older rows can still be in `hot_view`, so it is not a boundary between the tiers.
     pub cold_max: Option<DateTime<Utc>>,
-    /// Where Postgres takes over, set only when `split` is `by_time`: the first instant not in
-    /// Lance, one microsecond after `cold_max`. Rows before it are here, rows from it on are in
-    /// `hot_view`.
-    pub hot_from: Option<DateTime<Utc>>,
     /// The `insights.*` view holding this dataset's hot rows.
     pub hot_view: Option<&'static str>,
     /// How to cover a time range with this dataset and its hot view.
@@ -148,8 +176,9 @@ pub(crate) fn lance_sql_type(ty: &DataType) -> String {
 fn how_to_query(split: Split, tiered: bool) -> &'static str {
     match (split, tiered) {
         (Split::ByTime, true) => {
-            "Query this dataset for [from, hot_from) and hot_view for [hot_from, to), then \
-             combine; never query a period in both."
+            "For a range reaching back to cold_max or earlier, query this dataset and hot_view over \
+             the whole range and add the results: each row is in exactly one of them, and older \
+             rows can still be hot. For a range wholly after cold_max, query hot_view only."
         }
         (Split::ByTime, false) => "Nothing has reached Lance yet: query hot_view only.",
         (Split::BySession | Split::ByFlow, _) => {
@@ -192,7 +221,6 @@ fn dataset_entry(d: &LanceDataset, cold_max: Option<DateTime<Utc>>) -> DatasetEn
         time_column: d.time_column,
         split: d.split,
         cold_max,
-        hot_from: cold_max.filter(|_| d.split == Split::ByTime).map(hot_from),
         hot_view: d.hot_view,
         how_to_query: how_to_query(d.split, cold_max.is_some()),
         row_key: d.row_key.to_vec(),
@@ -205,10 +233,10 @@ fn dataset_entry(d: &LanceDataset, cold_max: Option<DateTime<Utc>>) -> DatasetEn
     }
 }
 
-/// The first instant after `cold_max`. `cold_max` is the newest tiered row's own time, and that
-/// row has left Postgres, so a split at `cold_max` itself would miss it. Timestamps are
-/// microseconds in both tiers, so nothing falls between the two.
-pub fn hot_from(cold_max: DateTime<Utc>) -> DateTime<Utc> {
+/// The first instant after `cold_max`, where a Lance read ends (exclusive). It is not where Postgres
+/// starts: tiering can leave older rows hot (a `TieringHold`, a batch cut at equal timestamps, a row
+/// written late), so the hot tier overlaps the cold one in time.
+pub fn cold_end(cold_max: DateTime<Utc>) -> DateTime<Utc> {
     cold_max + TimeDelta::microseconds(1)
 }
 
@@ -242,28 +270,24 @@ mod tests {
     }
 
     #[test]
-    fn a_by_time_dataset_turns_hot_just_after_its_newest_tiered_row() {
+    fn a_by_time_dataset_is_read_from_both_tiers_over_the_whole_range() {
         let catalog = build(&bounds(&[("tool_calls", 14)]), at(15));
         let tool_calls = entry(&catalog, "tool_calls");
         assert_eq!(tool_calls.cold_max, Some(at(14)));
-        assert_eq!(
-            tool_calls.hot_from,
-            Some(at(14) + TimeDelta::microseconds(1))
-        );
         assert_eq!(tool_calls.hot_view, Some("insights.tool_calls"));
-        assert!(tool_calls.how_to_query.contains("[from, hot_from)"));
+        assert!(tool_calls.how_to_query.contains("over the whole range"));
     }
 
     #[test]
     fn a_dataset_with_nothing_tiered_is_all_hot() {
         let catalog = build(&TierBounds::default(), at(15));
         let trace_usage = entry(&catalog, "trace_usage");
-        assert_eq!((trace_usage.cold_max, trace_usage.hot_from), (None, None));
+        assert_eq!(trace_usage.cold_max, None);
         assert!(trace_usage.how_to_query.contains("hot_view only"));
     }
 
     #[test]
-    fn session_and_flow_datasets_have_no_hot_from() {
+    fn session_and_flow_datasets_keep_one_row_per_key() {
         let catalog = build(&bounds(&[("chat_messages", 2), ("flows", 3)]), at(15));
         for (name, cold_max) in [
             ("chat_messages", at(2)),
@@ -272,7 +296,6 @@ mod tests {
         ] {
             let d = entry(&catalog, name);
             assert_eq!(d.cold_max, Some(cold_max), "{name}");
-            assert_eq!(d.hot_from, None, "{name}");
             assert!(
                 d.how_to_query.contains("keep one row per row_key"),
                 "{name}"
@@ -286,7 +309,6 @@ mod tests {
         let token_usage = entry(&catalog, "token_usage");
         assert_eq!(token_usage.split, Split::ColdOnly);
         assert_eq!(token_usage.hot_view, None);
-        assert_eq!(token_usage.hot_from, None);
     }
 
     #[test]
@@ -361,7 +383,7 @@ mod tests {
             .unwrap();
         assert_eq!(tool_calls["split"], "by_time");
         assert_eq!(tool_calls["cold_max"], "2026-11-14T03:00:00Z");
-        assert_eq!(tool_calls["hot_from"], "2026-11-14T03:00:00.000001Z");
+        assert!(tool_calls.get("hot_from").is_none());
         assert_eq!(json["limits"]["max_rows"], LIMITS.max_rows);
     }
 

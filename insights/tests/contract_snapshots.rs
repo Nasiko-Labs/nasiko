@@ -53,10 +53,10 @@ fn read_at() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 17, 9, 30, 0).unwrap()
 }
 
-/// `tool_calls`' and `trace_usage`'s boundary in these examples: the newest tiered row, and the
-/// `hot_from` just after it (TECH-2026-050: hot_from = cold_max + 1 µs).
+/// `tool_calls`' and `trace_usage`'s cold tier in these examples: its newest row, and the end of a
+/// Lance read one microsecond after it.
 const COLD_MAX: &str = "2026-11-14T23:59:59.999999Z";
-const HOT_FROM: &str = "2026-11-15T00:00:00Z";
+const COLD_END: &str = "2026-11-15T00:00:00Z";
 
 fn column(name: &str, ty: &str, unit: Option<&str>) -> ColumnMeta {
     ColumnMeta {
@@ -105,7 +105,7 @@ fn a_postgres_result() {
     );
 }
 
-/// The first `insights_lance_query` example: p95 tool latency up to `tool_calls`' `hot_from`.
+/// The first `insights_lance_query` example: p95 latency of tiered tool calls.
 /// `calls` and `p95_ms` are computed, so they carry no unit.
 #[test]
 fn a_lance_result() {
@@ -125,7 +125,7 @@ fn a_lance_result() {
                 source: "lance:tool_calls".into(),
                 tier_range: Some(TierRange {
                     from: None,
-                    to: Some(at(HOT_FROM)),
+                    to: Some(at(COLD_END)),
                 }),
                 scanned_rows: Some(48_210),
                 freshness: at(COLD_MAX),
@@ -150,7 +150,7 @@ fn a_validated_query() {
             meta: Meta {
                 source: "postgres:insights.trace_usage".into(),
                 tier_range: Some(TierRange {
-                    from: Some(at(HOT_FROM)),
+                    from: Some(at(COLD_END)),
                     to: None,
                 }),
                 scanned_rows: None,

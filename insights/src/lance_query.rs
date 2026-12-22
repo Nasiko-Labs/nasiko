@@ -12,8 +12,8 @@
 //!     hidden name and reached only through a generated view that (a) projects *only* the dataset's
 //!     exposed columns, dropping content (INS-8); (b) filters `user_id` to the caller's [`Scope`],
 //!     resolved from identity and never from the arguments or the SQL (§7; a `user_id` filter
-//!     naming someone outside it is refused, [`crate::scope`]); and (c) keeps only rows older
-//!     than the dataset's `cold_max`, so the hot tier is never double-counted (INS-6). The view,
+//!     naming someone outside it is refused, [`crate::scope`]); and (c) keeps only rows up to
+//!     the dataset's `cold_max` and outside unfinished tiering batches, so the hot tier is never double-counted (INS-6). The view,
 //!     not the guard, is the real guarantee.
 //!  3. Execution runs with DDL/DML/statements disabled, a capped spilling memory pool (INS-14), a
 //!     wall-clock timeout over the whole call and a row cap, and at most
@@ -55,7 +55,7 @@ use tokio::time::timeout_at;
 
 use nasiko_event_store::EventStore;
 
-use crate::catalog::{TierBounds, hot_from};
+use crate::catalog::{TierBounds, cold_end};
 use crate::limits::{LIMITS, Limits};
 use crate::pg_query::{
     ALLOWED_FUNCTIONS, between_quotes, collect_cte_names, last_ident, nearest, statement_kind,
@@ -1119,7 +1119,7 @@ fn session() -> SessionContext {
 
 /// Register each referenced dataset's raw Lance provider under a hidden name, then a view of the
 /// dataset's own name that projects only exposed columns, filters to the caller's scope, and keeps
-/// only rows older than `cold_max`. A dataset with no cold data yet is registered empty, so a query
+/// only rows up to `cold_max` whose batch has finished tiering. A dataset with no cold data yet is registered empty, so a query
 /// over it returns no rows rather than failing.
 async fn register_scoped_views(
     ctx: &SessionContext,
@@ -1143,8 +1143,7 @@ async fn register_scoped_views(
                     .map_err(|e| df_error(e, guarded))?;
             }
         }
-        let cold_max = bounds.cold_max(d.bounds_table);
-        let view = scoped_view_sql(d, &raw, scope, cold_max);
+        let view = scoped_view_sql(d, &raw, scope, bounds);
         ctx.sql(&view)
             .await
             .map_err(internal)?
@@ -1155,12 +1154,7 @@ async fn register_scoped_views(
     Ok(())
 }
 
-fn scoped_view_sql(
-    d: &LanceDataset,
-    raw: &str,
-    scope: &Scope,
-    cold_max: Option<DateTime<Utc>>,
-) -> String {
+fn scoped_view_sql(d: &LanceDataset, raw: &str, scope: &Scope, bounds: &TierBounds) -> String {
     let cols = d
         .exposed
         .iter()
@@ -1168,9 +1162,9 @@ fn scoped_view_sql(
         .collect::<Vec<_>>()
         .join(", ");
     let scope_pred = scope_predicate(scope);
-    let time_pred = match cold_max {
-        // `cold_max` is the newest tiered row's own time, and that row has left Postgres (the hot
-        // view starts one microsecond later), so it is kept here.
+    let time_pred = match bounds.cold_max(d.bounds_table) {
+        // `cold_max` is the newest tiered row's own time, and that row has left Postgres, so it is
+        // kept here.
         Some(ts) => format!(
             "\"{}\" <= arrow_cast('{}', 'Timestamp(Microsecond, Some(\"UTC\"))')",
             d.time_column,
@@ -1179,8 +1173,20 @@ fn scoped_view_sql(
         // No cold data yet: the view is empty, so nothing is read before tiering has run.
         None => "false".to_string(),
     };
+    // An unfinished batch's rows are still in Postgres; showing them here too would count them twice.
+    let writing: Vec<String> = bounds
+        .writing(d.bounds_table)
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect();
+    let batch_pred = if writing.is_empty() {
+        "true".to_string()
+    } else {
+        format!("\"batch_id\" NOT IN ({})", writing.join(", "))
+    };
     format!(
-        "CREATE VIEW \"{}\" AS SELECT {cols} FROM \"{raw}\" WHERE ({scope_pred}) AND ({time_pred})",
+        "CREATE VIEW \"{}\" AS SELECT {cols} FROM \"{raw}\" \
+         WHERE ({scope_pred}) AND ({time_pred}) AND ({batch_pred})",
         d.name
     )
 }
@@ -1241,9 +1247,8 @@ fn meta(
     }
 }
 
-/// Where the cold tier the query read ends (exclusive): the `hot_from` (one microsecond after
-/// `cold_max`) of the time-split datasets it read, the earliest when there are several, so every
-/// one of them is complete up to it. `None` when none of them is split by time (session and flow
+/// Where the cold tier the query read ends (exclusive): one microsecond after the `cold_max` of the
+/// time-split datasets it read, the earliest when there are several. `None` when none of them is split by time (session and flow
 /// datasets are tiered whole, so a time range says nothing about them) or none has cold data yet.
 fn tier_end(guarded: &Guarded, bounds: &TierBounds) -> Option<DateTime<Utc>> {
     guarded
@@ -1252,7 +1257,7 @@ fn tier_end(guarded: &Guarded, bounds: &TierBounds) -> Option<DateTime<Utc>> {
         .filter(|d| matches!(d.split, Split::ByTime | Split::ColdOnly))
         .filter_map(|d| bounds.cold_max(d.bounds_table))
         .min()
-        .map(hot_from)
+        .map(cold_end)
 }
 
 /// Turn the result batches into typed `columns` and JSON `rows`. Column units come from the exposed

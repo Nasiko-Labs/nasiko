@@ -87,6 +87,35 @@ async fn member_sees_only_their_rows() {
     assert_eq!(count(&db, &Scope::member(a)).await, 2);
 }
 
+/// A caller's failing cast must only ever run on rows inside the scope: otherwise its error quotes
+/// another user's value. Holds only while every view is a `security_barrier`.
+#[tokio::test]
+async fn a_failing_cast_cannot_reveal_another_users_row() {
+    let db = fresh_db().await;
+    let a = add_user(&db).await;
+    let b = add_user(&db).await;
+    add_trace(&db, "1", Some(a), 1.0).await;
+    add_trace(&db, "secret-of-b", Some(b), 2.0).await;
+    let result = pg_query::run(
+        &db,
+        &query("SELECT count(*) AS n FROM insights.trace_usage WHERE CAST(trace_id AS int) = 1"),
+        &Scope::member(a),
+    )
+    .await
+    .expect("the cast never runs on b's row");
+    assert_eq!(result.rows[0]["n"], 1);
+
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
+         WHERE n.nspname = 'insights' AND c.relkind = 'v' \
+           AND NOT coalesce(c.reloptions::text[] && ARRAY['security_barrier=true', 'security_barrier'], false)",
+    )
+    .fetch_all(&db)
+    .await
+    .unwrap();
+    assert!(open.is_empty(), "views without security_barrier: {open:?}");
+}
+
 #[tokio::test]
 async fn superuser_sees_every_row() {
     let db = fresh_db().await;

@@ -43,7 +43,8 @@ impl Unit {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum Split {
-    /// Rows move by age, oldest first: rows before `hot_from` are in Lance, the rest in Postgres.
+    /// Rows move by age, but an old row can stay hot after newer ones have moved: read both tiers
+    /// over the whole range and add the results, since each row is in exactly one.
     ByTime,
     /// A session moves whole once idle and can take new messages after, so old rows can still be
     /// hot: read both tiers over the whole range and keep one row per `row_key`.
@@ -59,9 +60,9 @@ pub enum Split {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ViewKind {
-    /// Raw rows still in Postgres: since the dataset's `hot_from` only.
+    /// Raw rows still in Postgres: every recent row, and any older one not moved to Lance yet.
     Hot,
-    /// Daily totals of rows already moved to Lance: before the dataset's `hot_from` only.
+    /// Daily totals of rows already moved to Lance; the rows still in Postgres are not in them.
     TieredRollup,
     /// Every day there is, hot rows and tiered totals together.
     AllHistory,
@@ -662,7 +663,7 @@ pub const PG_VIEWS: &[PgView] = &[
     },
     PgView {
         name: "insights.token_savings_daily",
-        note: "Daily savings totals of tiered days only, before token_savings' hot_from; add insights.token_savings for later days.",
+        note: "Daily totals of tiered savings only; add insights.token_savings over the same range for the rest.",
         kind: ViewKind::TieredRollup,
         grain: "one row per (day, user, agent, layer, program, provider, model, context_tier)",
         time_column: "day",
@@ -961,7 +962,7 @@ LIMIT 20",
     },
     Example {
         tool: LANCE_QUERY_TOOL,
-        question: "p95 tool latency from June up to tool_calls' hot_from (2026-11-15 here)",
+        question: "p95 tool latency of tiered calls, June to mid-November (calls still hot are in insights.tool_calls)",
         sql: "SELECT tool_name, count(*) AS calls,
        approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms
 FROM tool_calls

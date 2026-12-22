@@ -67,15 +67,14 @@ async fn bounds_are_each_tables_newest_live_batch() {
     assert_eq!(bounds.cold_max("tool_calls"), Some(day(12)));
     assert_eq!(bounds.cold_max("flows"), Some(day(3)));
     assert_eq!(bounds.cold_max("trace_usage"), None);
+    assert_eq!(bounds.writing("tool_calls").len(), 1);
+    assert!(bounds.writing("flows").is_empty());
 
     let catalog = catalog::load(&db).await.unwrap();
     let entry = |n: &str| catalog.lance.iter().find(|d| d.name == n).unwrap().clone();
-    assert_eq!(
-        entry("tool_calls").hot_from,
-        Some(day(12) + Duration::microseconds(1))
-    );
+    assert_eq!(entry("tool_calls").cold_max, Some(day(12)));
     assert_eq!(entry("flow_participants").cold_max, Some(day(3)));
-    assert_eq!(entry("trace_usage").hot_from, None);
+    assert_eq!(entry("trace_usage").cold_max, None);
 
     drop_db(db, &name).await;
 }

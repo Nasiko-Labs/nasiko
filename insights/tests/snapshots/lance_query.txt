@@ -1,6 +1,6 @@
 Run one read-only SQL query (DataFusion SQL) on the cold tier: rows that have moved out of Postgres into Lance, kept forever. Joins across tables are allowed. Only rows of users you may see come back; no query can widen that.
 
-Call insights_catalog first: it lists every column, and each table's cold_max (its newest row here) and hot_from (the first instant not here).
+Call insights_catalog first: it lists every column, and each table's cold_max (its newest row here).
 
 Tables (time column, then key columns with [unit]):
 - trace_usage. Spend and latency per trace: one row per (trace, agent). Time: started_at timestamp (UTC). Columns: trace_id text, agent_name text, session_id text, agent_id text, user_id text (missing when the platform could not tell whose call it was; only admins see those rows), model text, input_tokens bigint [tokens], output_tokens bigint [tokens], cost_usd double [usd], latency_ms bigint [ms], source text ('agent' (platform agents), 'coding' (local coding agents) or 'acp' (harness sessions)). Indexed: user_id, agent_id, session_id. Hot rows: insights.trace_usage.
@@ -21,18 +21,18 @@ Join keys:
 
 Writing queries:
 - Every query must filter each table's time column, e.g. started_at >= TIMESTAMP '2026-06-01 00:00:00'.
-- When results cover every user (an admin's), a query also needs = or IN on user_id, agent_id or session_id, or a range of at most 31 days on each table's time column (a lower bound; with no upper bound the range runs to hot_from), or it is refused ("narrow the query: add user/agent filter or shorten the range").
+- When results cover every user (an admin's), a query also needs = or IN on user_id, agent_id or session_id, or a range of at most 31 days on each table's time column (a lower bound; with no upper bound the range runs to cold_max), or it is refused ("narrow the query: add user/agent filter or shorten the range").
 - Ids are text here (uuid in Postgres).
 - Percentiles: approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms).
 - = and IN filters on a table's indexed columns are fast; other filters scan.
 
 Choosing where to read:
-- trace_usage, tool_calls, token_savings, context_reports, user_setting_changes: rows up to cold_max are here, rows from hot_from (cold_max + 1 µs) on are in the hot view; query this tool for [from, hot_from) and insights_pg_query for [hot_from, to), then combine; never query a period in both. Totals over any range are cheaper from insights.trace_spend, insights.context_reports_spend.
+- trace_usage, tool_calls, token_savings, context_reports, user_setting_changes: nothing after cold_max is here, and older rows can still be in the hot view; query this tool and insights_pg_query over the whole range and add the results: each row is in exactly one. Totals over any range are cheaper from insights.trace_spend, insights.context_reports_spend.
 - flows, flow_participants, chat_messages: not split by time; query both tools over the whole range and keep one row per row_key.
 - token_usage: only here.
 
 Examples:
-1. p95 tool latency from June up to tool_calls' hot_from (2026-11-15 here):
+1. p95 tool latency of tiered calls, June to mid-November (calls still hot are in insights.tool_calls):
 SELECT tool_name, count(*) AS calls,
        approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms) AS p95_ms
 FROM tool_calls

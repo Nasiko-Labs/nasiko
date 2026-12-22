@@ -444,9 +444,9 @@ async fn meta_reports_where_the_cold_tier_ends_and_the_rows_scanned() {
         .tier_range
         .clone()
         .expect("a Lance read reports its tier");
-    let hot_from = nasiko_insights::catalog::hot_from(cold_end());
-    assert_eq!((range.from, range.to), (None, Some(hot_from)));
-    assert_eq!(res.meta.freshness, hot_from);
+    let end = nasiko_insights::catalog::cold_end(cold_end());
+    assert_eq!((range.from, range.to), (None, Some(end)));
+    assert_eq!(res.meta.freshness, end);
     assert_eq!(res.meta.scanned_rows, Some(2), "{:?}", res.meta);
 
     // A dataset with nothing tiered yet has no cold tier to report.
@@ -484,7 +484,7 @@ async fn the_newest_tiered_row_at_cold_max_is_returned() {
     let store = store_at(cold_path);
 
     // Tiering records `cold_max` as the newest tiered row's own time, and that row has left
-    // Postgres (the hot view starts one microsecond later), so Lance must return it.
+    // Postgres, so Lance must return it.
     let at_rows = Utc.timestamp_micros(row_micros()).unwrap();
     let bounds = TierBounds::new([("trace_usage".to_string(), at_rows)]);
     let res = run(&store, &bounds, &spend_bounded(), &Scope::superuser())
@@ -500,9 +500,40 @@ async fn the_newest_tiered_row_at_cold_max_is_returned() {
     assert_eq!(range.from, None);
     assert_eq!(
         range.to,
-        Some(nasiko_insights::catalog::hot_from(at_rows)),
-        "the range ends where the hot view starts"
+        Some(nasiko_insights::catalog::cold_end(at_rows)),
+        "the range ends just after the newest tiered row"
     );
+}
+
+/// A batch's rows reach Lance before they leave Postgres; until it finishes they count as hot only.
+#[tokio::test]
+async fn rows_of_an_unfinished_batch_are_hidden() {
+    let dir = tempfile::tempdir().unwrap();
+    let cold_path = dir.path().to_str().unwrap();
+    let user = Uuid::from_u128(USER_A).to_string();
+    let (live, writing) = (Uuid::from_u128(1), Uuid::from_u128(2));
+    write_rows(
+        cold_path,
+        "trace_usage",
+        2,
+        vec![
+            ("user_id", strings(&[&user, &user])),
+            ("trace_id", strings(&["t-live", "t-writing"])),
+            (
+                "batch_id",
+                strings(&[&live.to_string(), &writing.to_string()]),
+            ),
+            ("cost_usd", Arc::new(Float64Array::from(vec![1.0, 2.0]))),
+        ],
+    )
+    .await;
+    let store = store_at(cold_path);
+    let bounds = bounds_future().with_writing("trace_usage", vec![writing]);
+    let res = run(&store, &bounds, &spend_bounded(), &Scope::superuser())
+        .await
+        .expect("query runs");
+    assert_eq!(res.rows.len(), 1);
+    assert_eq!(res.rows[0]["cost_usd"].as_f64(), Some(1.0));
 }
 
 /// The query shapes the TRD's POC proved (§4.3): a weekly `date_trunc` series, a CTE with a
