@@ -1,7 +1,6 @@
 /**
- * `/chat` (plan §7, v1b §5.1, v1c §5.2): a new chat, its target from `?agent=`, `?auto=1` or the remembered choice.
- * The first send creates the chat, then moves to it. Coding sessions start in Code: the Coding group's harnesses are
- * shortcuts to `/code?harness=<id>`, taking a typed draft along (`/chat?harness=` redirects there too).
+ * `/chat` (plan §7, v1b §5.1, v1c §5.2): a new chat, its target from `?agent=`, `?auto=1` or the remembered
+ * choice. The first send creates the chat, then moves to it.
  */
 import { useQueryClient } from '@tanstack/react-query'
 import { Link, useNavigate, useRouter } from '@tanstack/react-router'
@@ -13,7 +12,6 @@ import { cn } from '@nasiko/ui/lib/utils'
 import { useAgentsDirectory } from '@nasiko/features/agents/api'
 import type { Skill } from '@nasiko/features/agents/types'
 import { chatKeys, removeSessionRow, sessionRows, upsertSessionRow, useChatSessions } from './api'
-import { useHarnesses } from './coding/api'
 import { AgentApps } from './components/AgentApps'
 import { Composer, type ComposerHandle, type ComposerMode } from './components/Composer'
 import {
@@ -25,15 +23,14 @@ import {
   TargetList,
 } from './components/NewChat'
 import { TargetPicker, type TargetChoice } from './components/TargetPicker'
+import { NewChatModelSlot, type PickedModel } from './components/NewChatModelSlot'
 import { NewSessionModeSlot } from './components/NewSessionModeSlot'
 import { StatusAnnouncer } from './components/StatusAnnouncer'
 import { TurnView, type TurnHandlers } from './components/TurnView'
 import { copy } from './copy'
 import {
   carryDraft,
-  CODE_DRAFT_KEY,
   dropUndo,
-  moveDraft,
   newChatDraftKey,
   pendingUndo,
   readDraft,
@@ -55,7 +52,6 @@ import {
   preselectTarget,
   resolveAgentParam,
   stoppedByOwner,
-  type Target,
 } from './target'
 import type { DisplayTurn } from './turnModel'
 import { isLivePhase, type LiveTurn, type SendInput } from './turnRegistry'
@@ -78,29 +74,29 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
   const navigate = useNavigate()
   const dir = useAgentsDirectory()
   const list = useChatSessions()
-  // The harnesses a coding session can be opened on, offered as shortcuts into Code: none while sessions are off or
-  // not set up, while the catalog loads, or when it can't be read.
-  const offered = useHarnesses().data ?? []
-  const target: Target = resolveAgentParam(search.agent, directoryOf(dir), isAuto(search))
+  const target = resolveAgentParam(search.agent, directoryOf(dir), isAuto(search))
   const agent = target.kind === 'direct' ? target.agent : undefined
   // A stopped agent someone else owns: this user can't start it, so say its owner stopped it.
   const byOwner = !!agent && stoppedByOwner(agent, userId)
   const routed = target.kind === 'routed'
   const noTarget = target.kind === 'choose'
-  const draftKey = newChatDraftKey(routed ? { routed: true } : { agentId: agent?.id })
+  const draftKeyOf = (a: { id: string } | undefined) =>
+    newChatDraftKey(routed ? { routed: true } : { agentId: a?.id })
   const [pendingId, setPendingId] = useState<string>()
   const live = useLiveTurn(registry, pendingId)
-  const [draft, setDraftRaw] = useDraft(userId, draftKey)
+  const [draft, setDraftRaw] = useDraft(userId, draftKeyOf(agent))
   const [sendError, setSendError] = useState<unknown>(null)
   const [replaceWith, setReplaceWith] = useState<string | null>(null)
   const [pickerOpen, setPickerOpen] = useState(false)
-  // A harness agent's session mode as `agent:<id>`, picked before the first message (null: the harness's default).
-  // The view remounts per target, so a pick never carries over to another agent.
+  // A harness agent's session mode, picked before the first message (null: the server's default). The view remounts
+  // per target, so a pick never carries over to another agent.
   const [pickedMode, setPickedMode] = useState<string | null>(null)
+  // The model and effort picked for the chat before its first message, sent with the create (null: the defaults).
+  const [pickedModel, setPickedModel] = useState<PickedModel>({ model: null, effort: null })
   const titlePrefix = useTitlePrefix()
   // A target choice that displaced a saved draft offers Undo here (DS-T1, E15). This view remounts per
   // target, so the offer is read once from drafts.ts.
-  const [undo, setUndo] = useState(() => pendingUndo(userId, draftKey))
+  const [undo, setUndo] = useState(() => pendingUndo(userId, draftKeyOf(agent)))
   useEffect(() => {
     if (!undo) return
     const t = setTimeout(() => setUndo(null), Math.max(0, undo.expiresAt - Date.now()))
@@ -141,26 +137,18 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
       replace: true,
     })
 
-  /**
-   * A user's choice (picker or target list): the text on screen follows it, and it is remembered (C2). A harness is a
-   * shortcut into Code's launcher: the typed text becomes its first message, unless the launcher holds one already.
-   */
+  /** A user's choice (picker or target list): the text on screen follows it, and it is remembered (C2). */
   const choose = (c: TargetChoice) => {
-    if (c.kind === 'coding') {
-      moveDraft(userId, draftKey, CODE_DRAFT_KEY)
-      void navigate({ to: '/code', search: { ...carry, harness: c.harness.id } })
-      return
-    }
     const to =
       c.kind === 'routed'
         ? newChatDraftKey({ routed: true })
         : newChatDraftKey({ agentId: c.agent.id })
-    carryDraft(userId, draftKey, to)
+    carryDraft(userId, draftKeyOf(agent), to)
     rememberTarget(
       userId,
       c.kind === 'routed' ? { kind: 'orchestrator' } : { kind: 'agent', id: c.agent.id },
     )
-    void toTarget(c.kind === 'agent' ? { kind: 'agent', id: c.agent.id } : c)
+    void toTarget(c.kind === 'routed' ? c : { kind: 'agent', id: c.agent.id })
   }
 
   // The default target (C2, UC-A): the remembered one, else the only running agent; never once the
@@ -195,6 +183,7 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
   const send = async (text: string, files: readonly File[], retryId?: string): Promise<boolean> => {
     if (!agent && !routed) return false
     setSendError(null)
+    const draftKey = draftKeyOf(agent)
     // The URL this send came from: create may take 20 s, and the user may have moved on.
     const sentFrom = router.state.location.href
     const onCreated = (row: ChatSessionRow) => {
@@ -252,6 +241,8 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
       onCreateFailed,
       onStart,
       ...(agent && pickedMode ? { mode: pickedMode } : {}),
+      ...(pickedModel.model ? { model: pickedModel.model } : {}),
+      ...(pickedModel.effort ? { effort: pickedModel.effort } : {}),
     }
     const input: SendInput = agent
       ? { ...common, agentId: agent.id }
@@ -268,7 +259,6 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
       return false
     }
   }
-
   const onSend = () => {
     const text = draft.trim()
     const files = attachments.take()
@@ -309,12 +299,11 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
   const [browsingFor, setBrowsingFor] = useState<string | null>(null)
   const rows = sessionRows(list.data)
   const identityOf = (r: ChatSessionRow) => chatIdentity(r, dir.byId, username)
-  // Coding sessions live in Code, as recorded chats live in the rail's Recorded view.
   const recent = agent
     ? rows.filter((r) => r.agent_id === agent.id)
     : routed
       ? rows.filter((r) => chatKind(r) === 'routed')
-      : rows.filter((r) => chatKind(r) !== 'recorded' && chatKind(r) !== 'coding')
+      : rows.filter((r) => chatKind(r) !== 'recorded')
   const turn: DisplayTurn<LiveTurn> | null = live
     ? { key: 'pending', user: null, replies: [], requests: [], live }
     : null
@@ -332,7 +321,7 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
     tryAgain: () =>
       live &&
       void send(live.userText, inFlight.current, live.sessionId).then((ok) => {
-        if (ok && readDraft(userId, draftKey).trim() === live.userText) setDraftRaw('')
+        if (ok && readDraft(userId, draftKeyOf(agent)).trim() === live.userText) setDraftRaw('')
       }),
     requests: {
       resolve: () => Promise.reject(new Error('no request yet')),
@@ -378,13 +367,19 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
             <TargetPicker
               current={identity}
               agents={dir.data}
-              harnesses={offered}
               directory={directory}
               open={pickerOpen}
               onOpenChange={setPickerOpen}
               onChoose={choose}
             />
             <NewSessionModeSlot agent={agent} picked={pickedMode} onPick={setPickedMode} />
+            {agent || routed ? (
+              <NewChatModelSlot
+                agentId={agent?.id ?? null}
+                picked={pickedModel}
+                onPick={setPickedModel}
+              />
+            ) : null}
           </>
         ) : undefined
       }
@@ -407,7 +402,7 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
           turn={turn}
           latest
           agentName={agent ? agentLabel(agent) : copy.theOrchestrator}
-          agentId={agent?.id ?? live.agentId ?? null}
+          agentId={agent?.id ?? null}
           sessionId={live.sessionId}
           status={null}
           handlers={handlers}
@@ -519,7 +514,6 @@ function NewChatView({ userId, registry, search, railButton, username }: ViewPro
                 id="choose-another"
                 agents={agent ? running.filter((a) => a.id !== agent.id) : running}
                 withOrchestrator={!routed}
-                harnesses={offered}
                 directory={directory}
                 onChoose={choose}
               />

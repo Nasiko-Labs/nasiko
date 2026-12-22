@@ -15,10 +15,9 @@ import {
   type QueryClient,
 } from '@tanstack/react-query'
 import { createLimiter } from '@nasiko/features/observability/limiter'
-import { ApiError, apiFetch, withQuery } from '@nasiko/data-access/client'
+import { ApiError, apiData, apiFetch, withQuery } from '@nasiko/data-access/client'
 import { flowAgents, type FlowDetail } from './activity'
 import { unwrapMessagesPage, unwrapPending, unwrapSession, unwrapSessionsPage } from './normalize'
-import { codingSessionKeys } from './coding/api'
 import { chatKeys } from './keys'
 import { forgetSessionLookup } from './sessionLookup'
 import { tuning } from './tuning'
@@ -76,19 +75,6 @@ const historyQuery = (sessionId: string) =>
   })
 
 /** The chat routes' prefetch (plan §8 Phase 3): the rail's first page, and the open chat's newest history page. */
-/**
- * The list as the server has it now, for code that must know (whether an open that got no clear answer created a
- * session): its loaded pages read again, or its first page when nothing holds it yet.
- */
-export const readChatSessionsNow = (client: QueryClient) =>
-  client.getQueryData(chatKeys.list)
-    ? client.refetchQueries({ queryKey: chatKeys.list, exact: true })
-    : client.fetchInfiniteQuery(sessionsQuery)
-
-/** The list, from the cache when it holds it, else read once. */
-export const ensureChatSessions = (client: QueryClient) =>
-  client.ensureInfiniteQueryData(sessionsQuery)
-
 export function prefetchChat(client: QueryClient, sessionId?: string) {
   void client.prefetchInfiniteQuery(sessionsQuery)
   if (sessionId) void client.prefetchInfiniteQuery(historyQuery(sessionId))
@@ -158,7 +144,14 @@ export function removeSessionRow(client: QueryClient, sessionId: string) {
 }
 
 export const createSession = async (
-  body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
+  body: {
+    session_id: string
+    agent_id?: string
+    first_prompt: string
+    mode?: string
+    model?: string
+    effort?: string
+  },
   signal?: AbortSignal,
 ) =>
   unwrapSession(
@@ -169,6 +162,71 @@ export const createSession = async (
       signal,
     }),
   )
+
+// ─── The model and effort of a chat ───────────────────────────────────────────────────────────────────────────────
+
+interface ModelRef {
+  provider: string
+  model: string
+}
+
+/**
+ * What a person may pick for a chat (`GET /api/chat/sessions/{id}/model`, and `GET /api/chat/model-options` before
+ * the chat exists). `decided_by` says who settles the model: `you` (`models` is the list to pick from), `agent` (its
+ * own model access runs, `default` is that model) or `none` (nothing to pick). `efforts` is filled only for a coding session whose harness takes an effort.
+ */
+export interface ChatModelView {
+  decided_by: 'you' | 'agent' | 'none'
+  models: ModelRef[]
+  default: ModelRef | null
+  efforts: string[]
+  pick: { model: string | null; effort: string | null; model_available: boolean }
+}
+
+/** A field left out is left alone; null clears it back to the default. */
+export interface ModelChange {
+  model?: string | null
+  effort?: string | null
+}
+
+export const modelKeys = {
+  session: (sessionId: string) => ['chat', 'model', sessionId] as const,
+  options: (agentId: string | null) => ['chat', 'model-options', agentId] as const,
+}
+
+const modelPath = (sessionId: string) => `${SESSIONS}/${encodeURIComponent(sessionId)}/model`
+
+export const useChatModel = (sessionId: string) =>
+  useQuery({
+    queryKey: modelKeys.session(sessionId),
+    queryFn: ({ signal }) => apiData<ChatModelView>(modelPath(sessionId), { signal }),
+  })
+
+/** A chat not created yet; `agentId` null is no agent chosen (the orchestrator picks one per message). */
+export const useNewChatModel = (agentId: string | null) =>
+  useQuery({
+    queryKey: modelKeys.options(agentId),
+    queryFn: ({ signal }) =>
+      apiData<ChatModelView>(withQuery('/api/chat/model-options', { agent_id: agentId }), {
+        signal,
+      }),
+  })
+
+/** `onFailed` is hook-level, so a pick that fails after the control unmounted is still reported. */
+export function useSetChatModel(sessionId: string, onFailed?: (error: Error) => void) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (change: ModelChange) =>
+      apiData<ChatModelView>(modelPath(sessionId), {
+        method: 'PUT',
+        body: JSON.stringify(change),
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    // The answer is the new view, so the control shows what the server says without another read.
+    onSuccess: (view) => client.setQueryData(modelKeys.session(sessionId), view),
+    onError: onFailed,
+  })
+}
 
 /**
  * Upload this turn's attachments (`POST /api/chat/sessions/{id}/files`, multipart). The rows come
@@ -262,33 +320,15 @@ export function useRenameChat(sessionId: string) {
     // PUT returns a bare ChatSession (no agent_name, is_coding_agent or rollups): merge only the
     // title into the list row, or the rail would lose the agent and a recorded chat its badge.
     onSuccess: (row) => {
-      const list = client.getQueryData<InfiniteData<CursorPage<ChatSessionRow>>>(chatKeys.list)
-      const prev = sessionRows(list).find((r) => r.session_id === sessionId)
-      // With no list loaded (Code renames from its own list) there is nothing to merge into: a one-row list made of
-      // the bare row would stand in for the whole list.
-      if (prev || list)
-        upsertSessionRow(
-          client,
-          prev ? { ...prev, title: row.title, updated_at: row.updated_at ?? prev.updated_at } : row,
-        )
-      // A coding session's title is its chat's: Code's list and the session read it from there.
-      void client.invalidateQueries({ queryKey: codingSessionKeys.list })
-      void client.invalidateQueries({ queryKey: codingSessionKeys.session(sessionId) })
+      const prev = sessionRows(client.getQueryData(chatKeys.list)).find(
+        (r) => r.session_id === sessionId,
+      )
+      upsertSessionRow(
+        client,
+        prev ? { ...prev, title: row.title, updated_at: row.updated_at ?? prev.updated_at } : row,
+      )
     },
   })
-}
-
-/**
- * Forget a deleted chat wherever it is cached: the list's row, its history, the lookup past the rail's pages, and the
- * Sessions / trace page's Open chat probe (v1c §5.10).
- */
-export function forgetChat(client: QueryClient, sessionId: string) {
-  removeSessionRow(client, sessionId)
-  client.removeQueries({ queryKey: chatKeys.history(sessionId) })
-  // A chat found past the rail must not come back from the lookup cache.
-  forgetSessionLookup(sessionId)
-  client.removeQueries({ queryKey: chatKeys.lookup(sessionId) })
-  client.removeQueries({ queryKey: chatKeys.probe(sessionId) })
 }
 
 export function useDeleteChat(sessionId: string) {
@@ -296,7 +336,15 @@ export function useDeleteChat(sessionId: string) {
   return useMutation({
     mutationFn: () =>
       apiFetch<unknown>(`${SESSIONS}/${encodeURIComponent(sessionId)}`, { method: 'DELETE' }),
-    onSuccess: () => forgetChat(client, sessionId),
+    onSuccess: () => {
+      removeSessionRow(client, sessionId)
+      client.removeQueries({ queryKey: chatKeys.history(sessionId) })
+      // A chat found past the rail must not come back from the lookup cache.
+      forgetSessionLookup(sessionId)
+      client.removeQueries({ queryKey: chatKeys.lookup(sessionId) })
+      // Sessions and the trace page stop offering Open chat for it (v1c §5.10).
+      client.removeQueries({ queryKey: chatKeys.probe(sessionId) })
+    },
   })
 }
 

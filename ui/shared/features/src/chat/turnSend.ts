@@ -6,21 +6,13 @@ import { productEvent } from '@nasiko/app-core/analytics'
 import { emptyTurn, reduceSseEvent } from './a2aReducer'
 import { readSse, SseOverflowError } from '@nasiko/data-access/sse'
 import { asFileParts } from './attachments'
-import { ChatError, dispatchError, restError, turnFailure } from './errors'
-import {
-  clientWrites,
-  dispatchBody,
-  outcomeOf,
-  resumeBody,
-  tooLongToSend,
-  type Outcome,
-} from './send'
+import { ChatError, dispatchError, failedTurnError, restError } from './errors'
+import { clientWrites, dispatchBody, outcomeOf, resumeBody } from './send'
 import { tuning } from './tuning'
 import type { SaveMessageBody } from './types'
 import type { Core } from './turnCore'
 import {
   attemptKeyOf,
-  codingStopped,
   fileIdsOf,
   isLivePhase,
   type LiveTurn,
@@ -31,46 +23,12 @@ import type { createRouted } from './turnRouted'
 
 class Unreadable extends Error {}
 
-/** Wait `ms`, or reject with an AbortError once `signal` aborts. */
-const pause = (ms: number, signal: AbortSignal) =>
-  new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(done, ms)
-    function done() {
-      signal.removeEventListener('abort', abort)
-      resolve()
-    }
-    function abort() {
-      clearTimeout(timer)
-      reject(new DOMException('Aborted', 'AbortError'))
-    }
-    signal.addEventListener('abort', abort, { once: true })
-  })
-
 export function createSend(core: Core, routed: ReturnType<typeof createRouted>) {
   const { deps, turns, controllers, unknown, transcripts, directEnds, capped, capTimers, saving } =
     core
   const { update, notify, isCurrent, expired, acquire, hold, armIdle, pushFrame, keepSteps } = core
   const { claim, run, started, putDirectEnd, reruns } = core
   const { routedStep, streamRouted } = routed
-  /** A direct turn's request: its message, or a resume's continuation after a request was answered. */
-  const dispatchOrResumeBody = (t: LiveTurn, sessionId: string) =>
-    t.operation === 'resume' && t.resumedRequestId
-      ? resumeBody({
-          rpcId: deps.newId(),
-          messageId: deps.newId(),
-          sessionId,
-          requestId: t.resumedRequestId,
-        })
-      : dispatchBody({
-          rpcId: deps.newId(),
-          messageId: deps.newId(),
-          sessionId,
-          chatMode: 'direct',
-          agentId: t.agentId ?? '',
-          text: t.userText,
-          fileIds: fileIdsOf(t),
-        })
-
   const liveCount = () => {
     let n = 0
     for (const t of turns.values()) if (isLivePhase(t.phase)) n++
@@ -81,29 +39,11 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
     const t = turns.get(sessionId)
     if (!t || t.finalized || t.phase === 'aborted') return
     update(sessionId, { finalized: true })
-    // A coding turn's reply is always the server's (CODING_TRANSCRIPT), whatever this chat's row says.
-    const clientSaves = !t.coding && clientWrites(transcripts.get(sessionId), 'assistant')
+    const outcome = outcomeOf(t.state, t.stopped)
     if (t.stopped) unknown.add(sessionId)
-    // A coding turn stopped here or cancelled elsewhere (its task `canceled`) is stopped, never failed, with or without
-    // a reply: the server saves what it said. Its `canceled` frame's text is no agent's error.
-    if (codingStopped(t) && t.operation !== 'resume' && !t.state.request) {
-      update(sessionId, { phase: 'done' })
-      return
-    }
-    const base = outcomeOf(t.state, t.stopped)
-    // A coding turn that said part of its reply and then failed still failed: the server saves what it said, and the
-    // notice says why it stopped (its `error` event). Only a real failure: its `error` event or a failed task.
-    const outcome: Outcome =
-      base.kind === 'save' && t.coding && !t.stopped && (t.state.coding.failure || t.state.error)
-        ? { kind: 'agent-failed' }
-        : base
-    // The server saves the resumed reply; history is the truth. A silent or cut-short
-    // resume reconciles through history too (EN9), so nothing here marks it failed. So does a coding turn this page
-    // picked up running (`reattach`), except one that says it failed: that notice is the turn's own.
-    if (
-      t.operation === 'resume' ||
-      (t.operation === 'reattach' && outcome.kind !== 'agent-failed')
-    ) {
+    if (t.operation === 'resume') {
+      // The server saves the resumed reply; history is the truth. A silent or cut-short
+      // resume reconciles through history too (EN9), so nothing here marks it failed.
       update(sessionId, { phase: outcome.kind === 'paused' ? 'paused' : 'done' })
       return
     }
@@ -116,20 +56,18 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         update(sessionId, { phase: 'no_reply' })
         return
       case 'agent-failed': {
+        unknown.add(sessionId)
         const message = t.state.error?.message
-        // A coding turn says why it failed (its `error` event); one that never started ran nothing.
-        const error = turnFailure(t.state.coding.failure, message)
-        if (error.certainty === 'unknown') unknown.add(sessionId)
-        update(sessionId, { phase: 'error', error })
+        update(sessionId, { phase: 'error', error: failedTurnError('agentFailed', message) })
         // Kept so a reload shows the failure, not "no reply". Best effort: the card already says it.
-        if (message && clientSaves)
+        if (message && clientWrites(transcripts.get(sessionId), 'assistant'))
           void deps
             .saveMessage(sessionId, { role: 'assistant', content: '', error: { message } })
             .catch(() => undefined)
         return
       }
       case 'save': {
-        if (!clientSaves) {
+        if (!clientWrites(transcripts.get(sessionId), 'assistant')) {
           update(sessionId, { phase: 'done' })
           return
         }
@@ -199,26 +137,6 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
     }
   }
 
-  /**
-   * The stream of a coding turn already running (`tasks/resubscribe`), or null when there is nothing to join: the turn
-   * ended (or the server cannot find it), or it is still being set up on its server after REATTACH_RETRIES asks. A
-   * JSON answer is JSON-RPC's, with HTTP 200; a stream is the turn's frames from now on; any other answer is returned
-   * as it came, for the checks every stream goes through.
-   */
-  async function openReattach(t: LiveTurn, signal: AbortSignal): Promise<Response | null> {
-    const resubscribe = deps.resubscribeTask
-    if (!resubscribe || !t.agentId || !t.reattachTaskId) return null
-    for (let attempt = 0; ; attempt++) {
-      const res = await resubscribe(t.agentId, t.reattachTaskId, signal)
-      if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return res
-      const answer = (await res.json().catch(() => null)) as {
-        error?: { data?: { retryable?: unknown } }
-      } | null
-      if (answer?.error?.data?.retryable !== true || attempt >= tuning.REATTACH_RETRIES) return null
-      await pause(tuning.REATTACH_RETRY_MS, signal)
-    }
-  }
-
   async function stream(sessionId: string) {
     const t = turns.get(sessionId)
     if (!t || t.phase === 'aborted') return
@@ -235,24 +153,25 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       error: null,
     })
     let res: Response
-    // A reconnect, or a resume: the server saves the reply, so a refusal or a cut stream is settled through history.
-    const serverSaves = t.operation === 'resume' || t.operation === 'reattach'
     try {
-      if (t.operation === 'reattach') {
-        const joined = await openReattach(t, ctrl.signal)
-        if (!isCurrent(sessionId, tid)) {
-          void joined?.body?.cancel().catch(() => undefined)
-          return
-        }
-        if (!joined) {
-          // Nothing to join (it ended between the session's read and this one): its saved reply is history's.
-          update(sessionId, { phase: 'done', finalized: true })
-          return
-        }
-        res = joined
-      } else {
-        res = await deps.dispatch(dispatchOrResumeBody(t, sessionId), ctrl.signal)
-      }
+      const body =
+        t.operation === 'resume' && t.resumedRequestId
+          ? resumeBody({
+              rpcId: deps.newId(),
+              messageId: deps.newId(),
+              sessionId,
+              requestId: t.resumedRequestId,
+            })
+          : dispatchBody({
+              rpcId: deps.newId(),
+              messageId: deps.newId(),
+              sessionId,
+              chatMode: 'direct',
+              agentId: t.agentId ?? '',
+              text: t.userText,
+              fileIds: fileIdsOf(t),
+            })
+      res = await deps.dispatch(body, ctrl.signal)
       if (!isCurrent(sessionId, tid)) {
         void res.body?.cancel().catch(() => undefined)
         return
@@ -260,11 +179,6 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
     } catch (err) {
       if ((err as { name?: string }).name === 'AbortError') {
         if (turns.get(sessionId)?.stopped) await finalize(sessionId)
-        return
-      }
-      // A reconnect that could not be made runs nothing: the turn goes on, and history shows its reply.
-      if (t.operation === 'reattach') {
-        update(sessionId, { phase: 'done', finalized: true })
         return
       }
       unknown.add(sessionId)
@@ -282,8 +196,8 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       update(sessionId, { phase: 'aborted', finalized: true })
       return
     }
-    if (!res.ok && serverSaves) {
-      // 404/409/429 on a resume or a reconnect: reconcile through history instead of a generic error (EN9).
+    if (!res.ok && turns.get(sessionId)?.operation === 'resume') {
+      // 404/409/429 on a resume: reconcile through history instead of a generic error (EN9).
       void res.body?.cancel().catch(() => undefined)
       update(sessionId, { phase: 'done', finalized: true })
       return
@@ -296,11 +210,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
       } catch {
         /* plain text body */
       }
-      const error = dispatchError(res.status, body, {
-        chatMode: 'direct',
-        operation: t.operation,
-        coding: !!t.coding,
-      })
+      const error = dispatchError(res.status, body)
       if (error.certainty === 'unknown') unknown.add(sessionId)
       update(sessionId, { phase: 'error', finalized: true, error })
       return
@@ -314,10 +224,8 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
           if (!cur || cur.id !== tid || cur.phase === 'aborted') return
           let state = cur.state
           let frames = cur.frames
-          let steered = cur.steered
           for (const ev of events) {
             frames = pushFrame({ ...cur, frames }, ev.data)
-            steered = deps.steered?.(steered, ev.data)
             const r = reduceSseEvent(state, ev)
             state = r.state
             if (r.bad) {
@@ -329,7 +237,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
             }
           }
           armIdle(sessionId)
-          turns.set(sessionId, { ...cur, state, frames, steered, phase: 'streaming', idle: false })
+          turns.set(sessionId, { ...cur, state, frames, phase: 'streaming', idle: false })
           notify()
         },
         {
@@ -345,7 +253,7 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         if (cur.stopped) await finalize(sessionId)
         return
       }
-      if (cur.operation === 'resume' || cur.operation === 'reattach') {
+      if (cur.operation === 'resume') {
         update(sessionId, { phase: 'done', finalized: true })
         return
       }
@@ -374,8 +282,10 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         new ChatError({ phase: 'save-user', key: 'saveUserFailed', certainty: 'not-dispatched' }),
       )
     productEvent('chat_message_sent', { mode: input.chatMode ?? 'direct' })
-    const tooLong = tooLongToSend(text)
-    if (tooLong) return Promise.reject(tooLong)
+    if (text.length > tuning.MESSAGE_MAX_CHARS)
+      return Promise.reject(
+        new ChatError({ phase: 'save-user', key: 'tooLong', certainty: 'not-dispatched' }),
+      )
     const isNew = input.create === true || !input.sessionId
     const sessionId = input.sessionId ?? deps.newId()
     const routed = input.chatMode === 'routed'
@@ -421,7 +331,6 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
           pendingSave: null,
           frames: [],
           chatMode: routed ? 'routed' : 'direct',
-          ...(!routed && input.coding ? { coding: true } : {}),
           operation: 'send',
           attempt: 'send',
         })
@@ -432,14 +341,19 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
             const ctrl = new AbortController()
             const timer = setTimeout(() => ctrl.abort(), tuning.CREATE_TIMEOUT_MS)
             try {
+              const model = {
+                ...(input.model ? { model: input.model } : {}),
+                ...(input.effort ? { effort: input.effort } : {}),
+              }
               const row = await deps.createSession(
                 routed
-                  ? { session_id: sessionId, first_prompt: text }
+                  ? { session_id: sessionId, first_prompt: text, ...model }
                   : {
                       session_id: sessionId,
                       agent_id: input.agentId,
                       first_prompt: text,
                       ...(input.mode ? { mode: input.mode } : {}),
+                      ...model,
                     },
                 ctrl.signal,
               )
@@ -556,7 +470,6 @@ export function createSend(core: Core, routed: ReturnType<typeof createRouted>) 
         pendingSave: null,
         frames: [],
         chatMode: from.chatMode === 'routed' ? 'routed' : 'direct',
-        ...(from.chatMode !== 'routed' && from.coding ? { coding: true } : {}),
         operation: 'send',
         attempt: 'send',
       }
