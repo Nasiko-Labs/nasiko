@@ -370,6 +370,7 @@ async fn a_join_reads_each_dataset_through_its_own_scoped_view() {
               WHERE tu.started_at >= TIMESTAMP '2024-02-15 00:00:00' \
                 AND tu.started_at < TIMESTAMP '2024-03-15 00:00:00' \
                 AND tc.started_at >= TIMESTAMP '2024-02-15 00:00:00' \
+                  AND tc.started_at < TIMESTAMP '2024-03-15 00:00:00' \
               GROUP BY tu.trace_id ORDER BY tu.trace_id"
             .to_string(),
         validate: false,

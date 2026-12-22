@@ -44,8 +44,9 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
 use sqlparser::ast::{
-    BinaryOperator, DescribeAlias, Expr, Query, Select, SetExpr, Statement, TableFactor,
-    TableWithJoins, Visit, Visitor, visit_expressions, visit_relations,
+    BinaryOperator, DescribeAlias, Distinct, Expr, ObjectName, Query, Select, SelectItem,
+    SelectItemQualifiedWildcardKind, SetExpr, SetOperator, SetQuantifier, Statement, TableAlias,
+    TableFactor, TableWithJoins, Visit, Visitor, visit_expressions, visit_relations,
 };
 use sqlparser::dialect::GenericDialect;
 use sqlparser::parser::{Parser, ParserError};
@@ -298,9 +299,11 @@ fn parse_position(sql: &str, message: &str) -> Option<i32> {
     i32::try_from(before + column).ok()
 }
 
-/// INS-7, the part that holds for every caller: at least one referenced dataset's time column must
-/// appear in a filter, so a Lance scan is always time-pruned. The all-rows (superuser) extra check
-/// needs the scope and runs in [`run`].
+/// INS-7, the part that holds for every caller (members included): every scan of a Lance dataset
+/// must have a filter on that dataset's time column among the top-level `AND`ed conditions of the
+/// `WHERE` that governs it, so a Lance scan is always time-pruned. A comparison in the select list,
+/// under `OR`/`NOT`/`CASE`, or against another table's column does not count. The all-rows
+/// (superuser) extra check needs the scope and runs in [`run`].
 fn enforce_time_filter(
     statement: &Statement,
     datasets: &[&'static LanceDataset],
@@ -308,76 +311,35 @@ fn enforce_time_filter(
     if !LIMITS.lance_requires_time_filter || datasets.is_empty() {
         return Ok(());
     }
-    let facts = where_facts(statement);
-    let time_filtered = datasets.iter().any(|d| facts.contains_key(d.time_column));
+    let all_scans = scans(statement);
+    let time_filtered = !all_scans.is_empty()
+        && all_scans.iter().all(|s| {
+            let col = s.dataset.time_column;
+            s.filters.points.contains(col)
+                || !s.filters.lower(col).is_empty()
+                || !s.filters.upper(col).is_empty()
+        });
     if time_filtered {
         return Ok(());
     }
     let cols: Vec<&str> = datasets.iter().map(|d| d.time_column).collect();
     Err(narrow_query(format!(
-        "every Lance query must filter on a time column ({}); add a WHERE bound so the scan is \
-         time-pruned",
+        "every Lance query must filter on a time column ({}) of each dataset it reads; add a WHERE \
+         bound on each so the scan is time-pruned",
         cols.join(", ")
     )))
 }
 
-/// Which filter operators each column appears under in the query, as a flag set, so `run` can tell
-/// a bounded scan from an open one (INS-7). Approximate: it ignores which table a column belongs to.
-mod flag {
-    pub const LOWER: u8 = 1; // a `>` / `>=` bound (or BETWEEN)
-    pub const UPPER: u8 = 2; // a `<` / `<=` bound (or BETWEEN)
-    pub const EQ: u8 = 4; // an `=` or `IN` (a point, i.e. bounded)
-}
-
-fn where_facts(statement: &Statement) -> BTreeMap<String, u8> {
-    let mut facts: BTreeMap<String, u8> = BTreeMap::new();
-    let note = |col: Option<String>, bits: u8, facts: &mut BTreeMap<String, u8>| {
-        if let Some(c) = col {
-            *facts.entry(c).or_insert(0) |= bits;
-        }
-    };
-    let _ = visit_expressions(statement, |expr| {
-        match expr {
-            Expr::BinaryOp { left, op, right } => {
-                let bits = match op {
-                    BinaryOperator::Eq => flag::EQ,
-                    BinaryOperator::Lt | BinaryOperator::LtEq => flag::UPPER,
-                    BinaryOperator::Gt | BinaryOperator::GtEq => flag::LOWER,
-                    // `<>` and every non-comparison (AND/OR, arithmetic) are skipped; their
-                    // comparison children are visited as their own nodes.
-                    _ => 0,
-                };
-                if bits != 0 {
-                    // A column on either side counts (`ts < now()` or `now() > ts`).
-                    note(column_of(left), bits, &mut facts);
-                    note(column_of(right), mirror(bits), &mut facts);
-                }
-            }
-            Expr::Between { expr, .. } => {
-                note(column_of(expr), flag::LOWER | flag::UPPER, &mut facts)
-            }
-            Expr::InList { expr, .. } => note(column_of(expr), flag::EQ, &mut facts),
-            _ => {}
-        }
-        ControlFlow::<()>::Continue(())
-    });
-    facts
-}
-
-/// `a < b` bounds `a` from above and `b` from below, so a bound reads the opposite way on the right.
-fn mirror(bits: u8) -> u8 {
-    match bits {
-        flag::LOWER => flag::UPPER,
-        flag::UPPER => flag::LOWER,
-        other => other,
-    }
-}
-
-/// The bare column name an expression names, if it is a plain or qualified identifier.
-fn column_of(expr: &Expr) -> Option<String> {
+/// `(qualifier, column)` an expression names, if it is a plain or qualified identifier.
+fn column_of(expr: &Expr) -> Option<(Option<String>, String)> {
     match expr {
-        Expr::Identifier(i) => Some(i.value.to_ascii_lowercase()),
-        Expr::CompoundIdentifier(parts) => parts.last().map(|i| i.value.to_ascii_lowercase()),
+        Expr::Identifier(i) => Some((None, i.value.to_ascii_lowercase())),
+        Expr::CompoundIdentifier(parts) => {
+            let col = parts.last()?.value.to_ascii_lowercase();
+            let qual =
+                (parts.len() >= 2).then(|| parts[parts.len() - 2].value.to_ascii_lowercase());
+            Some((qual, col))
+        }
         _ => None,
     }
 }
@@ -651,8 +613,10 @@ struct Scan {
 }
 
 /// Every dataset scan in the statement. The filters of a scan are the `AND`ed conditions of its own
-/// `SELECT`'s `WHERE`, plus those of the `SELECT`s enclosing it as a `FROM` subquery. A CTE body, a
-/// set-operation branch or a subquery inside an expression inherits nothing from its siblings.
+/// `SELECT`'s `WHERE`, plus those of the `SELECT`s enclosing it as a `FROM` subquery, followed
+/// through each subquery's select list to the column they really filter (`SELECT x AS started_at`
+/// makes an outer `started_at` filter one on `x`). A CTE body or a subquery inside an expression
+/// inherits nothing.
 fn scans(statement: &Statement) -> Vec<Scan> {
     let query: &Query = match statement {
         Statement::Query(q) => q,
@@ -662,182 +626,182 @@ fn scans(statement: &Statement) -> Vec<Scan> {
         },
         _ => return Vec::new(),
     };
-    let mut inherited: BTreeMap<*const Query, Vec<Expr>> = BTreeMap::new();
-    inherit_in_query(query, &[], &mut inherited);
 
+    // Every query in the tree is a root for its own `FROM` subqueries; one reached from an
+    // enclosing `FROM` is recorded with what it inherits before the visitor gets to it.
+    #[derive(Default)]
     struct Collector {
-        inherited: BTreeMap<*const Query, Vec<Expr>>,
+        inherited: BTreeMap<*const Select, Vec<Fact>>,
         out: Vec<Scan>,
     }
     impl Visitor for Collector {
         type Break = ();
-        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
-            let ctx: Vec<Expr> = self
+        fn pre_visit_select(&mut self, select: &Select) -> ControlFlow<()> {
+            let mut facts = self
                 .inherited
-                .get(&(q as *const Query))
-                .cloned()
+                .remove(&(select as *const Select))
                 .unwrap_or_default();
-            let mut selects: Vec<&Select> = Vec::new();
-            select_leaves(&q.body, &mut selects);
-            for select in selects {
-                let mut conds: Vec<Expr> = ctx.clone();
-                if let Some(w) = &select.selection {
-                    conds.push(w.clone());
-                }
-                for from in &select.from {
-                    scan_from(from, &conds, &mut self.out);
-                }
+            if let Some(w) = &select.selection {
+                facts.extend(facts_of(w));
+            }
+            let sole = is_sole(select);
+            for from in &select.from {
+                scan_from(from, &facts, sole, self);
             }
             ControlFlow::Continue(())
         }
     }
-    // Lifetimes: the visitor only reads `statement`, which outlives the returned scans.
-    let mut collector = Collector {
-        inherited,
-        out: Vec::new(),
-    };
-    let _ = statement.visit(&mut collector);
-    collector.out
-}
-
-fn select_leaves<'a>(body: &'a SetExpr, out: &mut Vec<&'a Select>) {
-    match body {
-        SetExpr::Select(s) => out.push(s),
-        SetExpr::SetOperation { left, right, .. } => {
-            select_leaves(left, out);
-            select_leaves(right, out);
-        }
-        _ => {}
-    }
-}
-
-fn scan_from(from: &TableWithJoins, conds: &[Expr], out: &mut Vec<Scan>) {
-    scan_table(&from.relation, conds, out);
-    for join in &from.joins {
-        scan_table(&join.relation, conds, out);
-    }
-}
-
-fn scan_table(table: &TableFactor, conds: &[Expr], out: &mut Vec<Scan>) {
-    match table {
-        TableFactor::Table { name, .. } => {
-            let parts: Vec<String> = name
-                .0
-                .iter()
-                .filter_map(|p| p.as_ident().map(|i| i.value.to_ascii_lowercase()))
-                .collect();
-            // A CTE reference has no dataset of that name worth scanning here: its body is scanned
-            // where it is defined. (A CTE shadowing a dataset name is judged as the dataset: stricter.)
-            if let [one] = parts.as_slice()
-                && let Some(d) = dataset(one)
+    impl Collector {
+        fn inherit(&mut self, query: &Query, facts: &[Fact]) {
+            // A row limit is applied before the outer filter, so the filter cannot reach the scan.
+            if query.limit_clause.is_some()
+                || query.fetch.is_some()
+                || !query.pipe_operators.is_empty()
             {
-                out.push(Scan {
-                    dataset: d,
-                    filters: Filters::from_conds(conds),
-                });
+                return;
+            }
+            self.inherit_in_set(&query.body, facts);
+        }
+
+        fn inherit_in_set(&mut self, body: &SetExpr, facts: &[Fact]) {
+            match body {
+                SetExpr::Select(select) => {
+                    let inner = facts
+                        .iter()
+                        .filter_map(|f| {
+                            let (qual, col) = source_column(select, &f.col)?;
+                            Some(Fact {
+                                qual,
+                                col,
+                                kind: f.kind.clone(),
+                            })
+                        })
+                        .collect();
+                    self.inherited.insert(&**select as *const Select, inner);
+                }
+                SetExpr::Query(q) => self.inherit(q, facts),
+                SetExpr::SetOperation {
+                    left,
+                    op: SetOperator::Union,
+                    set_quantifier:
+                        SetQuantifier::All | SetQuantifier::Distinct | SetQuantifier::None,
+                    right,
+                } => {
+                    self.inherit_in_set(left, facts);
+                    self.inherit_in_set(right, &right_facts(left, right, facts));
+                }
+                _ => {}
             }
         }
-        TableFactor::NestedJoin {
-            table_with_joins, ..
-        } => scan_from(table_with_joins, conds, out),
-        _ => {}
     }
-}
 
-/// Record, for each `FROM`-subquery under `query`, the conditions of the `SELECT`s that enclose it.
-fn inherit_in_query(query: &Query, ctx: &[Expr], map: &mut BTreeMap<*const Query, Vec<Expr>>) {
-    if let Some(with) = &query.with {
-        for cte in &with.cte_tables {
-            map.insert(&*cte.query as *const Query, ctx.to_vec());
-            inherit_in_query(&cte.query, ctx, map);
+    fn scan_from(from: &TableWithJoins, facts: &[Fact], sole: bool, c: &mut Collector) {
+        scan_table(&from.relation, facts, sole, c);
+        for join in &from.joins {
+            scan_table(&join.relation, facts, sole, c);
         }
     }
-    inherit_in_set(&query.body, ctx, map);
-}
 
-fn inherit_in_set(body: &SetExpr, ctx: &[Expr], map: &mut BTreeMap<*const Query, Vec<Expr>>) {
-    match body {
-        SetExpr::Select(select) => {
-            let mut conds: Vec<Expr> = ctx.to_vec();
-            if let Some(w) = &select.selection {
-                conds.push(w.clone());
+    fn scan_table(table: &TableFactor, facts: &[Fact], sole: bool, c: &mut Collector) {
+        match table {
+            TableFactor::Table { name, alias, .. } => {
+                // A CTE reference has no dataset of that name worth scanning here: its body is
+                // scanned where it is defined. (A CTE shadowing a dataset name is judged as the
+                // dataset: stricter.)
+                if let Some(d) = dataset_named(name) {
+                    let mine = facts_on(facts, alias.as_ref(), Some(d.name), sole);
+                    c.out.push(Scan {
+                        dataset: d,
+                        filters: Filters::from_facts(mine),
+                    });
+                }
             }
-            for from in &select.from {
-                inherit_in_from(from, &conds, map);
-            }
-        }
-        SetExpr::Query(q) => {
-            map.insert(&**q as *const Query, ctx.to_vec());
-            inherit_in_query(q, ctx, map);
-        }
-        SetExpr::SetOperation { left, right, .. } => {
-            inherit_in_set(left, ctx, map);
-            inherit_in_set(right, ctx, map);
-        }
-        _ => {}
-    }
-}
-
-fn inherit_in_from(
-    from: &TableWithJoins,
-    conds: &[Expr],
-    map: &mut BTreeMap<*const Query, Vec<Expr>>,
-) {
-    let mut tables: Vec<&TableFactor> = vec![&from.relation];
-    tables.extend(from.joins.iter().map(|j| &j.relation));
-    for t in tables {
-        match t {
-            TableFactor::Derived { subquery, .. } => {
-                map.insert(&**subquery as *const Query, conds.to_vec());
-                inherit_in_query(subquery, conds, map);
+            TableFactor::Derived {
+                subquery, alias, ..
+            } => {
+                let mine = facts_on(facts, alias.as_ref(), None, sole);
+                c.inherit(subquery, &mine);
             }
             TableFactor::NestedJoin {
                 table_with_joins, ..
-            } => inherit_in_from(table_with_joins, conds, map),
+            } => scan_from(table_with_joins, facts, sole, c),
             _ => {}
         }
     }
+
+    let mut collector = Collector::default();
+    let _ = query.visit(&mut collector);
+    collector.out
 }
 
-/// The conditions every row of one dataset scan must meet, by column (see [`scans`]).
-#[derive(Default)]
-struct Filters {
-    /// Columns under an `=` or `IN`.
-    points: BTreeSet<String>,
-    /// `(column, lower bound)`: `column > x`, `column >= x`, `x < column`, `BETWEEN x AND …`.
-    lowers: Vec<(String, Expr)>,
-    /// `(column, upper bound)`, the same the other way round.
-    uppers: Vec<(String, Expr)>,
+/// The dataset a one-part relation name refers to.
+fn dataset_named(name: &ObjectName) -> Option<&'static LanceDataset> {
+    let [part] = name.0.as_slice() else {
+        return None;
+    };
+    dataset(&part.as_ident()?.value.to_ascii_lowercase())
 }
 
-impl Filters {
-    /// The facts in the `AND`ed conditions of each given `WHERE` expression.
-    fn from_conds(wheres: &[Expr]) -> Self {
-        let mut filters = Self::default();
-        for w in wheres {
-            let mut conds = Vec::new();
-            conjuncts(w, &mut conds);
-            for cond in conds {
-                filters.note(cond);
-            }
-        }
-        filters
-    }
+/// Whether a `SELECT` reads exactly one relation, so an unqualified column can only be its.
+fn is_sole(select: &Select) -> bool {
+    select.from.iter().map(count_factors).sum::<usize>() == 1
+}
 
-    fn note(&mut self, cond: &Expr) {
+/// How many relations a `FROM` item brings into scope.
+fn count_factors(from: &TableWithJoins) -> usize {
+    let one = |t: &TableFactor| match t {
+        TableFactor::NestedJoin {
+            table_with_joins, ..
+        } => count_factors(table_with_joins),
+        _ => 1,
+    };
+    one(&from.relation) + from.joins.iter().map(|j| one(&j.relation)).sum::<usize>()
+}
+
+/// One condition every row must meet: a column compared with a constant.
+#[derive(Clone)]
+struct Fact {
+    qual: Option<String>,
+    col: String,
+    kind: FactKind,
+}
+
+#[derive(Clone)]
+enum FactKind {
+    /// `=` or `IN`.
+    Point,
+    /// `column > x`, `column >= x`, `x < column`, `BETWEEN x AND …`.
+    Lower(Expr),
+    /// The same the other way round.
+    Upper(Expr),
+}
+
+/// The facts in the `AND`ed conditions of a `WHERE`. A column compared with anything that itself
+/// reads a column or a subquery (`started_at >= started_at - interval '1 day'`) bounds nothing.
+fn facts_of(selection: &Expr) -> Vec<Fact> {
+    let mut conds = Vec::new();
+    conjuncts(selection, &mut conds);
+    let mut out = Vec::new();
+    let mut add = |(qual, col): (Option<String>, String), kind| out.push(Fact { qual, col, kind });
+    for cond in conds {
         match cond {
             Expr::BinaryOp { left, op, right } => {
-                let (col, bound, op) = match (column_of(left), column_of(right)) {
-                    (Some(c), None) => (c, right.as_ref().clone(), op.clone()),
-                    (None, Some(c)) => (c, left.as_ref().clone(), flip(op)),
-                    _ => return,
+                let (column, bound, op) = match (column_of(left), column_of(right)) {
+                    (Some(c), None) => (c, right.as_ref(), op.clone()),
+                    (None, Some(c)) => (c, left.as_ref(), flip(op)),
+                    _ => continue,
                 };
+                if !is_constant(bound) {
+                    continue;
+                }
                 match op {
-                    BinaryOperator::Eq => {
-                        self.points.insert(col);
+                    BinaryOperator::Eq => add(column, FactKind::Point),
+                    BinaryOperator::Gt | BinaryOperator::GtEq => {
+                        add(column, FactKind::Lower(bound.clone()));
                     }
-                    BinaryOperator::Gt | BinaryOperator::GtEq => self.lowers.push((col, bound)),
-                    BinaryOperator::Lt | BinaryOperator::LtEq => self.uppers.push((col, bound)),
+                    BinaryOperator::Lt | BinaryOperator::LtEq => {
+                        add(column, FactKind::Upper(bound.clone()));
+                    }
                     _ => {}
                 }
             }
@@ -847,24 +811,215 @@ impl Filters {
                 low,
                 high,
             } => {
-                if let Some(col) = column_of(expr) {
-                    self.lowers.push((col.clone(), (**low).clone()));
-                    self.uppers.push((col, (**high).clone()));
+                if let Some(column) = column_of(expr) {
+                    if is_constant(low) {
+                        add(column.clone(), FactKind::Lower((**low).clone()));
+                    }
+                    if is_constant(high) {
+                        add(column, FactKind::Upper((**high).clone()));
+                    }
                 }
             }
             Expr::InList {
                 expr,
+                list,
                 negated: false,
-                ..
             } => {
-                if let Some(col) = column_of(expr) {
-                    self.points.insert(col);
+                if let Some(column) = column_of(expr)
+                    && list.iter().all(is_constant)
+                {
+                    add(column, FactKind::Point);
                 }
             }
             _ => {}
         }
     }
+    out
+}
 
+/// Whether an expression reads no column and no subquery.
+fn is_constant(expr: &Expr) -> bool {
+    visit_expressions(expr, |e| match e {
+        Expr::Identifier(_)
+        | Expr::CompoundIdentifier(_)
+        | Expr::CompoundFieldAccess { .. }
+        | Expr::Subquery(_)
+        | Expr::Exists { .. }
+        | Expr::InSubquery { .. } => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_continue()
+}
+
+/// The facts about one relation of a `FROM`, with the qualifier dropped. A qualified column counts
+/// only when it names this relation (its alias, or its own name without one), an unqualified one
+/// only when the relation is the sole one (`sole`). A column alias list (`t(a, b)`) renames the
+/// relation's columns, so nothing is known about them.
+fn facts_on(
+    facts: &[Fact],
+    alias: Option<&TableAlias>,
+    name: Option<&str>,
+    sole: bool,
+) -> Vec<Fact> {
+    if alias.is_some_and(|a| !a.columns.is_empty()) {
+        return Vec::new();
+    }
+    let known_as = alias
+        .map(|a| a.name.value.to_ascii_lowercase())
+        .or_else(|| name.map(str::to_string));
+    facts
+        .iter()
+        .filter(|f| match &f.qual {
+            Some(q) => known_as.as_ref() == Some(q),
+            None => sole,
+        })
+        .map(|f| Fact {
+            qual: None,
+            ..f.clone()
+        })
+        .collect()
+}
+
+/// The column of a `SELECT`'s own `FROM` that its output column `name` is, when it is a plain copy
+/// of one and a filter on it can be applied before the `SELECT` itself. `None` when it is computed,
+/// ambiguous, or the `SELECT` picks rows by looking at others (a window, `DISTINCT ON`, `TOP`).
+fn source_column(select: &Select, name: &str) -> Option<(Option<String>, String)> {
+    let windowed = visit_expressions(&select.projection, |e| match e {
+        Expr::Function(f) if f.over.is_some() => ControlFlow::Break(()),
+        _ => ControlFlow::Continue(()),
+    })
+    .is_break();
+    if windowed
+        || select.qualify.is_some()
+        || select.top.is_some()
+        || select.exclude.is_some()
+        || matches!(select.distinct, Some(Distinct::On(_)))
+    {
+        return None;
+    }
+    let mut found = None;
+    for item in &select.projection {
+        let source = match item {
+            SelectItem::UnnamedExpr(e) => match column_of(e) {
+                Some(c) if c.1 == name => Some(c),
+                _ => continue,
+            },
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if !alias.value.eq_ignore_ascii_case(name) {
+                    continue;
+                }
+                column_of(expr)
+            }
+            // Printed as a bare `*`, it has no EXCEPT / REPLACE / RENAME that changes a column.
+            SelectItem::Wildcard(_) if item.to_string() == "*" => Some((None, name.to_string())),
+            SelectItem::QualifiedWildcard(SelectItemQualifiedWildcardKind::ObjectName(q), _)
+                if item.to_string() == format!("{q}.*") =>
+            {
+                let qual = last_ident(q)?.to_ascii_lowercase();
+                Some((Some(qual), name.to_string()))
+            }
+            _ => None,
+        };
+        // Computed, or a second output column that may have the same name.
+        if source.is_none() || found.is_some() {
+            return None;
+        }
+        found = source;
+    }
+    found
+}
+
+/// What a filter on a `UNION`'s output says about its right branch. The output columns carry the
+/// left branch's names and match the right branch's by position.
+fn right_facts(left: &SetExpr, right: &SetExpr, facts: &[Fact]) -> Vec<Fact> {
+    if let (Some(l), Some(r)) = (star_of(left), star_of(right)) {
+        return if l == r { facts.to_vec() } else { Vec::new() };
+    }
+    let (Some(l), Some(r)) = (output_names(left), output_names(right)) else {
+        return Vec::new();
+    };
+    facts
+        .iter()
+        .filter_map(|f| {
+            let at = l.iter().position(|n| n.as_ref() == Some(&f.col))?;
+            Some(Fact {
+                col: r.get(at)?.clone()?,
+                ..f.clone()
+            })
+        })
+        .collect()
+}
+
+/// The dataset a body is a plain `SELECT *` of, so two of them have the same columns in order.
+fn star_of(body: &SetExpr) -> Option<&'static str> {
+    match body {
+        SetExpr::Select(s) => {
+            let ([item], [from]) = (s.projection.as_slice(), s.from.as_slice()) else {
+                return None;
+            };
+            match &from.relation {
+                TableFactor::Table {
+                    name, alias: None, ..
+                } if from.joins.is_empty() && item.to_string() == "*" => {
+                    dataset_named(name).map(|d| d.name)
+                }
+                _ => None,
+            }
+        }
+        SetExpr::Query(q) => star_of(&q.body),
+        SetExpr::SetOperation { left, right, .. } => {
+            star_of(left).filter(|l| star_of(right) == Some(*l))
+        }
+        _ => None,
+    }
+}
+
+/// A body's output column names in order (`None` for an unnamed expression), or `None` when a
+/// wildcard hides how many there are.
+fn output_names(body: &SetExpr) -> Option<Vec<Option<String>>> {
+    match body {
+        SetExpr::Select(s) => s
+            .projection
+            .iter()
+            .map(|item| match item {
+                SelectItem::UnnamedExpr(e) => Some(column_of(e).map(|(_, c)| c)),
+                SelectItem::ExprWithAlias { alias, .. } => {
+                    Some(Some(alias.value.to_ascii_lowercase()))
+                }
+                _ => None,
+            })
+            .collect(),
+        SetExpr::Query(q) => output_names(&q.body),
+        SetExpr::SetOperation { left, .. } => output_names(left),
+        _ => None,
+    }
+}
+
+/// The conditions every row of one dataset scan must meet, by column (see [`scans`]).
+#[derive(Default)]
+struct Filters {
+    /// Columns under an `=` or `IN`.
+    points: BTreeSet<String>,
+    /// `(column, lower bound)`.
+    lowers: Vec<(String, Expr)>,
+    /// `(column, upper bound)`.
+    uppers: Vec<(String, Expr)>,
+}
+
+impl Filters {
+    fn from_facts(facts: Vec<Fact>) -> Self {
+        let mut filters = Self::default();
+        for Fact { col, kind, .. } in facts {
+            match kind {
+                FactKind::Point => {
+                    filters.points.insert(col);
+                }
+                FactKind::Lower(bound) => filters.lowers.push((col, bound)),
+                FactKind::Upper(bound) => filters.uppers.push((col, bound)),
+            }
+        }
+        filters
+    }
     fn lower(&self, col: &str) -> Vec<&Expr> {
         self.lowers
             .iter()
@@ -1395,7 +1550,7 @@ mod tests {
     }
 
     async fn bounded(sql: &str, scope: &Scope) -> Result<(), QueryError> {
-        let g = guarded(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        let g = guarded(sql)?;
         enforce_bounded_scan(&g, scope, &bounds_july(), &LIMITS).await
     }
 
@@ -1443,7 +1598,11 @@ mod tests {
         for sql in refused {
             let e = bounded(sql, &Scope::superuser()).await.expect_err(sql);
             assert_eq!(e.code, code::NARROW_QUERY, "{sql}: {e:?}");
-            assert!(e.message.contains("31 days"), "{sql}: {e:?}");
+            // the guard (no time filter on a dataset) or the all-rows check (window too wide)
+            assert!(
+                e.message.contains("31 days") || e.message.contains("time column"),
+                "{sql}: {e:?}"
+            );
         }
         let join = bounded(
             "SELECT count(*) FROM trace_usage t JOIN flows f ON f.session_id = t.session_id \
@@ -1466,6 +1625,52 @@ mod tests {
         )
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_qualified_bound_covers_only_its_own_scan() {
+        let join =
+            "SELECT count(*) FROM trace_usage t JOIN flows f ON f.session_id = t.session_id ";
+        // t's bound does not bound f (all-users scope)
+        let sql = format!("{join}WHERE t.started_at >= TIMESTAMP '2026-06-15 00:00:00'");
+        assert!(bounded(&sql, &Scope::superuser()).await.is_err(), "{sql}");
+        // an unqualified column is ambiguous in a join, so bounds neither
+        let sql = format!("{join}WHERE started_at >= TIMESTAMP '2026-06-15 00:00:00'");
+        assert!(bounded(&sql, &Scope::superuser()).await.is_err(), "{sql}");
+        // a bound on a different qualifier does not bound this scan
+        let sql = "SELECT count(*) FROM trace_usage t WHERE x.started_at >= TIMESTAMP '2026-06-15 00:00:00'";
+        assert!(bounded(sql, &Scope::superuser()).await.is_err(), "{sql}");
+        // both bounded passes
+        let sql = format!(
+            "{join}WHERE t.started_at >= TIMESTAMP '2026-06-15 00:00:00' \
+             AND f.created_at >= TIMESTAMP '2026-06-15 00:00:00'"
+        );
+        bounded(&sql, &Scope::superuser())
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+    }
+
+    #[test]
+    fn the_time_filter_must_be_a_where_condition_on_every_dataset() {
+        let refused = [
+            // a comparison in the select list is not a filter
+            "SELECT started_at > now() - interval '1 day' FROM trace_usage",
+            // under OR
+            "SELECT 1 FROM trace_usage WHERE started_at > now() - interval '1 day' OR true",
+            // only one of two datasets is filtered
+            "SELECT 1 FROM trace_usage t JOIN flows f ON f.session_id = t.session_id \
+             WHERE t.started_at > now() - interval '1 day'",
+            // a member's scan must be time-pruned too
+            "SELECT count(*) FROM trace_usage",
+        ];
+        for sql in refused {
+            let e = err(sql);
+            assert_eq!(e.code, code::NARROW_QUERY, "{sql}: {e:?}");
+        }
+        let sql = "SELECT 1 FROM trace_usage t JOIN flows f ON f.session_id = t.session_id \
+             WHERE t.started_at > now() - interval '1 day' \
+             AND f.created_at > now() - interval '1 day'";
+        guarded(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
     }
 
     #[test]
@@ -1514,6 +1719,100 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("{sql}: {e:?}"));
         }
+    }
+
+    #[test]
+    fn an_outer_filter_reaches_a_scan_only_as_the_column_it_really_filters() {
+        let day = "> now() - interval '1 day'";
+        let refused = [
+            // another column renamed to the time column
+            format!(
+                "SELECT * FROM (SELECT materialized_at AS started_at FROM trace_usage) WHERE started_at {day}"
+            ),
+            format!(
+                "SELECT * FROM (SELECT now() AS started_at FROM trace_usage) s WHERE s.started_at {day}"
+            ),
+            format!(
+                "SELECT * FROM (SELECT * FROM (SELECT materialized_at AS started_at FROM trace_usage) a) b WHERE b.started_at {day}"
+            ),
+            format!(
+                "SELECT * FROM (SELECT * REPLACE (now() AS started_at) FROM trace_usage) s WHERE s.started_at {day}"
+            ),
+            format!(
+                "SELECT * FROM (SELECT * FROM trace_usage) s(started_at) WHERE s.started_at {day}"
+            ),
+            format!("SELECT * FROM trace_usage t(started_at) WHERE t.started_at {day}"),
+            // the subquery does not output the column, or the filter names another relation
+            format!("SELECT * FROM (SELECT user_id FROM trace_usage) s WHERE s.started_at {day}"),
+            format!("SELECT * FROM (SELECT * FROM trace_usage) s WHERE x.started_at {day}"),
+            // a union matches columns by position, not by name
+            format!(
+                "SELECT * FROM (SELECT started_at, materialized_at FROM trace_usage UNION ALL SELECT materialized_at, started_at FROM trace_usage) s WHERE s.started_at {day}"
+            ),
+            // the row limit and the window run before the outer filter
+            format!("SELECT * FROM (SELECT * FROM trace_usage LIMIT 5) s WHERE s.started_at {day}"),
+            format!(
+                "SELECT * FROM (SELECT started_at, row_number() OVER (ORDER BY started_at) AS n FROM trace_usage) s WHERE s.started_at {day}"
+            ),
+            // a CTE inside the subquery is not what the outer filter reads
+            format!(
+                "SELECT * FROM (WITH c AS (SELECT user_id FROM trace_usage) SELECT now() AS started_at FROM c) s WHERE s.started_at {day}"
+            ),
+        ];
+        for sql in &refused {
+            let e = err(sql);
+            // `row_number` may be refused by the function list first; either way it does not run
+            assert!(
+                e.code == code::NARROW_QUERY || sql.contains("row_number"),
+                "{sql}: {e:?}"
+            );
+        }
+        let allowed = [
+            format!("SELECT count(*) FROM (SELECT * FROM trace_usage) s WHERE s.started_at {day}"),
+            format!("SELECT count(*) FROM (SELECT * FROM trace_usage) WHERE started_at {day}"),
+            format!(
+                "SELECT count(*) FROM (SELECT started_at AS ts FROM trace_usage) s WHERE s.ts {day}"
+            ),
+            format!(
+                "SELECT count(*) FROM (SELECT t.* FROM trace_usage t) s WHERE s.started_at {day}"
+            ),
+            format!(
+                "SELECT count(*) FROM (SELECT * FROM (SELECT * FROM trace_usage) a) b WHERE b.started_at {day}"
+            ),
+            format!(
+                "SELECT count(*) FROM (SELECT started_at FROM trace_usage UNION ALL SELECT created_at FROM flows) s WHERE s.started_at {day}"
+            ),
+            format!(
+                "SELECT count(*) FROM (SELECT * FROM trace_usage UNION ALL SELECT * FROM trace_usage) s WHERE s.started_at {day}"
+            ),
+            // each side of a join of subqueries has its own filter
+            format!(
+                "SELECT count(*) FROM (SELECT * FROM trace_usage) a JOIN (SELECT * FROM flows) b ON a.session_id = b.session_id WHERE a.started_at {day} AND b.created_at {day}"
+            ),
+        ];
+        for sql in &allowed {
+            guard(sql).unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_filter_against_a_column_or_a_subquery_is_no_filter() {
+        for cond in [
+            "started_at >= started_at - interval '1 day'",
+            "started_at - interval '1 day' <= started_at",
+            "started_at BETWEEN started_at - interval '1 day' AND started_at + interval '1 day'",
+            "started_at IN (started_at)",
+            "started_at >= (SELECT min(created_at) FROM flows WHERE created_at < now())",
+        ] {
+            let sql = format!("SELECT count(*) FROM trace_usage WHERE {cond}");
+            let e = err(&sql);
+            assert_eq!(e.code, code::NARROW_QUERY, "{sql}: {e:?}");
+        }
+        // nor does an id compared with itself lift the all-rows range limit
+        let sql =
+            "SELECT count(*) FROM trace_usage WHERE started_at < now() AND agent_id IN (agent_id)";
+        let e = bounded(sql, &Scope::superuser()).await.expect_err(sql);
+        assert_eq!(e.code, code::NARROW_QUERY, "{e:?}");
     }
 
     #[test]
