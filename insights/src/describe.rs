@@ -85,7 +85,8 @@ fn pg_query_text() -> String {
         examples_section(PG_QUERY_TOOL),
         format!(
             "Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and \
-             EXPLAIN) without running it and returns the estimated rows and cost. {SCOPE_RULE}\n\
+             EXPLAIN) without running it, and returns the estimated rows and cost if your account \
+             sees every user's rows. {SCOPE_RULE}\n\
              Limits: one statement; {} s timeout; at most {} rows, a longer result is cut and \
              marked truncated; {} calls at once per workspace.\n{}",
             LIMITS.pg_timeout_ms / 1000,

@@ -120,7 +120,8 @@ pub struct TierRange {
     pub to: Option<DateTime<Utc>>,
 }
 
-/// The planner's estimate for `validate: true`; `null` where the engine gives none.
+/// The planner's estimate for `validate: true`; `null` where the engine gives none, and for an
+/// account that cannot see every user's rows, since the estimate counts them all.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Plan {
     pub est_rows: Option<f64>,

@@ -33,8 +33,9 @@ CREATE TABLE tool_calls_daily_backfill (
 INSERT INTO tool_calls_daily_backfill (batch_id)
     SELECT batch_id FROM tier_batches WHERE table_name = 'tool_calls' AND state = 'live';
 
--- Tiered days only, scoped like the other insights views (0142); the nil keys map back
--- to NULL. Hot rows are insights.tool_calls.
+-- Tiered days only, in the three parts of the other insights views (0142): the caller's own rows,
+-- every row, the rows of no user. The nil keys map back to NULL in the output only, so that the
+-- index still matches user_id. Hot rows are insights.tool_calls.
 CREATE VIEW insights.tool_calls_daily WITH (security_barrier) AS
     SELECT day,
            NULLIF(user_id, '00000000-0000-0000-0000-000000000000'::uuid) AS user_id,
@@ -42,5 +43,25 @@ CREATE VIEW insights.tool_calls_daily WITH (security_barrier) AS
            agent_name, NULLIF(tool_kind, '') AS tool_kind, tool_name, status,
            calls, failures, total_ms, timed_calls
       FROM public.tool_calls_daily
-     WHERE insights.visible(NULLIF(user_id, '00000000-0000-0000-0000-000000000000'::uuid));
+     WHERE user_id = ANY (insights.own_users())
+       AND NOT (user_id = '00000000-0000-0000-0000-000000000000'::uuid)
+       AND current_setting('insights.scope_all', true) IS DISTINCT FROM '1'
+    UNION ALL
+    SELECT day,
+           NULLIF(user_id, '00000000-0000-0000-0000-000000000000'::uuid) AS user_id,
+           NULLIF(agent_id, '00000000-0000-0000-0000-000000000000'::uuid) AS agent_id,
+           agent_name, NULLIF(tool_kind, '') AS tool_kind, tool_name, status,
+           calls, failures, total_ms, timed_calls
+      FROM public.tool_calls_daily
+     WHERE current_setting('insights.scope_all', true) = '1'
+    UNION ALL
+    SELECT day,
+           NULLIF(user_id, '00000000-0000-0000-0000-000000000000'::uuid) AS user_id,
+           NULLIF(agent_id, '00000000-0000-0000-0000-000000000000'::uuid) AS agent_id,
+           agent_name, NULLIF(tool_kind, '') AS tool_kind, tool_name, status,
+           calls, failures, total_ms, timed_calls
+      FROM public.tool_calls_daily
+     WHERE user_id = '00000000-0000-0000-0000-000000000000'::uuid
+       AND current_setting('insights.unattributed', true) = '1'
+       AND current_setting('insights.scope_all', true) IS DISTINCT FROM '1';
 GRANT SELECT ON insights.tool_calls_daily TO insights_ro;

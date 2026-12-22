@@ -2,20 +2,23 @@
 //!
 //! A [`Scope`] is resolved from the caller's identity by the adapter, never from the tool's
 //! arguments or its SQL. Each engine applies it where the data is read: Postgres through the
-//! session settings the `insights.*` views read, Lance through the views it registers over each
-//! dataset. Those are the guarantee: a query can only ever return rows inside its scope.
+//! session settings the `insights.*` views read, Lance through the scoped table it registers for
+//! each dataset. Those are the guarantee: a query can only ever return rows inside its scope.
 //!
 //! On top of that, [`Scope::refuse_outside`] turns a `user_id` filter that names someone outside
 //! the scope into a clear error (§5), instead of an empty result an agent would read as "they
 //! spent nothing". It sees only plain `user_id = '<uuid>'` and `user_id IN ('<uuid>', …)` filters;
-//! any other way of naming a user is still bounded by the views.
+//! any other way of naming a user is still bounded by the engines.
+//!
+//! A planner's row estimate is worked out from every user's rows, whatever the scope, so only a
+//! caller who sees every row is given one ([`Scope::visible_estimate`]).
 
 use std::ops::ControlFlow;
 
 use sqlparser::ast::{BinaryOperator, Expr, Statement, visit_expressions};
 use uuid::Uuid;
 
-use crate::result::{QueryError, code};
+use crate::result::{Plan, QueryError, code};
 
 /// The column that says whose row it is, in every view and dataset that has one.
 const USER_COLUMN: &str = "user_id";
@@ -101,6 +104,18 @@ impl Scope {
                      (results already cover only the users you may see)"
                 ),
             )),
+        }
+    }
+
+    /// The part of a planner's estimate this caller may be told: all of it, or none. A filter on a
+    /// value moves the estimate when anyone has such a row, so it would say what others have.
+    pub(crate) fn visible_estimate(&self, plan: Plan) -> Plan {
+        if self.all {
+            return plan;
+        }
+        Plan {
+            est_rows: None,
+            est_cost: None,
         }
     }
 }
@@ -250,6 +265,22 @@ mod tests {
         let team = Scope::members(vec![id(A)]);
         assert!(team.refuse_outside(&[id(A)]).is_ok());
         assert!(team.refuse_outside(&[id(B)]).is_err());
+    }
+
+    #[test]
+    fn only_a_caller_who_sees_every_row_is_told_an_estimate() {
+        let plan = Plan {
+            est_rows: Some(12.0),
+            est_cost: Some(3.5),
+        };
+        let nothing = Plan {
+            est_rows: None,
+            est_cost: None,
+        };
+        assert_eq!(Scope::superuser().visible_estimate(plan.clone()), plan);
+        for scope in [Scope::member(id(A)), Scope::members(vec![id(A), id(B)])] {
+            assert_eq!(scope.visible_estimate(plan.clone()), nothing);
+        }
     }
 
     #[test]

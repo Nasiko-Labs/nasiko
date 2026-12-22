@@ -44,6 +44,6 @@ GROUP BY tool_name
 ORDER BY failures DESC
 LIMIT 20
 
-Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and EXPLAIN) without running it and returns the estimated rows and cost. There is no other argument: results cover only the users your account may see (usually just you), and a user_id filter naming anyone else is refused.
+Arguments: sql, one SELECT or WITH ... SELECT; validate: true checks it (parse and EXPLAIN) without running it, and returns the estimated rows and cost if your account sees every user's rows. There is no other argument: results cover only the users your account may see (usually just you), and a user_id filter naming anyone else is refused.
 Limits: one statement; 5 s timeout; at most 10000 rows, a longer result is cut and marked truncated; 4 calls at once per workspace.
 Result: {rows, columns, meta, plan?}; rows are objects keyed by column name. On an error the result is marked isError and its error field holds {code, message, hint?, position?, sqlstate?}: fix the query and retry, at most 2 times; then call insights_catalog or ask the user.

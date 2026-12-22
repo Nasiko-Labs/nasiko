@@ -22,6 +22,7 @@ pub mod metrics;
 pub mod pg_query;
 pub mod result;
 pub mod scope;
+mod scoped_table;
 pub mod spec;
 
 /// Describes what the other two tools can query.

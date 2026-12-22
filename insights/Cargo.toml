@@ -10,6 +10,7 @@ version.workspace = true
 nasiko-event-store = { workspace = true }
 arrow-array = { workspace = true }
 arrow-schema = { workspace = true }
+async-trait = { workspace = true }
 chrono = { workspace = true }
 datafusion = { workspace = true }
 futures = { workspace = true }

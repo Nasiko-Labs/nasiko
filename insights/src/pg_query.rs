@@ -66,7 +66,7 @@ const EXPLAIN_PREFIX: &str = "EXPLAIN (FORMAT JSON) ";
 pub const READONLY_ROLE: &str = "insights_ro";
 /// The schema the views live in; the only relations a query may name.
 pub const SCHEMA: &str = "insights";
-/// Session GUCs the views read for scope (`insights.visible`), set per request by `run`.
+/// Session GUCs the `insights.*` views read for scope, set per request by `run`.
 pub const GUC_USER_IDS: &str = "insights.user_ids";
 pub const GUC_SCOPE_ALL: &str = "insights.scope_all";
 pub const GUC_UNATTRIBUTED: &str = "insights.unattributed";
@@ -173,7 +173,8 @@ pub(crate) const ALLOWED_FUNCTIONS: &[&str] = &[
 pub struct PgQueryInput {
     /// One read-only `SELECT` (or `WITH … SELECT`) over the `insights.*` views.
     pub sql: String,
-    /// Parse, guard and `EXPLAIN` only — return the plan estimate and run nothing.
+    /// Parse, guard and `EXPLAIN` only: check the query and run nothing. An account that sees every
+    /// user's rows also gets the plan estimate.
     #[serde(default)]
     pub validate: bool,
 }
@@ -478,6 +479,9 @@ async fn run_unmetered(
     )
     .await?;
     exec(&mut tx, &format!("SET LOCAL work_mem = '{WORK_MEM}'")).await?;
+    // Compiling a plan is decided on its estimated cost, and that counts the parts of a view this
+    // caller never runs: a member's 20 ms join spent 100 ms being compiled.
+    exec(&mut tx, "SET LOCAL jit = off").await?;
     set_scope(&mut tx, scope).await?;
     exec(&mut tx, &format!("SET LOCAL ROLE {READONLY_ROLE}")).await?;
 
@@ -488,7 +492,7 @@ async fn run_unmetered(
             rows: Vec::new(),
             columns: Vec::new(),
             meta: meta(&guarded, false, started),
-            plan: Some(plan),
+            plan: Some(scope.visible_estimate(plan)),
             next_cursor: None,
             error: None,
         });

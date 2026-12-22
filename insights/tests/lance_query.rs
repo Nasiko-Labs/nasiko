@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 //! Live cold-tier tests for `insights_lance_query` (TECH-2026-050 A3). They write a small Lance
 //! `trace_usage` dataset to a temp directory, then run the real DataFusion engine over it, so they
 //! prove the guarantees that the guard's unit tests cannot: scope filtering from identity, the
@@ -25,7 +26,7 @@ use nasiko_insights::lance_query::{LanceQueryInput, run, run_with_limits};
 use nasiko_insights::limits::{LIMITS, Limits};
 use nasiko_insights::result::code;
 use nasiko_insights::scope::Scope;
-use nasiko_insights::spec::LANCE_DATASETS;
+use nasiko_insights::spec::{LANCE_DATASETS, LanceDataset};
 
 const USER_A: u128 = 0xA;
 const USER_B: u128 = 0xB;
@@ -85,8 +86,20 @@ async fn write_rows(
     n: usize,
     given: Vec<(&str, ArrayRef)>,
 ) {
-    let cold = cold.into();
+    // The dataset's own indexes, as the tiering writer builds them.
     let spec = LANCE_DATASETS.iter().find(|d| d.name == dataset).unwrap();
+    write_rows_indexed(cold, spec, n, given, spec.indexes).await;
+}
+
+/// [`write_rows`] with only the given indexes.
+async fn write_rows_indexed(
+    cold: impl Into<ColdRoot>,
+    spec: &LanceDataset,
+    n: usize,
+    given: Vec<(&str, ArrayRef)>,
+    indexes: &[&str],
+) {
+    let cold = cold.into();
     let schema = (spec.schema)();
     let arrays: Vec<ArrayRef> = schema
         .fields()
@@ -101,11 +114,10 @@ async fn write_rows(
         .collect();
     let batch = RecordBatch::try_new(schema.clone(), arrays).expect("batch");
     let loc = cold::Loc {
-        uri: cold::dataset_uri(&cold.path, dataset),
+        uri: cold::dataset_uri(&cold.path, spec.name),
         opts: cold.opts,
     };
-    // The dataset's own indexes, as the tiering writer builds them.
-    cold::append_indexed(loc, batch, spec.indexes, &[spec.time_column])
+    cold::append_indexed(loc, batch, indexes, &[spec.time_column])
         .await
         .expect("write cold dataset");
 }
@@ -1121,4 +1133,58 @@ async fn a_time_bound_alone_skips_the_rows_outside_it() {
         index.contains(&cold::zone_map_index_name("started_at")),
         "the time bound is not answered by the zone map:\n{plan}"
     );
+}
+
+/// A filter that fails on a row must not be tried on rows the caller cannot see: its error would
+/// quote their values, or answer a yes/no question about them. New rows are unindexed until the
+/// writer has indexed them, so the `user_id` index cannot be what keeps them apart.
+#[tokio::test]
+async fn an_error_never_tells_about_rows_out_of_scope() {
+    let a = Uuid::from_u128(USER_A);
+    let b = Uuid::from_u128(USER_B).to_string();
+    let spec = LANCE_DATASETS
+        .iter()
+        .find(|d| d.name == "trace_usage")
+        .unwrap();
+    let mut leaks = Vec::new();
+    for indexes in [spec.indexes, &[]] {
+        let dir = tempfile::tempdir().unwrap();
+        let cold = dir.path().to_str().unwrap();
+        let mine = a.to_string();
+        let given = vec![
+            ("user_id", strings(&[&mine, &mine, &b, &b])),
+            ("agent_name", strings(&["1", "1", "secret", "secret"])),
+            (
+                "cost_usd",
+                Arc::new(Float64Array::from(vec![1.0, 1.0, 1000.0, 1000.0])) as ArrayRef,
+            ),
+        ];
+        write_rows_indexed(cold, spec, 4, given, indexes).await;
+        for filter in [
+            // Quotes the value it fails on.
+            "CAST(agent_name AS integer) = 1",
+            // Fails if anyone spent more than 500.
+            "1 / (CASE WHEN cost_usd > 500 THEN 0 ELSE 1 END) = 1",
+            // The same beside filters the scan may run.
+            "cost_usd > 0 AND (agent_name = '1' OR CAST(agent_name AS integer) = 1)",
+        ] {
+            let input = LanceQueryInput {
+                sql: format!(
+                    "SELECT count(*) AS n FROM trace_usage \
+                     WHERE started_at > now() - interval '3650 days' AND {filter}"
+                ),
+                validate: false,
+            };
+            for scope in [Scope::member(a), Scope::members(vec![a])] {
+                match run(&store_at(cold), &bounds_future(), &input, &scope).await {
+                    Ok(r) => assert_eq!(r.rows[0]["n"], 2, "{filter}"),
+                    Err(e) => leaks.push(format!(
+                        "indexes {indexes:?}: {filter}\n    -> {}: {}",
+                        e.code, e.message
+                    )),
+                }
+            }
+        }
+    }
+    assert!(leaks.is_empty(), "\n  {}", leaks.join("\n  "));
 }

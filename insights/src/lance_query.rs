@@ -9,12 +9,14 @@
 //!     fixable errors — not the security boundary. What runs is the parsed statement printed back,
 //!     never the caller's text, so later checks and the plan read exactly what the guard approved.
 //!  2. [`run`] never exposes a raw Lance dataset. Each referenced dataset is registered under a
-//!     hidden name and reached only through a generated view that (a) projects *only* the dataset's
-//!     exposed columns, dropping content (INS-8); (b) filters `user_id` to the caller's [`Scope`],
-//!     resolved from identity and never from the arguments or the SQL (§7; a `user_id` filter
-//!     naming someone outside it is refused, [`crate::scope`]); and (c) keeps only rows up to
-//!     the dataset's `cold_max` and outside unfinished tiering batches, so the hot tier is never double-counted (INS-6). The view,
-//!     not the guard, is the real guarantee.
+//!     hidden name as a [`ScopedTable`], which keeps only the rows in the caller's [`Scope`] before
+//!     any filter of theirs that could fail, so not even an error tells about another row. The scope
+//!     is resolved from identity, never from the arguments or the SQL (§7; a `user_id` filter
+//!     naming someone outside it is refused, [`crate::scope`]). The caller reaches it only through a
+//!     generated view that (a) projects *only* the dataset's exposed columns, dropping content
+//!     (INS-8), and (b) keeps only rows up to the dataset's `cold_max` and outside unfinished
+//!     tiering batches, so the hot tier is never double-counted (INS-6). The table and the view,
+//!     not the guard, are the real guarantee.
 //!  3. Execution runs with DDL/DML/statements disabled, a capped spilling memory pool (INS-14), a
 //!     wall-clock timeout over the whole call and a row cap, and at most
 //!     [`LIMITS.lance_concurrent_calls`](crate::limits::Limits::lance_concurrent_calls) calls run at
@@ -39,7 +41,6 @@ use datafusion::execution::memory_pool::FairSpillPool;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::physical_plan::{ExecutionPlan, collect};
 use datafusion::prelude::SessionConfig;
-use lance::datafusion::LanceTableProvider;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::{Map, Number, Value};
@@ -64,6 +65,7 @@ use crate::pg_query::{
 };
 use crate::result::{ColumnMeta, Meta, Plan, QueryError, QueryResult, Row, TierRange, code};
 use crate::scope::{self, Scope};
+use crate::scoped_table::ScopedTable;
 use crate::spec::{LANCE_DATASETS, LanceDataset, Split};
 
 /// The hidden name a dataset's raw Lance provider is registered under; a generated view of the
@@ -272,6 +274,18 @@ fn narrow_query(message: impl Into<String>) -> QueryError {
     QueryError::new(code::NARROW_QUERY, message)
 }
 
+/// A verbose plan prints the estimates [`Scope::visible_estimate`] keeps from the caller.
+fn refuse_plan_statistics(guarded: &Guarded, scope: &Scope) -> Result<(), QueryError> {
+    if scope.all || !matches!(guarded.explain, Some(Explain::Verbose)) {
+        return Ok(());
+    }
+    Err(QueryError::new(
+        code::NOT_PERMITTED,
+        "EXPLAIN VERBOSE shows row counts worked out from every user's rows, which your account \
+         cannot see; use EXPLAIN",
+    ))
+}
+
 /// A parse failure, with the 1-based character position sqlparser reports, when it reports one.
 fn invalid_sql(sql: &str, e: &ParserError) -> QueryError {
     let message = e.to_string();
@@ -349,6 +363,12 @@ fn dataset(name: &str) -> Option<&'static LanceDataset> {
     LANCE_DATASETS.iter().find(|d| d.name == name)
 }
 
+/// The hidden name `dataset`'s raw provider is registered under for one call: the reserved prefix,
+/// a random part, then the dataset, so no query text can guess it.
+fn raw_name(dataset: &str) -> String {
+    format!("{RAW_PREFIX}{}_{dataset}", uuid::Uuid::new_v4().simple())
+}
+
 /// Guard, then execute over the cold tier with the caller's scope, under [`LIMITS`]. On `validate`,
 /// plan only. Every failure is a [`QueryError`] the agent can read and fix.
 pub async fn run(
@@ -389,6 +409,7 @@ async fn run_unmetered(
 ) -> Result<QueryResult, QueryError> {
     let guarded = guarded(&input.sql)?;
     scope.refuse_outside(&guarded.named_users)?;
+    refuse_plan_statistics(&guarded, scope)?;
     enforce_bounded_scan(&guarded, scope, bounds, limits).await?;
 
     let deadline = tokio::time::Instant::now() + Duration::from_millis(limits.lance_timeout_ms);
@@ -453,10 +474,10 @@ async fn execute(
             rows: Vec::new(),
             columns: Vec::new(),
             meta: meta(guarded, bounds, None, false, started),
-            plan: Some(Plan {
+            plan: Some(scope.visible_estimate(Plan {
                 est_rows,
                 est_cost: None,
-            }),
+            })),
             next_cursor: None,
             error: None,
         });
@@ -572,7 +593,7 @@ fn scanned_rows(plan: &Arc<dyn ExecutionPlan>) -> Option<u64> {
 /// INS-7, the all-rows part: a scan over every user's rows (a superuser's) needs an `=` or `IN`
 /// filter on `user_id`, `agent_id` or `session_id`, or else must cover at most
 /// `lance_max_days_without_id_filter` days of each dataset it reads. A member's scan is already
-/// narrowed to their own `user_id` by the scope view, so this only applies to [`Scope::all`].
+/// narrowed to their own `user_id` by its [`ScopedTable`], so this only applies to [`Scope::all`].
 ///
 /// Only filters every row must pass count: the `AND`ed conditions of each `WHERE` (an `OR` or a
 /// join condition does not narrow the scan). A dataset's window runs from its tightest lower bound
@@ -1136,9 +1157,9 @@ fn session() -> SessionContext {
     SessionContext::new_with_config_rt(SessionConfig::new(), runtime)
 }
 
-/// Register each referenced dataset's raw Lance provider under a hidden name, then a view of the
-/// dataset's own name that projects only exposed columns, filters to the caller's scope, and keeps
-/// only rows up to `cold_max` whose batch has finished tiering. A dataset with no cold data yet is registered empty, so a query
+/// Register each referenced dataset, filtered to the caller's scope, under a hidden name, then a view
+/// of the dataset's own name that projects only exposed columns and keeps only rows up to
+/// `cold_max` whose batch has finished tiering. A dataset with no cold data yet is registered empty, so a query
 /// over it returns no rows rather than failing.
 async fn register_scoped_views(
     ctx: &SessionContext,
@@ -1148,11 +1169,10 @@ async fn register_scoped_views(
     scope: &Scope,
 ) -> Result<(), QueryError> {
     for d in &guarded.datasets {
-        let raw = format!("{RAW_PREFIX}{}", d.name);
+        let raw = raw_name(d.name);
         match store.cold_dataset(d.name).await.map_err(internal)? {
             Some(ds) => {
-                let provider = Arc::new(LanceTableProvider::new(Arc::new(ds), false, false));
-                ctx.register_table(raw.as_str(), provider)
+                ctx.register_table(raw.as_str(), ScopedTable::provider(ds, scope))
                     .map_err(|e| df_error(e, guarded))?;
             }
             None => {
@@ -1162,7 +1182,7 @@ async fn register_scoped_views(
                     .map_err(|e| df_error(e, guarded))?;
             }
         }
-        let view = scoped_view_sql(d, &raw, scope, bounds);
+        let view = view_sql(d, &raw, bounds);
         ctx.sql(&view)
             .await
             .map_err(internal)?
@@ -1173,14 +1193,13 @@ async fn register_scoped_views(
     Ok(())
 }
 
-fn scoped_view_sql(d: &LanceDataset, raw: &str, scope: &Scope, bounds: &TierBounds) -> String {
+fn view_sql(d: &LanceDataset, raw: &str, bounds: &TierBounds) -> String {
     let cols = d
         .exposed
         .iter()
         .map(|c| format!("\"{}\"", c.name))
         .collect::<Vec<_>>()
         .join(", ");
-    let scope_pred = scope_predicate(scope);
     let time_pred = match bounds.cold_max(d.bounds_table) {
         // `cold_max` is the newest tiered row's own time, and that row has left Postgres, so it is
         // kept here.
@@ -1205,32 +1224,9 @@ fn scoped_view_sql(d: &LanceDataset, raw: &str, scope: &Scope, bounds: &TierBoun
     };
     format!(
         "CREATE VIEW \"{}\" AS SELECT {cols} FROM \"{raw}\" \
-         WHERE ({scope_pred}) AND ({time_pred}) AND ({batch_pred})",
+         WHERE ({time_pred}) AND ({batch_pred})",
         d.name
     )
-}
-
-/// The `user_id` predicate for a scope. Superuser sees every row; a member only their own; an admin
-/// their members plus unattributed rows; an empty, non-super scope sees nothing (fail closed).
-fn scope_predicate(scope: &Scope) -> String {
-    if scope.all {
-        return "true".to_string();
-    }
-    if scope.user_ids.is_empty() {
-        return "false".to_string();
-    }
-    let ids = scope
-        .user_ids
-        .iter()
-        .map(|u| format!("'{u}'"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let base = format!("\"user_id\" IN ({ids})");
-    if scope.unattributed {
-        format!("({base} OR \"user_id\" IS NULL)")
-    } else {
-        base
-    }
 }
 
 fn meta(
@@ -1914,18 +1910,5 @@ mod tests {
             Value::Number(Number::from_f64(1.23456789).unwrap())
         );
         assert_eq!(cell(&arr, 1), Value::Null);
-    }
-
-    #[test]
-    fn scope_predicate_fails_closed_and_scopes_members() {
-        assert_eq!(scope_predicate(&Scope::superuser()), "true");
-        let empty = Scope {
-            user_ids: Vec::new(),
-            all: false,
-            unattributed: false,
-        };
-        assert_eq!(scope_predicate(&empty), "false");
-        let m = scope_predicate(&Scope::member(uuid::Uuid::from_u128(1)));
-        assert!(m.contains("user_id") && m.contains("IN"), "{m}");
     }
 }
