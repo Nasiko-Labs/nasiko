@@ -22,6 +22,10 @@ pub const MODEL_ARG: &str = "eval/router";
 
 /// The `opencode.json` for one attempt. Secrets are not in it: the base URL and the per-attempt
 /// gateway secret come from env (`{env:…}` is resolved by opencode).
+///
+/// opencode's `title` agent is disabled: it makes one extra model call per session (through
+/// `small_model`, so the router counts it) that the session export leaves out, which made the
+/// router's count exceed the agent's on every attempt. With it gone the two counts match exactly.
 pub fn config_json(cfg: &AgentConfig) -> Value {
     json!({
         "$schema": "https://opencode.ai/config.json",
@@ -47,7 +51,10 @@ pub fn config_json(cfg: &AgentConfig) -> Value {
         },
         "model": MODEL_ARG,
         "small_model": MODEL_ARG,
-        "agent": { "build": { "steps": cfg.max_steps } },
+        "agent": {
+            "build": { "steps": cfg.max_steps },
+            "title": { "disable": true }
+        },
         "permission": {
             "edit": "allow", "bash": "allow", "doom_loop": "allow",
             "webfetch": "deny", "websearch": "deny", "external_directory": "deny", "task": "deny"
@@ -292,6 +299,18 @@ mod tests {
         assert_eq!(options["apiKey"], "{env:NASIKO_ROUTER_TOKEN}");
         assert!(options.get("headers").is_none());
         assert_eq!(c["agent"]["build"]["steps"], 5);
+    }
+
+    #[test]
+    fn both_configs_disable_the_uncounted_title_call() {
+        let cfg = AgentConfig {
+            context_tokens: 1000,
+            output_tokens: 100,
+            max_steps: 5,
+        };
+        for c in [config_json(&cfg), token_config_json(&cfg)] {
+            assert_eq!(c["agent"]["title"]["disable"], true);
+        }
     }
 
     #[test]
