@@ -171,14 +171,13 @@ async fn harness_kind(
     let Some(agent_id) = agent_id else {
         return Ok(None);
     };
-    let harness_id: Option<String> = sqlx::query_scalar(
-        "SELECT harness_id FROM agents WHERE id = $1 AND deleted_at IS NULL",
-    )
-    .bind(agent_id)
-    .fetch_optional(&state.db)
-    .await
-    .map_err(|e| internal("model pick: read the agent's harness", e))?
-    .flatten();
+    let harness_id: Option<String> =
+        sqlx::query_scalar("SELECT harness_id FROM agents WHERE id = $1 AND deleted_at IS NULL")
+            .bind(agent_id)
+            .fetch_optional(&state.db)
+            .await
+            .map_err(|e| internal("model pick: read the agent's harness", e))?
+            .flatten();
     Ok(harness_id
         .as_deref()
         .and_then(|id| CodingAgentKind::from_harness_id(id).ok()))

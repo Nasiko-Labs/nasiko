@@ -488,9 +488,21 @@ async fn a_coding_chat_offers_efforts_and_only_its_dialects_models() {
     assert_eq!(view["efforts"], json!(["low", "medium", "high"]));
 
     // A model of the other dialect is not one it may pick.
-    let res = put_pick(&server, &token(user, false), &sid, json!({"model": "model-a"})).await;
+    let res = put_pick(
+        &server,
+        &token(user, false),
+        &sid,
+        json!({"model": "model-a"}),
+    )
+    .await;
     assert_eq!(res.status(), 409);
-    let res = put_pick(&server, &token(user, false), &sid, json!({"model": "gpt-x"})).await;
+    let res = put_pick(
+        &server,
+        &token(user, false),
+        &sid,
+        json!({"model": "gpt-x"}),
+    )
+    .await;
     assert_eq!(res.status(), 200);
 
     // Claude Code speaks the Anthropic one.
@@ -499,14 +511,17 @@ async fn a_coding_chat_offers_efforts_and_only_its_dialects_models() {
     assert_eq!(models_of(&view), ["model-a"]);
     assert_eq!(view["efforts"], json!(["low", "medium", "high"]));
 
-    // OpenCode has no effort setting, and a framework agent is no harness: nothing filtered.
+    // OpenCode speaks the OpenAI dialect too but has no effort setting; a framework agent is no
+    // harness, so nothing is filtered and no effort is offered.
     let opencode = seed_harness_agent(&server, user, "opencode").await;
+    let view = read_pick(&server, user, &seed_chat(&server, user, opencode).await).await;
+    assert_eq!(models_of(&view), ["gpt-x"]);
+    assert_eq!(view["efforts"], json!([]));
+
     let plain = seed_agent(&server, user).await;
-    for agent in [opencode, plain] {
-        let view = read_pick(&server, user, &seed_chat(&server, user, agent).await).await;
-        assert_eq!(models_of(&view), ["model-a", "gpt-x"]);
-        assert_eq!(view["efforts"], json!([]));
-    }
+    let view = read_pick(&server, user, &seed_chat(&server, user, plain).await).await;
+    assert_eq!(models_of(&view), ["model-a", "gpt-x"]);
+    assert_eq!(view["efforts"], json!([]));
 
     server.cleanup().await;
 }

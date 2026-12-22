@@ -4,8 +4,8 @@ mod cold;
 mod collect;
 pub mod discovered_turns;
 pub(crate) mod external_turn;
-pub(crate) mod models;
 mod model_pick;
+pub(crate) mod models;
 mod routes;
 pub mod turn_artifacts;
 

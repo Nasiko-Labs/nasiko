@@ -582,7 +582,11 @@ mod tests {
         assert!(effort_at < content.find("[model_providers").unwrap());
 
         i.effort = None;
-        assert!(!render(i).files[0].content.contains("model_reasoning_effort"));
+        assert!(
+            !render(i).files[0]
+                .content
+                .contains("model_reasoning_effort")
+        );
     }
 
     #[test]
