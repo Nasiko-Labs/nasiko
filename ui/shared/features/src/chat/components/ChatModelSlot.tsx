@@ -47,7 +47,8 @@ export function ChatModelControl({
   const pick = (change: ModelChange) => {
     if (!saving) onPick(change)
   }
-  const stale = view.pick.model !== null && !view.pick.model_available
+  // The note is about the person's own pick: where the agent decides, the pick does not apply at all.
+  const stale = view.decided_by === 'you' && view.pick.model !== null && !view.pick.model_available
   return (
     <div className="flex min-w-0 flex-col gap-1">
       <div className="flex min-w-0 flex-wrap items-center gap-1.5">

@@ -123,6 +123,20 @@ describe('the model control of an open chat', () => {
     expect(screen.queryByRole('button')).toBeNull()
   })
 
+  it('an agent that decides says nothing about an earlier pick it does not allow', async () => {
+    const view: ChatModelView = {
+      decided_by: 'agent',
+      models: [],
+      default: MINI,
+      efforts: [],
+      pick: { model: 'gpt-4o', effort: null, model_available: false },
+    }
+    server.use(http.get('/api/chat/sessions/:id/model', () => HttpResponse.json({ data: view })))
+    renderSlot(PLAIN)
+    expect(await screen.findByText(copy.agentDecides)).toBeInTheDocument()
+    expect(screen.queryByTestId('chat-model-unavailable')).toBeNull()
+  })
+
   it('a pick that is no longer available says the default runs', async () => {
     const view: ChatModelView = {
       decided_by: 'you',
