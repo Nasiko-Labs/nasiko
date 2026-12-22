@@ -9,7 +9,8 @@
 import { AnnounceContext, useAnnounce } from '@nasiko/ui/composites/announce'
 import { announce } from '../announce'
 import { useNewChatModel } from '../api'
-import { ChatModelControl, savedText, withChange } from './ChatModelSlot'
+import { savedText, withChange } from '../modelPick'
+import { ChatModelControl } from './ChatModelSlot'
 
 export interface PickedModel {
   model: string | null

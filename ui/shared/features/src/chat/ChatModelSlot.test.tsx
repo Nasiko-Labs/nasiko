@@ -60,11 +60,15 @@ afterEach(() => {
 
 describe('the model control of an open chat', () => {
   it('with nothing to pick and no efforts it renders nothing', async () => {
-    const { client, container } = renderSlot(PLAIN)
+    const { client } = renderSlot(PLAIN)
     await waitFor(() =>
       expect(client.getQueryState(modelKeys.session(PLAIN))?.status).toBe('success'),
     )
-    expect(container).toBeEmptyDOMElement()
+    // The announcer and the toaster beside the slot always draw their own regions, so the slot's own output is
+    // what is checked: no menu, no reason, no stale note.
+    expect(screen.queryByRole('button')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('chat-model-reason')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('chat-model-unavailable')).not.toBeInTheDocument()
   })
 
   it('it lists the allowed models, marks the default, and saves a pick', async () => {

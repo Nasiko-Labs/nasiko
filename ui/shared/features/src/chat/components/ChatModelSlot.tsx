@@ -26,30 +26,9 @@ import {
 import { announce } from '../announce'
 import { useChatModel, useSetChatModel, type ChatModelView, type ModelChange } from '../api'
 import { copy } from '../copy'
+import { effortName, savedText, withChange } from '../modelPick'
 
-/** The view as it will read once `change` is saved. */
-export function withChange(view: ChatModelView, change: ModelChange): ChatModelView {
-  return {
-    ...view,
-    pick: {
-      model: change.model === undefined ? view.pick.model : change.model,
-      effort: change.effort === undefined ? view.pick.effort : change.effort,
-      model_available: change.model === undefined ? view.pick.model_available : true,
-    },
-  }
-}
-
-const effortName = (effort: string) => copy.effort[effort] ?? effort
-
-/** What a screen reader hears after a pick: the trigger's text changes too, but nothing says it was saved. */
-export function savedText(view: ChatModelView, change: ModelChange): string {
-  if (change.model !== undefined)
-    return copy.modelSaved(change.model ?? view.default?.model ?? copy.useDefault)
-  return copy.effortSaved(change.effort ? effortName(change.effort) : copy.effortDefault)
-}
-
-const TRIGGER =
-  'max-w-full min-w-0 gap-1.5 rounded-full px-2.5 font-normal pointer-coarse:min-h-11'
+const TRIGGER = 'max-w-full min-w-0 gap-1.5 rounded-full px-2.5 font-normal pointer-coarse:min-h-11'
 
 export function ChatModelControl({
   view,
@@ -77,9 +56,7 @@ export function ChatModelControl({
         ) : (
           <ModelReason view={view} />
         )}
-        {view.efforts.length > 0 ? (
-          <EffortMenu view={view} saving={saving} onPick={pick} />
-        ) : null}
+        {view.efforts.length > 0 ? <EffortMenu view={view} saving={saving} onPick={pick} /> : null}
       </div>
       {stale ? (
         <p data-testid="chat-model-unavailable" className="text-xs text-muted-foreground">
