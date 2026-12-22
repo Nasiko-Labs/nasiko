@@ -157,6 +157,10 @@ pub async fn seed_agents_if_configured(state: &AppState) {
             registry_checked = true;
         }
         info!(agent = %agent_name, image = %image, "seeding agent");
+        let check_image = match &existing {
+            None => true,
+            Some(agent) => image_is_new(state, agent, image, repointed).await,
+        };
 
         let agent = match &existing {
             Some(a) => {
@@ -231,6 +235,7 @@ pub async fn seed_agents_if_configured(state: &AppState) {
 
         // UUID-keyed (see agents::build_agent_spec) so a re-seed re-targets the same
         // workload rather than leaving a name-keyed orphan.
+        let env_names: Vec<String> = env.keys().cloned().collect();
         let mut spec = crate::agents::build_agent_spec(
             agent.id,
             &agent_name,
@@ -297,8 +302,15 @@ pub async fn seed_agents_if_configured(state: &AppState) {
                     agent.id,
                     agent_url.clone(),
                 ));
+                if check_image {
+                    let deployed = crate::agents::xray_image::Deployed::now(agent_url);
+                    spawn_seed_check(state, agent.id, image, env_names, Some(deployed));
+                }
             }
             Err(e) => {
+                if check_image {
+                    spawn_seed_check(state, agent.id, image, env_names, None);
+                }
                 warn!(agent = %agent_name, error = %e, "failed to deploy seed agent");
                 let _ = sqlx::query(
                     "UPDATE agents SET status = 'failed', updated_at = now() WHERE id = $1",
@@ -526,6 +538,10 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
     }
 
     info!(agent = %agent_name, %image, "seeding internal agent");
+    let check_image = match &existing {
+        None => true,
+        Some(agent) => image_is_new(state, agent, &image, false).await,
+    };
 
     let agent = match &existing {
         Some(a) => {
@@ -574,9 +590,15 @@ async fn seed_internal_agent_now(state: &AppState, seed: InternalAgentSeed) {
         warn!(agent = %agent_name, error = %e, "failed to store internal agent settings");
         return;
     }
-    if let Err(e) =
-        deploy_internal_agent(state, &agent_name, agent.id, owner_id, &image, force_pull).await
-    {
+    let deployed =
+        deploy_internal_agent(state, &agent_name, agent.id, owner_id, &image, force_pull).await;
+    if check_image {
+        let env_names = extra_env.keys().cloned().collect();
+        let live = deployed.as_ref().ok().cloned();
+        let live = live.map(crate::agents::xray_image::Deployed::now);
+        spawn_seed_check(state, agent.id, &image, env_names, live);
+    }
+    if let Err(e) = deployed {
         warn!(agent = %agent_name, error = %e, "failed to deploy internal agent");
         let _ =
             sqlx::query("UPDATE agents SET status = 'failed', updated_at = now() WHERE id = $1")
@@ -593,7 +615,7 @@ async fn deploy_internal_agent(
     owner_id: Uuid,
     image: &str,
     force_pull: bool,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let scaling = state.agent_scaling.begin_deploy(agent_id).await;
     let plan = scaling
         .plan()
@@ -659,9 +681,38 @@ async fn deploy_internal_agent(
         state.runtime.clone(),
         state.llm_backend.clone(),
         agent_id,
-        agent_url,
+        agent_url.clone(),
     ));
-    Ok(())
+    Ok(agent_url)
+}
+
+/// Whether X-ray should read a seed's image on this deploy: a new image (or a tag that moved), or
+/// an agent with no report yet. A redeploy of the same image adds no report.
+async fn image_is_new(state: &AppState, agent: &Agent, image: &str, repointed: bool) -> bool {
+    agent.image.as_deref() != Some(image)
+        || repointed
+        || !crate::agents::xray::has_report(&state.db, agent.id).await
+}
+
+/// Checks a seed's image from the platform's registry in the background, then, when it deployed,
+/// the running agent. `env_names` are the names the seed sets on top of the platform's own.
+fn spawn_seed_check(
+    state: &AppState,
+    agent_id: Uuid,
+    image: &str,
+    env_names: Vec<String>,
+    deployed: Option<crate::agents::xray_image::Deployed>,
+) {
+    use crate::agents::xray_image::{ImageAt, ImageCheck, spawn_image_check};
+    let check = ImageCheck {
+        agent_id,
+        actor_id: None,
+        way_in: crate::agents::xray::WayIn::Seed,
+        image: ImageAt::Platform(image.to_string()),
+        caller_env_names: env_names,
+        ports: vec![AGENT_PORT],
+    };
+    spawn_image_check(state, check, deployed);
 }
 
 /// Statuses a seed leaves behind when its deploy failed or was cut short. The resolver routes only
