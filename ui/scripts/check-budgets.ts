@@ -1,6 +1,7 @@
 // Bundle budgets (plan §2, §8 Phase 4), from the Vite manifest, gzipped: the shell (the entry and its static
 // imports, what every page loads first) ≤ 200 KB JS and ≤ 40 KB CSS; every lazily loaded chunk ≤ 120 KB.
-// The mock worker (MSW + seed) only loads in mock mode and is reported, not budgeted.
+// The mock worker (MSW + seed) only loads in mock mode and is reported, not budgeted; in a live build (the
+// dist/nasiko-spa.json the build writes says `"apiMode": "live"`) it must not be there at all.
 // An edition may raise its own limits in `<app>/budgets.json` ({"shellJs": 205}, KB), next to its dist/.
 // Usage: node scripts/check-budgets.ts [dist…]   (default: every edition's dist/, scripts/editions.ts)
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -42,6 +43,10 @@ export function check(dist: string, log: (line: string) => void = console.log): 
     : {}
   for (const [k, kb] of Object.entries(limits))
     if (k in budget) budget[k as keyof typeof BUDGET] = kb * KB
+  const spaFile = join(dist, 'nasiko-spa.json')
+  const live =
+    existsSync(spaFile) &&
+    (JSON.parse(readFileSync(spaFile, 'utf8')) as { apiMode?: string }).apiMode === 'live'
   let ok = true
   const report = (label: string, size: number, max: number | null) => {
     const over = max !== null && size > max
@@ -82,6 +87,15 @@ export function check(dist: string, log: (line: string) => void = console.log): 
     if (i < 8 || (c.max !== null && c.size > c.max)) report(c.file, c.size, c.max)
   })
   log(`     ${lazy.length} lazy chunks checked`)
+  // A live build never starts the mocks, so their chunks only add download size: the loader must sit behind the
+  // build-time literal (app-core/env.ts MOCKS_COMPILED_IN), as app-shell's mount.tsx does.
+  if (live) {
+    const mockChunks = Object.entries(manifest).filter(([key]) => MOCK_ONLY.test(key))
+    for (const [key, c] of mockChunks) {
+      ok = false
+      log(`FAIL mock code in a live build: ${c.file} (${key})`)
+    }
+  }
   // Two chunks that import each other evaluate one before the other's bindings exist: a CommonJS dep that rolldown
   // parks in a route chunk which imports `charts` broke every page ("m is not a function"). Any static cycle fails.
   const cycle = findCycle(manifest)
