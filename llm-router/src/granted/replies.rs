@@ -301,7 +301,7 @@ mod tests {
     use uuid::Uuid;
 
     use super::*;
-    use crate::grants::{GrantAnswer, GrantOutlook, GrantRequest};
+    use crate::grants::{GrantAnswer, GrantChoices, GrantOutlook, GrantRequest};
 
     const PROVIDERS: [&str; 4] = ["openai", "anthropic", "gemini", "openrouter"];
 
@@ -864,8 +864,20 @@ mod tests {
         async fn grant_for(&self, _: &GrantRequest<'_>) -> Result<GrantAnswer, GatewayError> {
             Ok(GrantAnswer::NotGranted)
         }
-        async fn outlook_for(&self, _: Uuid, _: Uuid) -> Result<GrantOutlook, GatewayError> {
+        async fn outlook_for(
+            &self,
+            _: Uuid,
+            _: Uuid,
+            _: Option<&str>,
+        ) -> Result<GrantOutlook, GatewayError> {
             Ok(GrantOutlook::NotGranted)
+        }
+        async fn choices_for(
+            &self,
+            _: Option<Uuid>,
+            _: Uuid,
+        ) -> Result<GrantChoices, GatewayError> {
+            Ok(GrantChoices::None)
         }
         async fn key_failed(&self, reference: KeyGrantRef, failure: KeyFailure) {
             self.told.lock().unwrap().push((reference, failure));

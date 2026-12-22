@@ -22,8 +22,8 @@ use common::TestServer;
 use mockito::Matcher;
 use nasiko_llm_router::error::GatewayError;
 use nasiko_llm_router::grants::{
-    CallKind, GrantAnswer, GrantOutlook, GrantRefusal, GrantRequest, GrantSummary, KeyFailure,
-    KeyGrant, KeyGrantRef, KeyGrants,
+    CallKind, GrantAnswer, GrantChoices, GrantOutlook, GrantRefusal, GrantRequest, GrantSummary,
+    KeyFailure, KeyGrant, KeyGrantRef, KeyGrants,
 };
 use serde_json::json;
 use serial_test::serial;
@@ -139,9 +139,18 @@ impl KeyGrants for FakeGrants {
         Ok((self.answer)())
     }
 
-    async fn outlook_for(&self, agent: Uuid, user: Uuid) -> Result<GrantOutlook, GatewayError> {
+    async fn outlook_for(
+        &self,
+        agent: Uuid,
+        user: Uuid,
+        _: Option<&str>,
+    ) -> Result<GrantOutlook, GatewayError> {
         self.outlooks_asked.lock().unwrap().push((agent, user));
         Ok((self.outlook)())
+    }
+
+    async fn choices_for(&self, _: Option<Uuid>, _: Uuid) -> Result<GrantChoices, GatewayError> {
+        Ok(GrantChoices::None)
     }
 
     async fn key_failed(&self, _: KeyGrantRef, _: KeyFailure) {}

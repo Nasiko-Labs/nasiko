@@ -103,6 +103,20 @@ pub enum GrantOutlook {
     Refused(GrantRefusal),
 }
 
+/// Who decides the model for a person's calls to an agent, and what they may pick.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GrantChoices {
+    /// No grant covers the calls: there is nothing to pick from.
+    None,
+    /// The person's own cover pays. They may pick one of `models`; `default` runs with no pick.
+    Open {
+        models: Vec<GrantSummary>,
+        default: GrantSummary,
+    },
+    /// The agent's own grant pays and decides the model.
+    AgentDecides { model: GrantSummary },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyFailure {
     Rejected,
@@ -113,11 +127,20 @@ pub enum KeyFailure {
 pub trait KeyGrants: Send + Sync {
     async fn grant_for(&self, request: &GrantRequest<'_>) -> Result<GrantAnswer, GatewayError>;
 
+    /// `model_hint`: the model the person picked for the chat this outlook is for, if any.
     async fn outlook_for(
         &self,
         agent_id: Uuid,
         billed_user: Uuid,
+        model_hint: Option<&str>,
     ) -> Result<GrantOutlook, GatewayError>;
+
+    /// `agent_id` is `None` for a chat with no agent chosen yet.
+    async fn choices_for(
+        &self,
+        agent_id: Option<Uuid>,
+        billed_user: Uuid,
+    ) -> Result<GrantChoices, GatewayError>;
 
     /// The provider refused the key behind this grant, or its account can no longer pay for calls.
     async fn key_failed(&self, reference: KeyGrantRef, failure: KeyFailure);
@@ -136,8 +159,17 @@ impl KeyGrants for NoKeyGrants {
         &self,
         _agent_id: Uuid,
         _billed_user: Uuid,
+        _model_hint: Option<&str>,
     ) -> Result<GrantOutlook, GatewayError> {
         Ok(GrantOutlook::NotGranted)
+    }
+
+    async fn choices_for(
+        &self,
+        _agent_id: Option<Uuid>,
+        _billed_user: Uuid,
+    ) -> Result<GrantChoices, GatewayError> {
+        Ok(GrantChoices::None)
     }
 
     async fn key_failed(&self, _reference: KeyGrantRef, _failure: KeyFailure) {}
@@ -146,6 +178,22 @@ impl KeyGrants for NoKeyGrants {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn no_key_grants_offers_no_choices() {
+        let user = Uuid::from_u128(1);
+        assert_eq!(
+            NoKeyGrants.choices_for(None, user).await.unwrap(),
+            GrantChoices::None
+        );
+        assert_eq!(
+            NoKeyGrants
+                .choices_for(Some(Uuid::from_u128(2)), user)
+                .await
+                .unwrap(),
+            GrantChoices::None
+        );
+    }
 
     #[test]
     fn debug_prints_no_key() {
