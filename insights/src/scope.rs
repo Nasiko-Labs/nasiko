@@ -53,19 +53,24 @@ impl Scope {
         }
     }
 
+    /// Whether a user with this flag and role is a workspace admin (DECISIONS #46): a superuser
+    /// or `role = 'admin'`. The one rule for every insights path, including the EE report tool.
+    pub fn is_admin(is_superuser: bool, role: &str) -> bool {
+        is_superuser || role == "admin"
+    }
+
     /// The scope of signed-in user `user_id`, the one rule every adapter (MCP and REST) uses
-    /// (INS-1): a superuser sees every user's rows (fleet), everyone else only the rows they
-    /// triggered. The role is read fresh on every call, so a demotion takes effect at once.
-    ///
-    /// Who else gets fleet scope, or an org admin's members ([`Scope::members`]), waits on the TRD
-    /// owner's decision (NAS-2057). Until then a workspace admin is scoped as a member, which only
-    /// ever narrows what they see.
+    /// (INS-1): a workspace admin ([`Scope::is_admin`]) sees every user's rows (fleet), everyone
+    /// else only the rows they triggered (NAS-2057: decided that admins see all). The flag and role
+    /// are read from the `users` table on every call, never from client input, so a demotion takes
+    /// effect at once.
     pub async fn for_user(db: &sqlx::PgPool, user_id: Uuid) -> Result<Self, sqlx::Error> {
-        let is_superuser: bool = sqlx::query_scalar("SELECT is_superuser FROM users WHERE id = $1")
-            .bind(user_id)
-            .fetch_one(db)
-            .await?;
-        Ok(if is_superuser {
+        let (is_superuser, role): (bool, String) =
+            sqlx::query_as("SELECT is_superuser, role::text FROM users WHERE id = $1")
+                .bind(user_id)
+                .fetch_one(db)
+                .await?;
+        Ok(if Self::is_admin(is_superuser, &role) {
             Self::superuser()
         } else {
             Self::member(user_id)
