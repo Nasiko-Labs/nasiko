@@ -550,11 +550,10 @@ async fn an_org_admin_may_name_a_colleague_but_not_someone_in_the_other_org() {
     }
 }
 
-/// What a signed-in workspace admin gets today. TRD §7 gives an org admin their members, but
-/// [`Scope::for_user`] does not resolve them yet, so an admin is scoped as a member. When it does,
-/// this test should change with it.
+/// A workspace admin (`role = 'admin'`, not superuser) sees every user's rows (DECISIONS #46,
+/// NAS-2057); a plain member sees only their own.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_signed_in_workspace_admin_is_still_scoped_as_a_member() {
+async fn a_workspace_admin_sees_all_and_a_member_sees_own() {
     let w = World::tiered().await;
     sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
         .bind(w.users[ADA])
@@ -562,17 +561,22 @@ async fn a_signed_in_workspace_admin_is_still_scoped_as_a_member() {
         .await
         .unwrap();
     let scope = Scope::for_user(&w.db, w.users[ADA]).await.unwrap();
+    assert!(scope.all);
+    let users = w.pg_users("insights.trace_spend", &scope).await;
+    assert!(w.some(&[ADA, ANN, BOB]).is_subset(&users), "{users:?}");
+    assert!(w.lance_users("trace_usage", &scope).await.len() > 1);
+    let member = Scope::for_user(&w.db, w.users[ANN]).await.unwrap();
     assert_eq!(
-        w.pg_users("insights.trace_spend", &scope).await,
-        w.some(&[ADA])
+        w.pg_users("insights.trace_spend", &member).await,
+        w.some(&[ANN])
     );
     let err = w
         .pg(
             &format!(
                 "SELECT count(*) FROM insights.trace_spend WHERE user_id = '{}'",
-                w.users[ANN]
+                w.users[ADA]
             ),
-            &scope,
+            &member,
         )
         .await
         .unwrap_err();
