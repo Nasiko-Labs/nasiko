@@ -120,7 +120,7 @@ type ModelPick = { model: string | null; effort: string | null }
 let modelPicks = new Map<string, ModelPick>()
 /**
  * An edition's answer to "who decides the model of a chat with this agent" (null: none chosen). Set once by a layer
- * that governs model access (Enterprise, from its virtual keys mock), so it is wiring and `resetChatMock` keeps it.
+ * that governs model access, so it is wiring and `resetChatMock` keeps it.
  * Without one the core answers `none`: nothing to pick.
  */
 let modelOffer: ((agentId: string | null) => ChatModelOffer) | null = null
