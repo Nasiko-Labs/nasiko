@@ -33,7 +33,7 @@ CREATE TABLE tool_calls_daily_backfill (
 INSERT INTO tool_calls_daily_backfill (batch_id)
     SELECT batch_id FROM tier_batches WHERE table_name = 'tool_calls' AND state = 'live';
 
--- Tiered days only, in the three parts of the other insights views (0142): the caller's own rows,
+-- Tiered days only, in the three parts of the other insights views (0144): the caller's own rows,
 -- every row, the rows of no user. The nil keys map back to NULL in the output only, so that the
 -- index still matches user_id. Hot rows are insights.tool_calls.
 CREATE VIEW insights.tool_calls_daily WITH (security_barrier) AS

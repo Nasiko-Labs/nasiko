@@ -464,7 +464,7 @@ async fn tiered_tool_calls_leave_daily_totals_and_old_batches_are_backfilled() {
         assert_eq!(seen, calls, "{who}");
     }
 
-    // As if the batch had been tiered before migration 0143: no totals, listed for backfill.
+    // As if the batch had been tiered before migration 0145: no totals, listed for backfill.
     sqlx::query("DELETE FROM tool_calls_daily")
         .execute(&db)
         .await
