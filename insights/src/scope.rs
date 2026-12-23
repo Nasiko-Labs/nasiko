@@ -65,12 +65,15 @@ impl Scope {
     /// are read from the `users` table on every call, never from client input, so a demotion takes
     /// effect at once.
     pub async fn for_user(db: &sqlx::PgPool, user_id: Uuid) -> Result<Self, sqlx::Error> {
-        let (is_superuser, role): (bool, String) =
-            sqlx::query_as("SELECT is_superuser, role::text FROM users WHERE id = $1")
-                .bind(user_id)
-                .fetch_one(db)
-                .await?;
-        Ok(if Self::is_admin(is_superuser, &role) {
+        let (is_superuser, role, active): (bool, String, bool) = sqlx::query_as(
+            "SELECT is_superuser, role::text, is_active AND deleted_at IS NULL \
+             FROM users WHERE id = $1",
+        )
+        .bind(user_id)
+        .fetch_one(db)
+        .await?;
+        // A deactivated or deleted admin whose token is still live gets no fleet view.
+        Ok(if active && Self::is_admin(is_superuser, &role) {
             Self::superuser()
         } else {
             Self::member(user_id)
