@@ -2109,7 +2109,7 @@ pub(crate) async fn deploy_status_sse(
     if !state.auth.can_deploy(&identity).await {
         return crate::unavailable();
     }
-    match build::routes::may_read_build(&state.db, &claims, build_id).await {
+    match build::routes::may_read_build(&state, &claims, build_id).await {
         Ok(true) => {}
         Ok(false) => return build::routes::build_not_found_stream(),
         Err(e) => return build::routes::build_check_failed(&e, build_id),
@@ -2266,6 +2266,15 @@ fn row_to_status_item(row: UploadStatusRow) -> UploadStatusItem {
     }
 }
 
+/// ` OR <reach>` on the upload's agent `a` for a workspace manager, else empty.
+async fn upload_reach_sql(state: &AppState, claims: &Claims) -> String {
+    if !claims.is_superuser && crate::acl::manages_all(state, claims).await {
+        format!(" OR {}", crate::acl::workspace_reach_sql("a"))
+    } else {
+        String::new()
+    }
+}
+
 // ─── GET /upload-status/{upload_id} ─────────────────────────────────────────
 
 /// Get the status of a single upload/build (by `upload_id`, i.e. the build id
@@ -2297,6 +2306,7 @@ pub(crate) async fn get_upload_status(
         Err(_) => return StatusCode::UNAUTHORIZED.into_response(),
     };
 
+    let reach = upload_reach_sql(&state, &claims).await;
     let result = if claims.is_superuser {
         sqlx::query_as::<_, UploadStatusRow>(&format!(
             "SELECT {UPLOAD_STATUS_COLUMNS}
@@ -2312,7 +2322,7 @@ pub(crate) async fn get_upload_status(
             "SELECT {UPLOAD_STATUS_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.upload_id = $1 AND us.owner_id = $2"
+             WHERE us.upload_id = $1 AND (us.owner_id = $2{reach})"
         ))
         .bind(&upload_id)
         .bind(user_id)
@@ -2382,6 +2392,7 @@ pub(crate) async fn list_upload_status(
     let limit = q.limit.clamp(1, 100);
     let offset = q.offset.max(0);
 
+    let reach = upload_reach_sql(&state, &claims).await;
     let rows = if claims.is_superuser {
         sqlx::query_as::<_, UploadStatusRow>(&format!(
             "SELECT {UPLOAD_LIST_COLUMNS}
@@ -2398,7 +2409,7 @@ pub(crate) async fn list_upload_status(
             "SELECT {UPLOAD_LIST_COLUMNS}
              FROM upload_status us
              LEFT JOIN agents a ON a.id = us.agent_id AND a.deleted_at IS NULL
-             WHERE us.owner_id = $1 ORDER BY us.created_at DESC LIMIT $2 OFFSET $3"
+             WHERE (us.owner_id = $1{reach}) ORDER BY us.created_at DESC LIMIT $2 OFFSET $3"
         ))
         .bind(user_id)
         .bind(limit)
