@@ -20,7 +20,7 @@ pub(crate) fn declined_message(error: &RuntimeError) -> Option<String> {
 const ANSWER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Where an agent at `agent_url` serves its card: the current well-known name, then the older one.
-fn agent_card_urls(agent_url: &str) -> [String; 2] {
+pub(crate) fn agent_card_urls(agent_url: &str) -> [String; 2] {
     let base = agent_url.trim_end_matches('/');
     [
         format!("{base}/.well-known/agent-card.json"),
@@ -335,7 +335,8 @@ pub(crate) async fn ensure_deployment_tracked(
 /// How long a card fetch waits for a freshly deployed agent to become reachable. A bulk
 /// deploy queues an agent's pod behind thousands of others on Kubernetes: at 15,000 agents
 /// the last pods started over an hour after their deploy was accepted.
-const CARD_ROUTABLE_WAIT: std::time::Duration = std::time::Duration::from_secs(2 * 60 * 60);
+pub(crate) const CARD_ROUTABLE_WAIT: std::time::Duration =
+    std::time::Duration::from_secs(2 * 60 * 60);
 
 /// Retry wrapper around [`fetch_and_apply_agent_card`] for freshly deployed
 /// containers that need a few seconds to become healthy. With no `agent_url` (an agent

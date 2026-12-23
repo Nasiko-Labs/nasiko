@@ -39,6 +39,7 @@ members = [
     "github",
     "bench",
     "bench-support",
+    "xray",
     "embedder",
     "local-embedder",
     "embedding-fallback",
@@ -84,8 +85,21 @@ nasiko-content-guardrail = { path = "content-guardrail" }
 nasiko-tool-compact = { path = "tool-compact" }
 nasiko-evals = { path = "evals" }
 nasiko-bench-support = { path = "bench-support" }
+nasiko-xray = { path = "xray" }
 nasiko-embedder = { path = "embedder" }
 nasiko-embedding-fallback = { path = "embedding-fallback" }
+
+# ─── Static analysis (Agent X-ray) ──────────────────────────────────────────
+# tree-sitter returns a tree for files with syntax errors instead of failing,
+# so X-ray can still read uploaded source that does not fully parse.
+tree-sitter = "0.25"
+tree-sitter-python = "0.25"
+# One reader for JavaScript and TypeScript, one each for Go and Rust. Every grammar is on
+# tree-sitter-language 0.1, so all of them load in the 0.25 runtime.
+tree-sitter-javascript = "0.25"
+tree-sitter-typescript = "0.23"
+tree-sitter-go = "0.25"
+tree-sitter-rust = "0.24"
 
 # ─── Testing ────────────────────────────────────────────────────────────────
 serial_test = "3"
