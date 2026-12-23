@@ -26,7 +26,8 @@ import type { UploadStatus } from './types'
 
 export type FollowNotice =
   | { kind: 'running'; buildId: string | null; agentId: string | null; name: string }
-  | { kind: 'failed'; buildId: string; name: string }
+  /** `code`: the server's failure code (`UploadStatus.failure_code`), when it sends one. */
+  | { kind: 'failed'; buildId: string; name: string; code?: string }
   /** A registry import whose deploy didn't start (`container_name: null`, D-7). */
   | { kind: 'notRunning'; agentId: string; name: string }
 
@@ -79,7 +80,11 @@ export function onFollowFinished(fn: Notify): () => void {
   return () => void finishListeners.delete(fn)
 }
 const finished = (n: FollowNotice) => {
-  productEvent('agent_deployed', { status: n.kind })
+  // A failure carries why (the server's failure code), so deploy failures can be counted by reason (NAS-2145).
+  productEvent('agent_deployed', {
+    status: n.kind,
+    ...(n.kind === 'failed' && n.code ? { code: n.code } : {}),
+  })
   // Activation: an agent of theirs is running. PostHog counts the first time per person.
   if (n.kind === 'running') productEvent('agent_discovered', { kind: 'deployed' })
   for (const fn of finishListeners) fn(n)
@@ -208,7 +213,12 @@ export async function pollOnce(): Promise<void> {
     const outcome: FollowNotice =
       row.status === 'completed'
         ? { kind: 'running', buildId: id, agentId: f.agentId, name }
-        : { kind: 'failed', buildId: id, name }
+        : {
+            kind: 'failed',
+            buildId: id,
+            name,
+            ...(row.failure_code ? { code: row.failure_code } : {}),
+          }
     finished(outcome)
     if (id === openBuild) continue
     notify(outcome)

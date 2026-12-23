@@ -341,5 +341,46 @@ export const copy = {
       problem: 'The zip has too many files or unzips too large.',
       fix: 'Leave out dependencies and build output (node_modules, .venv, dist), then zip again: at most 1,000 entries and 200 MB unzipped.',
     },
+    // By the server's failure code (errors.ts `explainFailure`, NAS-2145).
+    sourceUnreadable: {
+      problem: "The agent's files could not be read.",
+      fix: 'Zip the folder again as a standard .zip (under 100 MB and 1,000 files), then deploy again.',
+    },
+    dependencyInstall: {
+      problem: "Installing the agent's dependencies failed.",
+      fix: 'Check the versions in requirements.txt, package.json or Cargo.toml. The build log shows which package failed.',
+    },
+    baseImagePull: {
+      problem: 'The base image could not be pulled.',
+      fix: "Check the Dockerfile's FROM line: the image and its tag must exist and be public.",
+    },
+    buildFileMissing: {
+      problem: "The Dockerfile copies a file that isn't there.",
+      fix: 'Add the file, or fix the COPY path. Paths start at the root of the zip or repository.',
+    },
+    buildOutOfMemory: {
+      problem: 'The build ran out of memory.',
+      fix: 'Use a slimmer base image or fewer heavy packages, then deploy again.',
+    },
+    buildTimeout: {
+      problem: 'The build took too long.',
+      fix: 'Pin package versions and leave out large downloads, then deploy again.',
+    },
+    imageBuildFailed: {
+      problem: 'The image build failed.',
+      fix: 'The build log shows the step that failed. Fix it in the Dockerfile, then deploy again.',
+    },
+    deployDeclined: {
+      problem: "Nasiko couldn't start the agent right now.",
+      fix: "Stop an agent you don't need, or try again later.",
+    },
+    deployFailed: {
+      problem: "The agent built but didn't start.",
+      fix: 'Check that it starts without errors and listens on its port. The logs show why it stopped.',
+    },
+    internal: {
+      problem: "Something went wrong on Nasiko's side.",
+      fix: 'Deploy again. If it keeps failing, contact support with the link to this build.',
+    },
   },
 } as const

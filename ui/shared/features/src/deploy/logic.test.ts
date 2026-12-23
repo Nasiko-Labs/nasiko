@@ -3,7 +3,7 @@ import { describe, expect, it } from 'vitest'
 import { fmtBytes } from '@nasiko/ui/lib/format'
 import uploadHelp from './__fixtures__/nasiko-upload-help.txt?raw'
 import { copy } from './copy'
-import { explainError, failureReason } from './errors'
+import { explainError, explainFailure, failureReason } from './errors'
 import { filterRepos } from './github'
 import { uploadCommand } from './name'
 import { buildSource, deriveBuild, fmtElapsed, repoOf, STAGES } from './steps'
@@ -202,6 +202,38 @@ describe('explainError (server strings at nasiko-cloud-rs 2d6178e4)', () => {
     )
     expect(failureReason([])).toBe(copy.errors.generic.problem)
     expect(failureReason(null)).toBe(copy.errors.generic.problem)
+  })
+})
+
+describe('explainFailure (the server failure code, NAS-2145)', () => {
+  it('explains a build by its code, where the text alone says only that it failed', () => {
+    expect(explainFailure('dependency_install_failed', 'upload and deploy failed')).toEqual(
+      copy.errors.dependencyInstall,
+    )
+    expect(explainFailure('dockerfile_missing', null)).toEqual({
+      ...copy.errors.noDockerfile,
+      item: 'dockerfile',
+    })
+  })
+
+  it('shows a declined deploy in the runtime’s own words', () => {
+    expect(explainFailure('deploy_declined', 'Your plan runs at most 3 agents.')).toEqual({
+      ...copy.errors.deployDeclined,
+      problem: 'Your plan runs at most 3 agents.',
+    })
+    expect(explainFailure('deploy_declined', null)).toEqual(copy.errors.deployDeclined)
+  })
+
+  it('falls back to the text for a version clash, unknown, a newer code, or no code at all', () => {
+    expect(explainFailure('version_conflict', 'VERSION_CONFLICT:1.1.0:1.1.1:taken')).toMatchObject({
+      version: '1.1.0',
+      suggested: '1.1.1',
+    })
+    expect(explainFailure('unknown', 'no Dockerfile found in root of zip')).toMatchObject(
+      copy.errors.noDockerfile,
+    )
+    expect(explainFailure('a_code_from_a_newer_server', null)).toEqual(copy.errors.generic)
+    expect(explainFailure(undefined, 'git clone failed: 404')).toEqual(copy.errors.cloneFailed)
   })
 })
 

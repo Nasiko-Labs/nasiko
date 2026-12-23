@@ -76,6 +76,41 @@ export function explainError(detail: string | null | undefined): BuildError {
   return rule ? { ...rule.error } : { ...copy.errors.generic }
 }
 
+/** The server's failure codes this UI explains on its own (server `agents/failure.rs`; codes are only ever added). */
+const BY_CODE: Readonly<Record<string, Omit<BuildError, 'suggested' | 'version'>>> = {
+  dockerfile_missing: { ...copy.errors.noDockerfile, item: 'dockerfile' },
+  dockerfile_invalid: { ...copy.errors.noFrom, item: 'dockerfile' },
+  entrypoint_missing: { ...copy.errors.noEntrypoint, item: 'entrypoint' },
+  version_missing: { ...copy.errors.noVersion, item: 'version' },
+  source_unreadable: copy.errors.sourceUnreadable,
+  github_not_connected: copy.errors.githubDisconnected,
+  github_clone_failed: copy.errors.cloneFailed,
+  dependency_install_failed: copy.errors.dependencyInstall,
+  base_image_pull_failed: copy.errors.baseImagePull,
+  build_file_missing: copy.errors.buildFileMissing,
+  build_out_of_memory: copy.errors.buildOutOfMemory,
+  build_timeout: copy.errors.buildTimeout,
+  image_build_failed: copy.errors.imageBuildFailed,
+  deploy_failed: copy.errors.deployFailed,
+  internal: copy.errors.internal,
+}
+
+/**
+ * A failed build's problem and fix, by the server's failure code first (NAS-2145) and its error text otherwise: an older
+ * server sends no code, and `unknown` or a code newer than this UI falls back to the text rules. A version clash keeps
+ * the text, which carries the version to suggest; a declined deploy shows the runtime's own sentence, worded for the
+ * user.
+ */
+export function explainFailure(
+  code: string | null | undefined,
+  detail: string | null | undefined,
+): BuildError {
+  if (code === 'deploy_declined')
+    return { ...copy.errors.deployDeclined, ...(detail ? { problem: detail } : {}) }
+  const known = code && code !== 'version_conflict' ? BY_CODE[code] : undefined
+  return known ? { ...known } : explainError(detail)
+}
+
 /** A one-line failure reason for a Builds row (design review 2): the problem, never raw server text. */
 export function failureReason(details: readonly string[] | null | undefined): string {
   return explainError(details?.[0]).problem

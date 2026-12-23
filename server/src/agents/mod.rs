@@ -5,6 +5,7 @@ pub mod catalog_deploy;
 pub mod deploy_env;
 pub mod deployments;
 pub mod doctor;
+pub mod failure;
 pub mod grants;
 pub mod hours_meter;
 pub mod llm_config;

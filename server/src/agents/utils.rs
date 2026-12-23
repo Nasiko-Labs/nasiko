@@ -592,6 +592,9 @@ const BUILD_LOG_TAIL_BYTES: usize = 8 * 1024;
 /// so a deploy failure is not hidden behind a successful build's last lines. The build row alone is
 /// not enough: a failed first upload removes the agent it created, and its build rows with it,
 /// while the upload row stays.
+///
+/// Also keeps why it failed, as a [`super::failure::FailureCode`] (`metadata.failure_code`):
+/// `declined` is set when the runtime declined the deploy.
 pub(crate) async fn record_failed_build_output(
     db: &sqlx::PgPool,
     storage: &dyn nasiko_runtime::BlobStore,
@@ -599,6 +602,7 @@ pub(crate) async fn record_failed_build_output(
     upload_id: &str,
     build_logs: &str,
     error: &str,
+    declined: bool,
 ) {
     let built = !build_logs.trim().is_empty();
     store_build_logs(
@@ -614,21 +618,24 @@ pub(crate) async fn record_failed_build_output(
         error.to_owned()
     };
     let tail = log_tail(&output);
-    if tail.is_empty() {
-        return;
-    }
+    let code = super::failure::classify(error, build_logs, declined);
+    // An empty tail isn't kept (`build_log_tail` stays absent); the code always is.
     if let Err(e) = sqlx::query(
         "UPDATE upload_status \
-            SET metadata = jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) \
+            SET metadata = CASE WHEN $2 = '' THEN metadata \
+                                ELSE jsonb_set(metadata, '{build_log_tail}', to_jsonb($2::text)) END \
+                           || jsonb_build_object('failure_code', $3::text) \
           WHERE upload_id = $1",
     )
     .bind(upload_id)
     .bind(tail)
+    .bind(code.as_str())
     .execute(db)
     .await
     {
         tracing::warn!(%e, upload_id, "failed to keep the build output's tail on the upload");
     }
+    tracing::info!(upload_id, failure_code = code.as_str(), "deploy failed");
 }
 
 /// The last [`BUILD_LOG_TAIL_LINES`] lines of `output`, at most [`BUILD_LOG_TAIL_BYTES`] of them
@@ -655,13 +662,25 @@ pub(crate) async fn set_upload_status(
     agent_id: Option<Uuid>,
     error: Option<&str>,
 ) {
+    // A failure keeps why (`metadata.failure_code`): the code `record_failed_build_output` set from
+    // the build's output when it ran first, otherwise one read from `error` alone (a check that
+    // failed before any build). Any other status clears it, so a retried upload doesn't keep it.
+    let failure_code = (status == "failed")
+        .then(|| super::failure::classify(error.unwrap_or_default(), "", false).as_str());
     if let Err(e) = sqlx::query(
-        "INSERT INTO upload_status (upload_id, agent_name, owner_id, status, agent_id, error_message)
-         VALUES ($1, $2, $3, $4::upload_pipeline_status, $5, $6)
+        "INSERT INTO upload_status (upload_id, agent_name, owner_id, status, agent_id, error_message, metadata)
+         VALUES ($1, $2, $3, $4::upload_pipeline_status, $5, $6,
+                 CASE WHEN $7::text IS NULL THEN '{}'::jsonb
+                      ELSE jsonb_build_object('failure_code', $7::text) END)
          ON CONFLICT (upload_id) DO UPDATE
            SET status = EXCLUDED.status,
                agent_id = COALESCE(EXCLUDED.agent_id, upload_status.agent_id),
-               error_message = EXCLUDED.error_message",
+               error_message = EXCLUDED.error_message,
+               metadata = CASE
+                 WHEN $7::text IS NULL THEN upload_status.metadata - 'failure_code'
+                 WHEN upload_status.metadata ? 'failure_code' THEN upload_status.metadata
+                 ELSE upload_status.metadata || jsonb_build_object('failure_code', $7::text)
+               END",
     )
     .bind(upload_id)
     .bind(agent_name)
@@ -669,6 +688,7 @@ pub(crate) async fn set_upload_status(
     .bind(status)
     .bind(agent_id)
     .bind(error)
+    .bind(failure_code)
     .execute(db)
     .await
     {

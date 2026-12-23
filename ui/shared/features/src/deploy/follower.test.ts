@@ -1,5 +1,6 @@
 /** The background follower (eng review R8, design review 8): polls, visibility, the open Build page, one toast. */
 import { QueryClient } from '@tanstack/react-query'
+import { setProductSink, type ProductProps } from '@nasiko/app-core/analytics'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   clearFollower,
@@ -170,6 +171,31 @@ describe('follower', () => {
     setUploadsFetcher(async () => [row('z', 'completed', 'bot')])
     await pollOnce()
     expect(notices).toEqual([{ kind: 'running', buildId: 'z', agentId: 'agent-1', name: 'bot' }])
+  })
+
+  it('counts a finished build as agent_deployed, with the failure code when the server sends one (NAS-2145)', async () => {
+    const events: [string, ProductProps][] = []
+    const stop = setProductSink((event, props) => events.push([event, props]))
+    startFollowing('a', 'b', 'c')
+    rows = [
+      row('a', 'completed'),
+      { ...row('b', 'failed'), failure_code: 'dependency_install_failed' },
+      row('c', 'failed'),
+    ]
+    await vi.advanceTimersByTimeAsync(FOLLOW_POLL_MS)
+    stop()
+    const deployed = events.filter(([e]) => e === 'agent_deployed').map(([, p]) => p)
+    expect(deployed).toEqual([
+      { status: 'running' },
+      { status: 'failed', code: 'dependency_install_failed' },
+      { status: 'failed' },
+    ])
+    expect(notices).toContainEqual({
+      kind: 'failed',
+      buildId: 'b',
+      name: 'agent-b',
+      code: 'dependency_install_failed',
+    })
   })
 
   it('sign-out clears everything (R3)', async () => {

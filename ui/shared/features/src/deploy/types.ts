@@ -45,7 +45,13 @@ export const streamFrameSchema = z.object({
 })
 
 /** `upload.rs` `UploadStatusItem` (bare on `/uploads/{id}`, enveloped on the list). */
-export type UploadStatus = components['schemas']['UploadStatusItem']
+export type UploadStatus = components['schemas']['UploadStatusItem'] & {
+  /**
+   * Why a failed upload failed (server `agents/failure.rs`, NAS-2145): one stable code, absent until it fails and on
+   * servers older than the field. Declared here until the next `gen:api` brings it into schema.gen.ts.
+   */
+  failure_code?: string | null
+}
 /** `upload_pipeline_status`: initiated → processing → orchestration_triggered → orchestration_processing → completed | failed. */
 export type UploadPipelineStatus =
   | 'initiated'
