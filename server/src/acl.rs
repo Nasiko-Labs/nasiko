@@ -142,6 +142,20 @@ pub fn code_change_not_allowed() -> axum::response::Response {
         .into_response()
 }
 
+/// The `403 owner_transfer_not_allowed` a manager who is not the owner gets for an owner
+/// transfer: taking the agent would let them change its code.
+pub fn owner_transfer_not_allowed() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    (
+        axum::http::StatusCode::FORBIDDEN,
+        axum::Json(serde_json::json!({
+            "error": "only the agent's owner can transfer it",
+            "code": "owner_transfer_not_allowed",
+        })),
+    )
+        .into_response()
+}
+
 async fn owns_live_agent(db: &PgPool, agent_id: Uuid, user_id: Uuid) -> bool {
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND owner_id = $2 AND deleted_at IS NULL)",

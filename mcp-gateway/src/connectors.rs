@@ -828,11 +828,12 @@ pub async fn update_connector(
         .headers
         .as_ref()
         .map(|h| serde_json::to_value(h).unwrap_or(Value::Null));
+    let mut tx = state.db.begin().await?;
     if forget_credentials {
-        repo::forget_connector_credentials(&state.db, id, &effective_auth).await?;
+        repo::forget_connector_credentials(&mut tx, id, &effective_auth).await?;
     }
     let updated = repo::update_connector(
-        &state.db,
+        &mut *tx,
         id,
         &repo::UpdateConnector {
             name: input.name,
@@ -852,6 +853,7 @@ pub async fn update_connector(
         },
     )
     .await?;
+    tx.commit().await?;
     tracing::info!(name = %updated.name, "updated mcp connector");
     Ok(updated)
 }

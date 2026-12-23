@@ -621,7 +621,11 @@ pub struct UpdateConnector {
 
 /// Partial-update a connector. Uses COALESCE so omitted (`None`) fields keep
 /// their current value.
-pub async fn update_connector(db: &PgPool, id: Uuid, u: &UpdateConnector) -> Result<McpConnector> {
+pub async fn update_connector<'e>(
+    db: impl sqlx::PgExecutor<'e>,
+    id: Uuid,
+    u: &UpdateConnector,
+) -> Result<McpConnector> {
     let row = sqlx::query_as::<_, McpConnector>(
         r#"UPDATE mcp_connectors SET
              name = COALESCE($2, name),
@@ -685,8 +689,12 @@ pub async fn set_connector_setup_status(
 /// Drops every user's saved connection to a connector and the credentials stored on it
 /// (static headers, OAuth client and endpoints), so none reaches a URL its owner did not set.
 /// Everyone reconnects; `setup_status` goes back to `pending` (`active` for `auth_type = none`).
-pub async fn forget_connector_credentials(db: &PgPool, id: Uuid, auth_type: &str) -> Result<()> {
-    let mut tx = db.begin().await?;
+/// Runs on the caller's transaction, so it lands only with the change that called for it.
+pub async fn forget_connector_credentials(
+    tx: &mut sqlx::PgConnection,
+    id: Uuid,
+    auth_type: &str,
+) -> Result<()> {
     sqlx::query("DELETE FROM mcp_user_connections WHERE connector_id = $1")
         .bind(id)
         .execute(&mut *tx)
@@ -706,7 +714,6 @@ pub async fn forget_connector_credentials(db: &PgPool, id: Uuid, auth_type: &str
     })
     .execute(&mut *tx)
     .await?;
-    tx.commit().await?;
     Ok(())
 }
 

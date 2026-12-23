@@ -467,6 +467,9 @@ async fn transfer_owner(
     if let Err(r) = check_access(&state, &claims, agent_id).await {
         return r;
     }
+    if !crate::acl::can_change_agent_code(&state, &claims, agent_id).await {
+        return crate::acl::owner_transfer_not_allowed();
+    }
     if let Err(refusal) = ensure_shareable(&state.db, agent_id).await {
         return refusal.into_response();
     }

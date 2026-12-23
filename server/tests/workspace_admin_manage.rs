@@ -1,6 +1,6 @@
 //! A workspace admin (`users.role = 'admin'`) manages other members' agents, but never changes
-//! their code, never reaches a harness agent, a superuser's agent or a deleted one, and gains no
-//! right to call them.
+//! their code, transfers them or reads their builds, never reaches a harness agent, a superuser's
+//! agent or a deleted one, and gains no right to call them.
 //!
 //! `common::sign_token` ignores the role, so the role is set in the database.
 //!
@@ -147,6 +147,103 @@ async fn admin_cannot_change_a_members_code() {
     assert_eq!(
         code_of(rollback).await,
         (403, "code_change_not_allowed".into())
+    );
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn admin_cannot_transfer_a_members_agent() {
+    let server = common::TestServer::start().await;
+    let admin = user(&server, "admin", false).await;
+    let owner = user(&server, "member", false).await;
+    let other = user(&server, "member", false).await;
+    let agent = agent(&server, owner, "agent").await;
+
+    for to in [admin, other] {
+        let res = member(
+            server
+                .client
+                .put(server.url(&format!("/api/agents/{agent}/owner"))),
+            admin,
+        )
+        .json(&json!({ "new_owner_id": to }))
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(
+            code_of(res).await,
+            (403, "owner_transfer_not_allowed".into())
+        );
+    }
+    let still: Uuid = sqlx::query_scalar("SELECT owner_id FROM agents WHERE id = $1")
+        .bind(agent)
+        .fetch_one(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(still, owner);
+
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn admin_cannot_read_a_members_builds() {
+    let server = common::TestServer::start().await;
+    let admin = user(&server, "admin", false).await;
+    let owner = user(&server, "member", false).await;
+    let agent = agent(&server, owner, "agent").await;
+    let build: Uuid = sqlx::query_scalar(
+        "INSERT INTO agent_builds (agent_id, version_tag, image_reference, status) \
+         VALUES ($1, '1.0.0', 'registry.local/team/agent:1', 'failed') RETURNING id",
+    )
+    .bind(agent)
+    .fetch_one(&server.db)
+    .await
+    .expect("seed build");
+
+    let get =
+        |caller: Uuid, path: String| member(server.client.get(server.url(&path)), caller).send();
+    assert_eq!(
+        get(owner, format!("/api/builds/{build}"))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        get(admin, format!("/api/builds/{build}"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+    assert_eq!(
+        get(admin, format!("/api/builds/{build}/logs"))
+            .await
+            .unwrap()
+            .status(),
+        404
+    );
+
+    let listed: Value = get(admin, format!("/api/builds/agent/{agent}"))
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed, json!({ "available": false }));
+
+    let all: Value = get(admin, "/api/builds".into())
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !all.to_string().contains(&build.to_string()),
+        "admin's build list shows a member's build: {all}"
     );
 
     server.cleanup().await;
