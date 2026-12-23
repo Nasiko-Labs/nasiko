@@ -111,6 +111,36 @@ async fn a_member_reads_only_their_own_rows_and_a_superuser_reads_everyones() {
 
 #[tokio::test]
 #[serial]
+async fn a_role_admin_reads_everyones_rows_and_the_role_comes_from_the_database() {
+    let server = common::TestServer::start().await;
+    let admin = seed_user(&server, "ins-roleadmin").await;
+    let other = seed_user(&server, "ins-roleother").await;
+    seed_calls(&server, admin, 1).await;
+    seed_calls(&server, other, 3).await;
+    let sql = json!({ "sql": "SELECT count(*) AS n FROM insights.tool_calls" });
+
+    // A token that says admin for a member does not make one.
+    let claimed = common::sign_token(&admin.to_string(), "ins-roleadmin", false, "admin");
+    let (_, body) = post(&server, "/api/insights/pg", Some(&claimed), sql.clone()).await;
+    assert_eq!(body["data"]["rows"][0]["n"], 1, "{body}");
+
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(admin)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let bearer = common::sign_token(&admin.to_string(), "ins-roleadmin", false, "member");
+    let (status, body) = post(&server, "/api/insights/pg", Some(&bearer), sql).await;
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body["data"]["rows"][0]["n"].as_i64().unwrap() >= 4,
+        "{body}"
+    );
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
 async fn a_query_mistake_is_a_400_with_the_contract_fields() {
     let server = common::TestServer::start().await;
     let me = seed_user(&server, "ins-mistake").await;
