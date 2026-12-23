@@ -8,6 +8,7 @@ pub mod skill;
 pub mod tool_calls;
 pub mod util;
 pub mod version_prompt;
+pub mod xray_doctor;
 
 use anyhow::Result;
 use clap::{Args, Subcommand};
@@ -50,12 +51,17 @@ pub enum AgentDevCommands {
         #[arg(long, default_value = "8000")]
         port: u16,
     },
-    /// Validate agent directory structure
-    #[command(after_help = "Checks: AgentCard.json, Dockerfile, src/")]
+    /// Check an agent folder with Agent X-ray, the same rules the server runs
+    #[command(
+        after_help = "Prints the report the server would show, and fails when the agent cannot run on Nasiko. Never changes a file: `nasiko upload` offers Doctor's fixes."
+    )]
     Validate {
         /// Agent directory
         #[arg(default_value = ".")]
         directory: String,
+        /// The port the agent will be deployed on
+        #[arg(long, default_value = "8000")]
+        port: u16,
     },
     /// Generate or update AgentCard.json
     #[command(after_help = "Writes: AgentCard.json")]
@@ -138,6 +144,10 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
+        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
+        /// terminal, and without this flag, X-ray only reports them and no file changes
+        #[arg(long)]
+        fix: bool,
         /// Show what would be deployed (version, image, env keys) without building, pushing,
         /// or deploying anything
         #[arg(long)]
@@ -220,6 +230,10 @@ pub enum AgentOpsCommands {
         /// meaningful with --coding-agent; HITL is on by default otherwise.
         #[arg(long, conflicts_with = "hitl")]
         no_hitl: bool,
+        /// Let Doctor fix the problems X-ray finds in this folder without asking. Without a
+        /// terminal, and without this flag, X-ray only reports them and no file changes
+        #[arg(long)]
+        fix: bool,
     },
     /// Deploy an agent from an OCI/artifact-registry reference
     ///
@@ -1507,7 +1521,9 @@ pub fn dispatch_agent_dev(cmd: AgentDevCommands) -> Result<()> {
             },
         ),
         AgentDevCommands::Run { path, port } => commands::dev::run(&path, port),
-        AgentDevCommands::Validate { directory } => commands::validate::validate(&directory),
+        AgentDevCommands::Validate { directory, port } => {
+            commands::validate::validate(&directory, port)
+        }
         AgentDevCommands::Card { description, dir } => {
             commands::card::card(&dir, description.as_deref())
         }
@@ -1543,6 +1559,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl: _,
             no_hitl,
+            fix,
             dry_run,
         } => commands::deploy::deploy_with_version_flags(
             &image,
@@ -1559,6 +1576,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             // HITL is on by default for coding agents; --no-hitl opts out.
             coding_agent && !no_hitl,
+            fix,
             dry_run,
         ),
         AgentOpsCommands::Push {
@@ -1592,6 +1610,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             coding_agent,
             hitl,
             no_hitl,
+            fix,
         } => commands::upload::upload(
             &source,
             name.as_deref(),
@@ -1612,6 +1631,7 @@ pub fn dispatch_agent_ops(cmd: AgentOpsCommands) -> Result<()> {
             } else {
                 None
             },
+            fix,
         ),
         AgentOpsCommands::Import { reference } => commands::import::from_registry(&reference),
         AgentOpsCommands::Ps { json, watch } => commands::agents::ps(json, watch),

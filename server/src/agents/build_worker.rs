@@ -630,25 +630,22 @@ async fn execute_claimed_job(state: AppState, job: BuildJob) {
 
         BuildJobPayload::StandaloneBuild {
             build_id: _,
-            agent_id: _,
+            agent_id,
             agent_name,
             github_url,
             source_key,
             version_tag,
+            requested_by,
         } => {
             execute_build(
-                state.runtime.clone(),
-                state.db.clone(),
+                &state,
                 build_id,
+                agent_id,
+                requested_by,
                 agent_name,
                 github_url,
                 source_key,
                 version_tag,
-                state.oci_storage.clone(),
-                state.http_client.clone(),
-                state.config.git_clone_allowed_hosts.clone(),
-                state.config.capability_generator_model.clone(),
-                state.llm_backend.clone(),
             )
             .await;
         }
