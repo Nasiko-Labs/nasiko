@@ -129,18 +129,22 @@ pub(crate) struct UploadStatusRow {
     updated_at: chrono::DateTime<chrono::Utc>,
     /// The last lines of a failed build's output ([`super::utils::record_failed_build_output`]).
     build_log_tail: Option<String>,
+    /// Why a failed upload failed ([`super::failure::FailureCode`]).
+    failure_code: Option<String>,
 }
 
 /// The columns of an [`UploadStatusRow`], over `upload_status us`.
 const UPLOAD_STATUS_COLUMNS: &str = "us.id, us.upload_id, us.agent_id, us.agent_name, \
      us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, \
-     us.created_at, us.updated_at, us.metadata->>'build_log_tail' AS build_log_tail";
+     us.created_at, us.updated_at, us.metadata->>'build_log_tail' AS build_log_tail, \
+     us.metadata->>'failure_code' AS failure_code";
 
 /// [`UPLOAD_STATUS_COLUMNS`] for a listing: the same shape with no build output, which can be
 /// 8 KiB an upload; a client reads one upload's status for it.
 const UPLOAD_LIST_COLUMNS: &str = "us.id, us.upload_id, us.agent_id, us.agent_name, \
      us.status::text as status, us.owner_id, us.error_message, a.url as agent_url, \
-     us.created_at, us.updated_at, NULL::text AS build_log_tail";
+     us.created_at, us.updated_at, NULL::text AS build_log_tail, \
+     us.metadata->>'failure_code' AS failure_code";
 
 #[derive(Debug, sqlx::FromRow)]
 struct BuildStatusRow {
@@ -1364,6 +1368,7 @@ pub async fn execute_upload_and_deploy(
                 &upload_id,
                 &build_logs,
                 &e,
+                declined.is_some(),
             )
             .await;
             set_upload_status(
@@ -1779,6 +1784,7 @@ pub async fn execute_clone_and_deploy(
                 &upload_id,
                 &build_logs,
                 &e,
+                declined.is_some(),
             )
             .await;
             // Free a version this attempt claimed via `reserve_version` but
@@ -2212,6 +2218,10 @@ pub(crate) struct UploadStatusItem {
     /// one-line `error_details`. Kept with the upload, so it outlives the agent a failed first
     /// upload removes (and its build rows with it).
     build_log_tail: Option<String>,
+    /// Why a failed upload failed: one stable code (`dockerfile_missing`, `dependency_install_failed`,
+    /// `deploy_declined`, …; `agents/failure.rs`), absent while it hasn't failed. Codes are only
+    /// ever added, so a client maps the ones it knows and falls back to `error_details`.
+    failure_code: Option<String>,
     validation_errors: Vec<serde_json::Value>,
     created_at: String,
     updated_at: String,
@@ -2257,6 +2267,7 @@ fn row_to_status_item(row: UploadStatusRow) -> UploadStatusItem {
         status_message: status_msg,
         error_details,
         build_log_tail: row.build_log_tail,
+        failure_code: row.failure_code,
         validation_errors: vec![],
         created_at: row.created_at.to_rfc3339(),
         updated_at: row.updated_at.to_rfc3339(),
