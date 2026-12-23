@@ -1169,6 +1169,16 @@ const MIN_QUERY_WORD_CHARS: usize = 3;
 /// tool name and 1 when it appears in the description. Ties keep definition
 /// order. An empty query returns every tool (up to `limit`).
 pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value> {
+    search_tool_defs_min(defs, query, limit, MIN_QUERY_WORD_CHARS)
+}
+
+/// [`search_tool_defs`] with words under `min_chars` letters ignored; 1 keeps every word.
+pub fn search_tool_defs_min(
+    defs: &[Value],
+    query: &str,
+    limit: usize,
+    min_chars: usize,
+) -> Vec<Value> {
     let lowered = query.to_lowercase();
     let tokens: Vec<&str> = lowered
         .split(|c: char| !c.is_alphanumeric())
@@ -1177,7 +1187,7 @@ pub fn search_tool_defs(defs: &[Value], query: &str, limit: usize) -> Vec<Value>
     let words: Vec<&str> = tokens
         .iter()
         .copied()
-        .filter(|w| w.chars().count() >= MIN_QUERY_WORD_CHARS)
+        .filter(|w| w.chars().count() >= min_chars)
         .collect();
     let mut scored: Vec<(usize, usize, &Value)> = defs
         .iter()
@@ -1280,7 +1290,16 @@ impl CpMcpReactTool {
                 .and_then(Value::as_u64)
                 .unwrap_or(8)
                 .clamp(1, 30) as usize;
-            let tools: Vec<Value> = search_tool_defs(&all_definitions(&state), query, limit)
+            let tools: Vec<Value> = search_tool_defs_min(
+                &all_definitions(&state),
+                query,
+                limit,
+                if state.cp_extra_tools.get().search_hint().is_some() {
+                    MIN_QUERY_WORD_CHARS
+                } else {
+                    1
+                },
+            )
                 .into_iter()
                 .map(|d| json!({ "name": d["name"], "description": d["description"], "input_schema": d["inputSchema"] }))
                 .collect();

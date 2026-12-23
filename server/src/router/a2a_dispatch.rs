@@ -695,7 +695,10 @@ pub(crate) async fn orchestrator_stream(
         });
     }
 
-    if agents.is_empty() && kind != TurnKind::User {
+    // With extra control-plane tools installed (insights), a user turn may answer with no agents.
+    let tools_only_ok =
+        kind == TurnKind::User && state.cp_extra_tools.get().search_hint().is_some();
+    if agents.is_empty() && !tools_only_ok {
         return Err(A2aDispatchError::NoAgents);
     }
 
@@ -826,6 +829,7 @@ pub(crate) async fn orchestrator_stream(
         // Set once the turn's flow exists, below.
         cut_reply_recoverer: None,
         clock: state.agent_clock(),
+        try_other_tools: false,
         // IP-3. Read here rather than defaulted, because `ContextConfig::default()` is
         // deliberately inert — without this the compressor is compiled in but unreachable.
         context: nasiko_react_agent::ContextConfig {

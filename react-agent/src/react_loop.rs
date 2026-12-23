@@ -723,6 +723,9 @@ pub struct OrchestratorConfig {
     /// Whether each agent call carries the current date and time as its own part, after
     /// `outbound_prefix` (`nasiko_types::agent_clock`). Off by default: the server switches it on.
     pub clock: AgentClock,
+    /// Tell the model to try its other tools before saying no agent fits. Off by default; the
+    /// server turns it on only when an edition installs extra control-plane tools.
+    pub try_other_tools: bool,
     /// Extra HTTP headers on every model call (e.g. `traceparent`, which the LLM router
     /// requires on agent calls).
     pub llm_headers: Vec<(String, String)>,
@@ -756,6 +759,7 @@ impl Default for OrchestratorConfig {
             outbound_prefix: None,
             attachment_note: None,
             clock: AgentClock::OFF,
+            try_other_tools: false,
             llm_headers: Vec::new(),
             custom_provider: None,
             native_history: false,
@@ -1028,7 +1032,11 @@ impl Orchestrator {
 
         let model = self.build_model()?;
         let (toolset, tool_defs) = self.build_tools(&agents).await;
-        let preamble = build_preamble(&self.config, &agents, !self.extra_tools.is_empty());
+        let preamble = build_preamble(
+            &self.config,
+            &agents,
+            self.config.try_other_tools && !self.extra_tools.is_empty(),
+        );
         let prior = prior_messages(&self.prior_turns);
         let prior_chars = prior_chars(&self.prior_turns);
 
@@ -1487,7 +1495,11 @@ async fn run_stream_inner(
     builder = add_extra_tools(builder, &mut tool_defs, extra_tools).await;
     let toolset = builder.build();
 
-    let preamble = build_preamble(config, &agents, !extra_tools.is_empty());
+    let preamble = build_preamble(
+        config,
+        &agents,
+        config.try_other_tools && !extra_tools.is_empty(),
+    );
 
     let mut context_compacted = false;
     // Set once any agent call in this run returns successfully. Handed to the
