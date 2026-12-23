@@ -1084,6 +1084,8 @@ pub(crate) async fn orchestrator_stream(
     let mut delegate_execution: Option<Uuid> = None;
     // Last `sub_task` part per (execution, step): saved on the reply so a reloaded chat keeps its lanes.
     let mut saved_lanes: Vec<serde_json::Value> = Vec::new();
+    // Built-in tool calls (no args/results): they own no flow step, so a reload reads them here.
+    let mut saved_tools: Vec<serde_json::Value> = Vec::new();
 
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
@@ -1171,6 +1173,9 @@ pub(crate) async fn orchestrator_stream(
                         }
                         OrchestratorEvent::ToolResult { agent, result, success, turn, duration_ms } => {
                             let status_str = if success { "completed" } else { "failed" };
+                            if let Some(t) = saved_tool_entry(&agent, success, duration_ms) {
+                                saved_tools.push(t);
+                            }
                             // Built-in tools own no flow step; keyed by turn, this would hit an agent's row.
                             if !is_builtin_tool(&agent) {
                             let _ = sqlx::query(
@@ -1464,6 +1469,7 @@ pub(crate) async fn orchestrator_stream(
                                     &flow_id_cleanup,
                                     is_refusal,
                                     &saved_lanes,
+                                    &saved_tools,
                                 )
                                 .await;
                             }
@@ -4099,6 +4105,17 @@ fn is_builtin_tool(name: &str) -> bool {
     name == DELEGATE || name.starts_with("cp_") || BUILTIN_TOOL_NAMES.contains(&name)
 }
 
+/// A built-in tool call as saved on the reply; `run_dynamic_workflow` is left out (its lanes are saved).
+fn saved_tool_entry(
+    name: &str,
+    success: bool,
+    duration_ms: impl Into<u64>,
+) -> Option<serde_json::Value> {
+    use nasiko_orchestrator::maf::delegate::TOOL_NAME as DELEGATE;
+    (is_builtin_tool(name) && name != DELEGATE)
+        .then(|| json!({"name": name, "success": success, "duration_ms": duration_ms.into()}))
+}
+
 /// The wire key naming the callee of a `tool_call`/`tool_result`: `tool` for a built-in tool,
 /// `agent` for a real agent (the UI marks a row an agent only when `agent` is set).
 fn call_subject_key(name: &str) -> &'static str {
@@ -4111,7 +4128,18 @@ fn call_subject_key(name: &str) -> &'static str {
 
 #[cfg(test)]
 mod builtin_tool_tests {
-    use super::is_builtin_tool;
+    use super::{is_builtin_tool, saved_tool_entry};
+
+    #[test]
+    fn builtin_tool_saved_entry_has_no_args_and_skips_workflow_and_agents() {
+        let e = saved_tool_entry("insights_pg_query", true, 12u64).unwrap();
+        assert_eq!(
+            e,
+            serde_json::json!({"name": "insights_pg_query", "success": true, "duration_ms": 12})
+        );
+        assert!(saved_tool_entry("run_dynamic_workflow", true, 1u64).is_none());
+        assert!(saved_tool_entry("legal-agent", true, 1u64).is_none());
+    }
 
     #[test]
     fn builtins_are_not_agents() {

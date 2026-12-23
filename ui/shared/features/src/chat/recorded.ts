@@ -165,6 +165,29 @@ export function subTasksOf(raw: unknown, fallbackExec?: string): SubTask[] | und
  * step per execution so `ParallelGroup` draws the same cards a live turn showed. Empty → [].
  */
 export function savedParallelSteps(metadata: unknown): Step[] {
+  return [...savedLaneSteps(metadata), ...savedToolSteps(metadata)]
+}
+
+/** A routed reply's saved built-in tool calls (`metadata.builtin_tools`: name, success, duration_ms). */
+export function savedToolSteps(metadata: unknown): Step[] {
+  if (!isObject(metadata) || !Array.isArray(metadata.builtin_tools)) return []
+  const steps: Step[] = []
+  metadata.builtin_tools.forEach((t: unknown, i) => {
+    if (!isObject(t) || typeof t.name !== 'string' || !t.name) return
+    steps.push({
+      key: `saved-tool-${i}`,
+      kind: 'tool',
+      name: t.name,
+      status: t.success === false ? 'error' : 'ok',
+      durationMs: num(t.duration_ms),
+      association: 'exact',
+      sections: [],
+    } as Step)
+  })
+  return steps
+}
+
+function savedLaneSteps(metadata: unknown): Step[] {
   if (!isObject(metadata) || !Array.isArray(metadata.sub_tasks)) return []
   const byExec = new Map<string, unknown[]>()
   for (const t of metadata.sub_tasks) {
