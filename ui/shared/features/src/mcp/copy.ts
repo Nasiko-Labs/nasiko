@@ -423,6 +423,8 @@ export const copy = {
   // Settings tab
   settingsTitle: 'Server settings',
   urlOwnerOnly: "Only the server's owner can change its URL.",
+  urlResetsSignIns:
+    'Changing the URL signs everyone out of this server: saved keys and sign-ins are removed, and each person connects again.',
   active: 'Active',
   activeHint: 'An inactive server offers no tools to any agent.',
   saveChanges: 'Save changes',

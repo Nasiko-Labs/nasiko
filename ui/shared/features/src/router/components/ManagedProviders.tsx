@@ -57,7 +57,9 @@ export function ManagedProviders({ onEdit }: { onEdit: (p: CustomProvider) => vo
                   <p className="truncate font-mono text-xs text-muted-foreground">{p.base_url}</p>
                 </TableCell>
                 <TableCell className="text-muted-foreground">
-                  {(p.created_by && names?.get(p.created_by)) || copy.managedOwnerUnknown}
+                  {(p.created_by && names?.get(p.created_by)) ||
+                    p.owner_name ||
+                    copy.managedOwnerUnknown}
                 </TableCell>
                 <TableCell className="text-right">
                   {p.can_manage === false ? null : (

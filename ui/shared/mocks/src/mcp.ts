@@ -320,20 +320,21 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
     return st
   }
   const me = () => ctx.me()
+  /** `ShareRights::may_act_on` (Track C): the owner, a superuser, or a workspace manager, on any connector. */
+  const mayManage = (c: MockConnector) =>
+    c.owner_id === me().id || me().is_superuser || ctx.workspaceAdmin()
+  /** `ManagedConnectorAuthorizer`: a manager also reaches (and uses) every active custom connector. */
+  const visibleTo = (c: MockConnector, user: string) =>
+    canAccess(c, user) || (ctx.workspaceAdmin() && c.provider === 'mcp_server' && c.is_active)
   const reachable = (id: string) => {
     const c = s().connectors.find((x) => x.id === id)
-    if (!c || !canAccess(c, me().id)) throw notFound(`connector '${id}' not found`)
+    if (!c || !visibleTo(c, me().id)) throw notFound(`connector '${id}' not found`)
     return c
   }
-  const ownerIsSuperuser = (c: MockConnector) =>
-    c.owner_id === me().id
-      ? me().is_superuser
-      : !!ctx.users().find((u) => u.id === c.owner_id)?.is_superuser
-  /** `ShareRights::may_act_on` (Track C): the owner, a superuser, or a workspace manager on a member's connector. */
-  const mayManage = (c: MockConnector) =>
-    c.owner_id === me().id || me().is_superuser || (ctx.workspaceAdmin() && !ownerIsSuperuser(c))
-  /** Moving a connector's URL is its owner's or a superuser's: every connected user's credentials follow it. */
-  const mayChangeUrl = (c: MockConnector) => c.owner_id === me().id || me().is_superuser
+  /** Whoever manages a connector may move its URL; a non-owner's move drops every saved sign-in. */
+  const mayChangeUrl = mayManage
+  /** `build_logs`: the owner's or a superuser's only. */
+  const mayReadLogs = (c: MockConnector) => c.owner_id === me().id || me().is_superuser
   const owned = (id: string) => {
     const c = s().connectors.find((x) => x.id === id)
     if (!c) throw notFound(`connector '${id}' not found`)
@@ -425,13 +426,14 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
         if (new URL(request.url).searchParams.get('scope') === 'managed') {
           if (!ctx.workspaceAdmin()) throw forbidden('requires a workspace admin')
           const rows = s()
-            .connectors.filter((c) => c.provider === 'mcp_server' && !c.builtin && mayManage(c))
+            .connectors.filter((c) => c.provider === 'mcp_server' && mayManage(c))
             .map((c) => {
               const owner = ctx.users().find((u) => u.id === c.owner_id)
               return {
                 ...view(c),
                 owner_name: owner?.display_name ?? owner?.username ?? null,
                 can_manage: true,
+                can_change_url: mayChangeUrl(c),
               }
             })
           return ok({ connectors: rows }, 'Connectors retrieved successfully')
@@ -440,7 +442,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
           return ok({ created_by_you: [], shared_with_you: [], total: 0 })
         const mine = me().id
         const visible = s().connectors.filter(
-          (c) => c.provider !== 'composio' && canAccess(c, mine),
+          (c) => c.provider !== 'composio' && visibleTo(c, mine),
         )
         const created = visible.filter((c) => c.owner_id === mine).map(view)
         const shared = visible.filter((c) => c.owner_id !== mine).map(view)
@@ -672,6 +674,10 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
           throw bad('URL must be a public http(s) address')
         if (typeof b.url === 'string' && b.url !== c.url && !mayChangeUrl(c))
           throw forbidden("only the connector's owner can change its URL")
+        // `forget_connector_credentials`: a non-owner's URL change drops every saved sign-in.
+        if (typeof b.url === 'string' && b.url !== c.url && c.owner_id !== me().id)
+          for (const k of [...s().connections.keys()])
+            if (k.endsWith(c.id)) s().connections.delete(k)
         for (const k of ['display_name', 'description', 'url'] as const)
           if (typeof b[k] === 'string') c[k] = b[k]
         if (typeof b.is_active === 'boolean') c.is_active = b.is_active
@@ -706,9 +712,11 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
       }),
     ),
     http.get(`${P}/connectors/:id/build-logs`, ({ params }) =>
-      run(() =>
-        ok(buildLogs(owned(String(params.id)), ctx.now()), 'build logs retrieved successfully'),
-      ),
+      run(() => {
+        const c = owned(String(params.id))
+        if (!mayReadLogs(c)) throw forbidden('this connector does not belong to you')
+        return ok(buildLogs(c, ctx.now()), 'build logs retrieved successfully')
+      }),
     ),
 
     // Connect / disconnect (`handlers/connect.rs`).
@@ -981,7 +989,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
         manageAgent(agentId)
         const st = s()
         const connectors = st.connectors
-          .filter((c) => canAccess(c, me().id))
+          .filter((c) => visibleTo(c, me().id))
           .filter((c) => !!connection(c)?.active || c.auth_type === 'none')
           .map((c) => ({
             connector_id: c.id,
@@ -1005,7 +1013,7 @@ export function mcpHandlers(ctx: McpCtx): HttpHandler[] {
         const connectors = st.connectors
           .filter((c) => st.access.get(key(agentId, c.id))?.enabled)
           .map((c) => {
-            const reachable = canAccess(c, me().id)
+            const reachable = visibleTo(c, me().id)
             const status = !reachable
               ? 'not_shared'
               : c.auth_type === 'none'

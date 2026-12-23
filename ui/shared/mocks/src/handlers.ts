@@ -2224,7 +2224,13 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         // Track C: every provider the caller manages; 403 without `manages_all_resources`.
         if (new URL(request.url).searchParams.get('scope') === 'managed') {
           if (!managesAll(sessionUser())) throw new MockHttpError(403, 'requires a workspace admin')
-          return envelope(listManagedCustom(getRouter(), mayManageCustom))
+          return envelope(
+            listManagedCustom(
+              getRouter(),
+              mayManageCustom,
+              (id) => getHarnessSeed().users.find((u) => u.id === id)?.username ?? null,
+            ),
+          )
         }
         return envelope(
           listCustom(getRouter(), providerViewer()).map((c) => ({

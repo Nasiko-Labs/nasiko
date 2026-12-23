@@ -103,6 +103,8 @@ export interface CustomProvider {
   created_by?: string
   /** May rename, sync and delete it (its creator, a superuser, or a workspace admin on a member's). Absent on an older server. */
   can_manage?: boolean
+  /** The creator's username; sent with `scope=managed` only. */
+  owner_name?: string | null
 }
 
 export interface CreateCustomProviderBody {

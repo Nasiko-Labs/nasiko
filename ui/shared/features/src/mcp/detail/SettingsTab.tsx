@@ -48,8 +48,9 @@ function SettingsForm({
   const id = useId()
   const update = useUpdateConnector(c.connector_id)
   const uploaded = c.source_kind === 'uploaded_build'
-  // A workspace admin may not move a member's server: every connected user's credentials would follow the URL.
   const urlLocked = c.can_change_url === false
+  // A URL change by anyone but the owner drops every user's saved sign-in (the server's rule).
+  const resetsSignIns = !c.is_owner && !urlLocked
   const initial: Values = {
     display_name: c.display_name ?? '',
     description: c.description ?? '',
@@ -112,11 +113,15 @@ function SettingsForm({
                 autoComplete="off"
                 placeholder={copy.fields.url.placeholder}
                 readOnly={urlLocked}
-                aria-describedby={urlLocked ? `${id}-url-locked` : undefined}
+                aria-describedby={
+                  urlLocked ? `${id}-url-locked` : resetsSignIns ? `${id}-url-reset` : undefined
+                }
                 {...form.register('url')}
               />
               {urlLocked ? (
                 <FieldDescription id={`${id}-url-locked`}>{copy.urlOwnerOnly}</FieldDescription>
+              ) : resetsSignIns ? (
+                <FieldDescription id={`${id}-url-reset`}>{copy.urlResetsSignIns}</FieldDescription>
               ) : null}
             </Field>
           )}

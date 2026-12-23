@@ -1,4 +1,4 @@
-import { cleanup, screen, waitFor, within } from '@testing-library/react'
+import { screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -269,20 +269,42 @@ describe('MCP server page (plans/feat-mcp.md §5)', () => {
   })
 })
 
-// Track C (plan §5.3): a workspace admin edits a member's server but never moves its URL.
+// Track C: a workspace admin manages any server, its URL too; a non-owner's URL change signs everyone out.
 describe('server URL on someone else’s server', () => {
-  it('is read-only for a workspace admin, and editable for a superuser', async () => {
+  it('a workspace admin may move it, and is told everyone reconnects', async () => {
+    mcpMockState().connections.set(`x:${idOf('wiki-reader')}`, {
+      credential: 'k',
+      oauthExpires: null,
+      active: true,
+    })
     configureMocks({ superuser: false, orgAdmin: true })
     renderApp(`/mcp/${idOf('wiki-reader')}?tab=settings`)
     const url = await screen.findByLabelText(copy.fields.url.label, undefined, T)
-    expect(url).toHaveAttribute('readonly')
-    expect(screen.getByText(copy.urlOwnerOnly)).toBeInTheDocument()
-    cleanup()
-    configureMocks({ superuser: null, orgAdmin: false })
-    renderApp(`/mcp/${idOf('wiki-reader')}?tab=settings`)
-    expect(await screen.findByLabelText(copy.fields.url.label, undefined, T)).not.toHaveAttribute(
-      'readonly',
-    )
+    expect(url).not.toHaveAttribute('readonly')
+    expect(screen.getByText(copy.urlResetsSignIns)).toBeInTheDocument()
+    await userEvent.clear(url)
+    await userEvent.type(url, 'https://example.org/mcp')
+    await userEvent.click(screen.getByRole('button', { name: copy.saveChanges }))
+    expect(await screen.findByText(copy.saved, {}, T)).toBeInTheDocument()
+    const id = idOf('wiki-reader')
+    expect([...mcpMockState().connections.keys()].some((k) => k.endsWith(id))).toBe(false)
+  })
+
+  it('the owner sees no sign-in warning', async () => {
+    renderApp(`/mcp/${idOf('weather-api')}?tab=settings`)
+    await screen.findByLabelText(copy.fields.url.label, undefined, T)
+    expect(screen.queryByText(copy.urlResetsSignIns)).toBeNull()
     expect(screen.queryByText(copy.urlOwnerOnly)).toBeNull()
+  })
+})
+
+describe('build logs', () => {
+  it('are not offered to a workspace admin who does not own the server', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    const wiki = mcpMockState().connectors.find((c) => c.name === 'wiki-reader')!
+    mcpMockState().connectors.find((c) => c.name === 'sql-runner')!.owner_id = wiki.owner_id
+    renderApp(`/mcp/${idOf('sql-runner')}?tab=logs`)
+    expect(await screen.findByRole('tab', { name: copy.tabsNames.settings }, T)).toBeInTheDocument()
+    expect(screen.queryByRole('tab', { name: copy.tabsNames.logs })).toBeNull()
   })
 })

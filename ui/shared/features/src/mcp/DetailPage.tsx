@@ -66,10 +66,11 @@ function NotFound() {
   )
 }
 
-function tabsFor(c: ConnectorDetail, manage: boolean): DetailTab[] {
+function tabsFor(c: ConnectorDetail, manage: boolean, superuser: boolean): DetailTab[] {
   const tabs: DetailTab[] = ['overview', 'agents']
   if (manage) tabs.push('access')
-  if (manage && c.source_kind === 'uploaded_build') tabs.push('logs')
+  // Build logs are the owner's or a superuser's, not a workspace admin's.
+  if ((c.is_owner || superuser) && c.source_kind === 'uploaded_build') tabs.push('logs')
   if (manage) tabs.push('settings')
   return tabs
 }
@@ -81,7 +82,7 @@ function Detail({ id, search }: { id: string; search: DetailSearch }) {
   const openPopup = useOAuthPopup()
   const c = q.data
   const manage = !!c && (c.can_manage ?? (c.is_owner || !!me?.is_superuser))
-  const allowed = c ? tabsFor(c, manage) : []
+  const allowed = c ? tabsFor(c, manage, !!me?.is_superuser) : []
   const current: DetailTab = allowed.includes(search.tab as DetailTab)
     ? (search.tab as DetailTab)
     : 'overview'

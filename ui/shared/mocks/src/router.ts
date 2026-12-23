@@ -654,10 +654,15 @@ export function managedCustom(
 export const listManagedCustom = (
   s: RouterState,
   mayManage: (p: MockCustomProvider) => boolean,
+  ownerName: (id: string | undefined) => string | null,
 ): CustomProvider[] =>
   s.custom
     .filter((p) => !p.deleted && mayManage(p))
-    .map(({ deleted: _d, models: _m, shared: _s, ...wire }) => ({ ...wire, can_manage: true }))
+    .map(({ deleted: _d, models: _m, shared: _s, ...wire }) => ({
+      ...wire,
+      can_manage: true,
+      owner_name: ownerName(wire.created_by),
+    }))
 
 export function createCustom(
   s: RouterState,
