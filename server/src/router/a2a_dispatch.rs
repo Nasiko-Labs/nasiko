@@ -695,10 +695,9 @@ pub(crate) async fn orchestrator_stream(
         });
     }
 
-    // With extra control-plane tools installed (insights), a user turn may answer with no agents.
-    let tools_only_ok =
-        kind == TurnKind::User && state.cp_extra_tools.get().search_hint().is_some();
-    if agents.is_empty() && !tools_only_ok {
+    // A user turn always carries the control-plane tools, so it needs no agents. A continuation
+    // gets no tools, so with no agents it has nothing to run with.
+    if agents.is_empty() && kind != TurnKind::User {
         return Err(A2aDispatchError::NoAgents);
     }
 

@@ -545,6 +545,12 @@ fn build_preamble(
         .collect::<Vec<_>>()
         .join("\n\n");
 
+    let agent_list = if agents.is_empty() && has_other_tools {
+        "  (none) Answer the user yourself, using your other tools where they help.".to_string()
+    } else {
+        agent_list
+    };
+
     // Each section carries its OWN separator rather than taking one from the
     // template, so an absent section leaves nothing behind — not even the blank
     // line a `{placeholder}` wrapped in newlines would. With no policy and no

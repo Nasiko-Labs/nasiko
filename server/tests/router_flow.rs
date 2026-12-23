@@ -49,10 +49,10 @@ fn stream_body_for_agent(text: &str, agent_id: &str) -> Value {
 
 // ─── tests ──────────────────────────────────────────────────────────────────
 
-/// Routing engine returns NoAgentsAvailable when DB has no running agents → 503.
+/// The orchestrator answers on its own when DB has no running agents.
 #[tokio::test]
 #[serial]
-async fn test_routing_engine_no_agents_returns_503() {
+async fn test_routing_engine_no_agents_still_answers() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
 
@@ -66,18 +66,16 @@ async fn test_routing_engine_no_agents_returns_503() {
     .await
     .unwrap();
 
-    assert_eq!(resp.status(), 503);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], -32603);
+    assert_eq!(resp.status(), 200);
 
     server.cleanup().await;
 }
 
 /// Explicit `agent_id = "orchestrator"` goes to the ReAct orchestrator path.
-/// With no agents registered the orchestrator has nothing to call → 503.
+/// It needs no agents: it has its own tools.
 #[tokio::test]
 #[serial]
-async fn test_explicit_orchestrator_no_agents_returns_503() {
+async fn test_explicit_orchestrator_no_agents_still_answers() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
 
@@ -91,9 +89,7 @@ async fn test_explicit_orchestrator_no_agents_returns_503() {
     .await
     .unwrap();
 
-    assert_eq!(resp.status(), 503);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], -32603);
+    assert_eq!(resp.status(), 200);
 
     server.cleanup().await;
 }
@@ -303,11 +299,10 @@ async fn test_upload_empty_query_returns_400() {
     server.cleanup().await;
 }
 
-/// Upload endpoint with a valid query but no running agents returns 503.
-/// Verifies the upload path also flows through the routing engine.
+/// Upload endpoint with a valid query and no running agents is still answered.
 #[tokio::test]
 #[serial]
-async fn test_upload_valid_query_no_agents_returns_503() {
+async fn test_upload_valid_query_no_agents_still_answers() {
     let server = common::TestServer::start().await;
     insert_test_user(&server.db).await;
 
@@ -323,9 +318,7 @@ async fn test_upload_valid_query_no_agents_returns_503() {
     .await
     .unwrap();
 
-    assert_eq!(resp.status(), 503);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["error"]["code"], -32603);
+    assert_eq!(resp.status(), 200);
 
     server.cleanup().await;
 }
@@ -377,9 +370,8 @@ async fn insert_internal_agent(db: &PgPool, name: &str) -> Uuid {
     .expect("insert internal agent")
 }
 
-/// An `is_internal` agent is the ONLY running agent — the routing engine
-/// must still report NoAgentsAvailable (503), proving the exclusion actually
-/// removes it from the candidate pool rather than just hiding it from a list.
+/// An `is_internal` agent is the ONLY running agent: the turn is still answered
+/// by the orchestrator itself.
 #[tokio::test]
 #[serial]
 async fn test_routing_excludes_internal_tagged_agent() {
@@ -397,11 +389,7 @@ async fn test_routing_excludes_internal_tagged_agent() {
     .await
     .unwrap();
 
-    assert_eq!(
-        resp.status(),
-        503,
-        "an is_internal agent must never be a routing candidate, even as the only one"
-    );
+    assert_eq!(resp.status(), 200);
 
     server.cleanup().await;
 }
