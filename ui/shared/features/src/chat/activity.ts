@@ -108,8 +108,47 @@ export function agentActivity(steps: readonly Step[], turnEnded: boolean): Agent
   })
 }
 
+/** Top-level built-in tool calls (`kind: 'tool'`). */
+const allToolSteps = (steps: readonly Step[]): Step[] =>
+  steps.filter((s) => s.kind === 'tool' && !s.via)
+
+/** One row per tool, first-call order, summarised like an agent's. The workflow row is drawn apart (its lanes). */
+export function toolActivity(steps: readonly Step[], turnEnded: boolean): AgentActivity[] {
+  const byName = new Map<string, Step[]>()
+  for (const s of allToolSteps(steps)) {
+    if (s.name === DELEGATE_PARALLEL) continue
+    const calls = byName.get(s.name)
+    if (calls) calls.push(s)
+    else byName.set(s.name, [s])
+  }
+  return [...byName].map(([name, calls]) => {
+    const open = calls.some((c) => c.status === 'running')
+    const failed = calls.filter((c) => c.status === 'error').length
+    const ok = calls.filter((c) => c.status === 'ok').length
+    const summary: AgentSummary = open
+      ? turnEnded
+        ? 'didnt_finish'
+        : 'running'
+      : failed && ok
+        ? 'mixed'
+        : failed
+          ? 'failed'
+          : 'completed'
+    return {
+      name,
+      calls,
+      summary,
+      failed,
+      totalMs: calls.reduce((n, c) => n + (c.durationMs ?? 0), 0),
+    }
+  })
+}
+
 export type StatusLine =
-  { kind: 'working' } | { kind: 'asking'; agent: string } | { kind: 'writing' }
+  | { kind: 'working' }
+  | { kind: 'asking'; agent: string }
+  | { kind: 'using'; tool: string }
+  | { kind: 'writing' }
 
 /**
  * The one live status line (§5.5): Asking while a top-level call is open (the newest one),
@@ -119,6 +158,8 @@ export type StatusLine =
 export function statusLine(state: Pick<TurnState, 'steps' | 'artifacts'>): StatusLine {
   const open = topLevelSteps(state.steps).filter((s) => s.status === 'running')
   if (open.length) return { kind: 'asking', agent: open[open.length - 1].name }
+  const tools = allToolSteps(state.steps).filter((s) => s.status === 'running')
+  if (tools.length) return { kind: 'using', tool: tools[tools.length - 1].name }
   if (state.artifacts.some((a) => a.text)) return { kind: 'writing' }
   return { kind: 'working' }
 }

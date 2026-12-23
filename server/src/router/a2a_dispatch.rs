@@ -1142,8 +1142,10 @@ pub(crate) async fn orchestrator_stream(
                             .await;
 
                             }
-                            // Record agent invocation in OTel
-                            genai_metrics.record_invocation(&agent, "");
+                            // Record agent invocation in OTel (built-in tools are not agents)
+                            if !is_builtin_tool(&agent) {
+                                genai_metrics.record_invocation(&agent, "");
+                            }
 
                             if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
                                 delegate_turn = turn;
@@ -1151,7 +1153,7 @@ pub(crate) async fn orchestrator_stream(
                             }
                             let mut payload = json!({
                                 "type": "tool_call",
-                                "agent": agent,
+                                (call_subject_key(&agent)): agent,
                                 "message": message,
                                 "turn": turn,
                             });
@@ -1187,7 +1189,7 @@ pub(crate) async fn orchestrator_stream(
 
                             let mut payload = json!({
                                 "type": "tool_result",
-                                "agent": agent,
+                                (call_subject_key(&agent)): agent,
                                 "result": result,
                                 "success": success,
                                 "turn": turn,
@@ -4077,12 +4079,34 @@ pub(crate) fn normalize_agent_event(data: &str, task_id: &str, context_id: &str)
     }
 }
 
+/// The dashboard and insights tools the orchestrator calls through `cp_call_tool`; they surface
+/// under their own names. Mirrors `ee/server/src/dashboard_cp_tools.rs` (oss cannot depend on ee).
+const BUILTIN_TOOL_NAMES: &[&str] = &[
+    "tool_spec_list",
+    "dashboard_list",
+    "dashboard_get",
+    "dashboard_save",
+    "insights_catalog",
+    "insights_pg_query",
+    "insights_lance_query",
+];
+
 /// Orchestrator tools that are built in, not agents. Fed the event name, which for
 /// `cp_call_tool` is the inner tool (`cp_deploy_agent`), so every `cp_` name is built in.
 /// Agent tools display as their hyphenated agent name, never with a `cp_` prefix.
 fn is_builtin_tool(name: &str) -> bool {
     use nasiko_orchestrator::maf::delegate::TOOL_NAME as DELEGATE;
-    name == DELEGATE || name.starts_with("cp_")
+    name == DELEGATE || name.starts_with("cp_") || BUILTIN_TOOL_NAMES.contains(&name)
+}
+
+/// The wire key naming the callee of a `tool_call`/`tool_result`: `tool` for a built-in tool,
+/// `agent` for a real agent (the UI marks a row an agent only when `agent` is set).
+fn call_subject_key(name: &str) -> &'static str {
+    if is_builtin_tool(name) {
+        "tool"
+    } else {
+        "agent"
+    }
 }
 
 #[cfg(test)]
@@ -4097,6 +4121,32 @@ mod builtin_tool_tests {
         // `cp_call_tool` surfaces under its inner tool's name.
         assert!(is_builtin_tool("cp_deploy_agent"));
         assert!(!is_builtin_tool("legal-agent"));
+    }
+
+    #[test]
+    fn dashboard_and_insights_tools_are_builtin() {
+        for n in [
+            "tool_spec_list",
+            "dashboard_list",
+            "dashboard_get",
+            "dashboard_save",
+            "insights_catalog",
+            "insights_pg_query",
+            "insights_lance_query",
+        ] {
+            assert!(is_builtin_tool(n), "{n}");
+        }
+        assert!(!is_builtin_tool("dashboard-agent"));
+        assert!(!is_builtin_tool("insights"));
+    }
+
+    #[test]
+    fn builtin_calls_are_keyed_tool_and_agents_agent() {
+        use super::call_subject_key;
+        assert_eq!(call_subject_key("insights_pg_query"), "tool");
+        assert_eq!(call_subject_key("run_dynamic_workflow"), "tool");
+        assert_eq!(call_subject_key("cp_call_tool"), "tool");
+        assert_eq!(call_subject_key("legal-agent"), "agent");
     }
 }
 
