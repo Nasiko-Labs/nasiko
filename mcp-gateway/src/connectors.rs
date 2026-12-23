@@ -753,17 +753,17 @@ pub async fn update_connector(
             "this connector does not belong to you".into(),
         ));
     }
-    if !owner
-        && !rights.may_change_url
-        && input
-            .url
-            .as_ref()
-            .is_some_and(|url| Some(url) != connector.url.as_ref())
-    {
+    let url_changed = input
+        .url
+        .as_ref()
+        .is_some_and(|url| Some(url) != connector.url.as_ref());
+    if !owner && !rights.may_change_url && url_changed {
         return Err(McpError::Forbidden(
             "only the connector's owner can change its URL".into(),
         ));
     }
+    // Saved logins follow the URL; only the owner's move keeps them.
+    let forget_credentials = !owner && url_changed;
     // An admin approved a public connector's server and card text for every
     // user. The owner may not swap them afterwards: an admin can, or the owner
     // can stop sharing it publicly first.
@@ -828,6 +828,9 @@ pub async fn update_connector(
         .headers
         .as_ref()
         .map(|h| serde_json::to_value(h).unwrap_or(Value::Null));
+    if forget_credentials {
+        repo::forget_connector_credentials(&state.db, id, &effective_auth).await?;
+    }
     let updated = repo::update_connector(
         &state.db,
         id,
@@ -1407,15 +1410,6 @@ pub async fn create_share_grant(
     } else {
         owned_shareable(state, caller, rights, connector_id).await?
     };
-    // Managing someone else's connector is not publishing it.
-    if grant_type == GrantType::Public.as_str()
-        && connector.owner_id != Some(caller)
-        && !rights.reaches_superuser_owned
-    {
-        return Err(McpError::Forbidden(
-            "only the connector's owner can make it public".into(),
-        ));
-    }
     let (grant, was_new) =
         repo::create_grant(&state.db, connector.id, grant_type, grantee_id, caller).await?;
     // When granting an agent, also create the access row so the agent

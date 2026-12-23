@@ -8,10 +8,10 @@ pub mod build;
 mod handlers;
 pub mod identity;
 pub(crate) mod list_changed;
+pub mod managed_reach;
 pub mod openapi;
 pub(crate) mod search_sync;
 mod service;
-pub mod user_policy;
 pub mod wiring;
 
 use axum::{
@@ -526,16 +526,50 @@ where
     }
 }
 
-/// A caller's connector rights: a superuser acts on anyone's connector; a workspace admin
-/// may also make their own public and edit it once it is.
-pub(crate) async fn share_rights(
+/// A caller's connector rights: a workspace manager acts on anyone's connector, its URL
+/// included (a URL changed by anyone but the owner drops every saved login to it); a
+/// workspace admin may also make connectors public and edit them once they are.
+pub async fn share_rights(
     state: &AppState,
     claims: &Claims,
 ) -> nasiko_mcp_gateway::connectors::ShareRights {
+    let manages = crate::acl::manages_all(state, claims).await;
     nasiko_mcp_gateway::connectors::ShareRights {
-        bypass_ownership: claims.is_superuser,
+        bypass_ownership: manages,
+        reaches_superuser_owned: manages,
+        may_change_url: manages,
         may_publish: crate::auth::rbac::is_workspace_admin(state, claims).await,
     }
+}
+
+/// Audits a change to a connector by someone other than its owner.
+pub async fn audit_connector_change(
+    state: &AppState,
+    claims: &Claims,
+    connector_id: uuid::Uuid,
+    owner_id: Option<uuid::Uuid>,
+    action: &'static str,
+) {
+    crate::acl::audit_change(
+        state,
+        claims,
+        crate::resource_audit::ResourceKind::McpConnector,
+        connector_id,
+        owner_id,
+        action,
+    )
+    .await;
+}
+
+/// The connector's owner, for an audit; `None` when it is gone or the read fails.
+pub async fn connector_owner(state: &AppState, connector_id: uuid::Uuid) -> Option<uuid::Uuid> {
+    sqlx::query_scalar::<_, Option<uuid::Uuid>>("SELECT owner_id FROM mcp_connectors WHERE id = $1")
+        .bind(connector_id)
+        .fetch_optional(&state.db)
+        .await
+        .ok()
+        .flatten()
+        .flatten()
 }
 
 /// Require a workspace admin for platform-wide configuration (Composio connectors).

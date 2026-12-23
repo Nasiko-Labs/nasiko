@@ -357,8 +357,8 @@ async fn load_owned_connector(
     Ok(connector)
 }
 
-/// `GET /api/mcp/connectors/{id}/build-logs` — same ownership check as
-/// `get_build_status`, then the exact same `ContainerRuntime::logs` call the
+/// `GET /api/mcp/connectors/{id}/build-logs` — the caller passes owner-or-superuser rights, then
+/// the exact same `ContainerRuntime::logs` call the
 /// existing agent logs route (`admin/routes.rs::logs`) already exposes.
 pub async fn get_build_logs(
     db: &PgPool,

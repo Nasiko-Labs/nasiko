@@ -285,7 +285,7 @@ async fn owner_cannot_change_what_an_admin_made_public() {
 
 #[tokio::test]
 #[serial]
-async fn a_workspace_admin_publishes_and_edits_only_their_own_connector() {
+async fn a_workspace_admin_publishes_any_connector_and_a_member_none() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
     let (ws_admin, ws_admin_uuid) = create_user(&server, &admin, "ws-admin").await;
@@ -337,8 +337,8 @@ async fn a_workspace_admin_publishes_and_edits_only_their_own_connector() {
         .unwrap();
     assert_eq!(
         res.status(),
-        403,
-        "an admin does not publish someone else's"
+        201,
+        "an admin manages and publishes someone else's"
     );
 
     let res = common::as_member(server.client.post(public(theirs)), &member, "ws-member")

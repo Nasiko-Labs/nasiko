@@ -285,8 +285,8 @@ fn default_tail() -> u32 {
     200
 }
 
-/// `GET /api/mcp/connectors/{id}/build-logs` — same ownership check as
-/// `build_status`, real container stdout/stderr via `ContainerRuntime::logs`.
+/// `GET /api/mcp/connectors/{id}/build-logs` — owner or superuser only (status is open to managers);
+/// real container stdout/stderr via `ContainerRuntime::logs`.
 #[utoipa::path(
     get,
     path = "/api/mcp/connectors/{id}/build-logs",
@@ -307,11 +307,12 @@ pub async fn build_logs(
     AppQuery(q): AppQuery<LogsQuery>,
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
+    // Build output can echo secrets: its owner's and a superuser's only.
     let logs = crate::mcp::build::get_build_logs(
         &state.db,
         &state.runtime,
         caller,
-        rights(&state, &claims).await,
+        nasiko_mcp_gateway::connectors::ShareRights::all(claims.is_superuser),
         id,
         q.tail,
     )

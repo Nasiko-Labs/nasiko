@@ -682,6 +682,34 @@ pub async fn set_connector_setup_status(
     Ok(())
 }
 
+/// Drops every user's saved connection to a connector and the credentials stored on it
+/// (static headers, OAuth client and endpoints), so none reaches a URL its owner did not set.
+/// Everyone reconnects; `setup_status` goes back to `pending` (`active` for `auth_type = none`).
+pub async fn forget_connector_credentials(db: &PgPool, id: Uuid, auth_type: &str) -> Result<()> {
+    let mut tx = db.begin().await?;
+    sqlx::query("DELETE FROM mcp_user_connections WHERE connector_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        r#"UPDATE mcp_connectors
+           SET headers = NULL, oauth_authorization_endpoint = NULL, oauth_token_endpoint = NULL,
+               oauth_client_id = NULL, oauth_client_secret = NULL,
+               setup_status = $2, setup_error = NULL
+           WHERE id = $1"#,
+    )
+    .bind(id)
+    .bind(if auth_type == "none" {
+        "active"
+    } else {
+        "pending"
+    })
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(())
+}
+
 pub async fn update_connector_oauth_config(
     db: &PgPool,
     id: Uuid,
