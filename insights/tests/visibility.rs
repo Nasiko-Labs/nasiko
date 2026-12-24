@@ -583,6 +583,87 @@ async fn a_workspace_admin_sees_all_and_a_member_sees_own() {
     assert_eq!(err.code, code::NOT_PERMITTED);
 }
 
+// ── usernames ───────────────────────────────────────────────────────────────
+
+/// The usernames `insights.users` gives `scope`.
+async fn names(w: &World, scope: &Scope) -> Vec<String> {
+    w.pg("SELECT username FROM insights.users ORDER BY 1", scope)
+        .await
+        .unwrap()
+        .iter()
+        .map(|r| r["username"].as_str().unwrap().to_string())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn usernames_follow_the_same_scope_as_the_rows() {
+    let w = World::untiered().await;
+    assert_eq!(
+        names(&w, &Scope::superuser()).await,
+        ["ada", "ann", "ben", "bob"]
+    );
+    assert_eq!(names(&w, &w.org_a()).await, ["ada", "ann"]);
+    assert_eq!(names(&w, &Scope::member(w.users[ANN])).await, ["ann"]);
+    assert!(names(&w, &Scope::members(Vec::new())).await.is_empty());
+
+    // Naming someone out of scope is not a way to learn whether they exist.
+    let rows = w
+        .pg(
+            "SELECT user_id FROM insights.users WHERE username = 'bob'",
+            &Scope::member(w.users[ANN]),
+        )
+        .await
+        .unwrap();
+    assert!(rows.is_empty(), "{rows:?}");
+    for column in ["email", "password_hash", "role"] {
+        let err = w
+            .pg(
+                &format!("SELECT {column} FROM insights.users"),
+                &Scope::superuser(),
+            )
+            .await
+            .expect_err(column);
+        assert_eq!(err.code, code::UNKNOWN_COLUMN, "{column}");
+    }
+}
+
+/// "Usage of every user by username": the names, and still every row, the deleted user's and the
+/// ones no user is known for included.
+#[tokio::test(flavor = "multi_thread")]
+async fn spend_by_username_names_everyone_and_loses_no_row() {
+    let w = World::tiered().await;
+    sqlx::query("UPDATE users SET deleted_at = now(), is_active = false WHERE id = $1")
+        .bind(w.users[BOB])
+        .execute(&w.db)
+        .await
+        .unwrap();
+    let sql = "SELECT u.username, sum(s.traces)::bigint AS n FROM insights.trace_spend s
+                 LEFT JOIN insights.users u ON u.user_id = s.user_id GROUP BY 1";
+    let by_user = async |scope: &Scope| -> BTreeMap<Option<String>, i64> {
+        w.pg(sql, scope)
+            .await
+            .unwrap()
+            .iter()
+            .map(|r| (r["username"].as_str().map(String::from), int(r, "n")))
+            .collect()
+    };
+    let named = |n: &str, traces: i64| (Some(n.to_string()), traces);
+    assert_eq!(
+        by_user(&Scope::superuser()).await,
+        BTreeMap::from([
+            named("ada", 3),
+            named("ann", 4),
+            named("bob", 1),
+            named("ben", 1),
+            (None, 2)
+        ])
+    );
+    assert_eq!(
+        by_user(&Scope::member(w.users[ANN])).await,
+        BTreeMap::from([named("ann", 4)])
+    );
+}
+
 // ── superuser ───────────────────────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread")]

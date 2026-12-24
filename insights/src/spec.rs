@@ -66,6 +66,8 @@ pub enum ViewKind {
     TieredRollup,
     /// Every day there is, hot rows and tiered totals together.
     AllHistory,
+    /// Names for the ids in the other views; it holds no usage.
+    Lookup,
 }
 
 /// One documented column: what an agent cannot tell from its name.
@@ -181,8 +183,9 @@ pub struct PgView {
     pub note: &'static str,
     pub kind: ViewKind,
     pub grain: &'static str,
+    /// Empty for a lookup view, which has no time to filter on.
     pub time_column: &'static str,
-    /// The Lance dataset holding these rows once tiered; `None` for an all-history view.
+    /// The Lance dataset holding these rows once tiered; `None` for an all-history or lookup view.
     pub dataset: Option<&'static str>,
     pub columns: &'static [PgColumn],
 }
@@ -891,6 +894,18 @@ pub const PG_VIEWS: &[PgView] = &[
             c("cache_creation_tokens").unit(Unit::Tokens).pg(INT),
         ],
     },
+    PgView {
+        name: "insights.users",
+        note: "The username behind each user_id, to join to any other view. A username missing here is unknown or not one your account may see.",
+        kind: ViewKind::Lookup,
+        grain: "one row per user",
+        time_column: "",
+        dataset: None,
+        columns: &[
+            c("user_id").key().pg(UUID),
+            c("username").key().pg(TEXT),
+        ],
+    },
 ];
 
 // ─── Join keys ──────────────────────────────────────────────────────────────
@@ -988,6 +1003,18 @@ WHERE ts >= now() - interval '90 days'
 GROUP BY agent_name
 ORDER BY cost_usd DESC
 LIMIT 10",
+    },
+    Example {
+        tool: PG_QUERY_TOOL,
+        question: "Usage per user by username over the last 30 days (LEFT JOIN keeps the calls no user is known for)",
+        sql: "SELECT u.username, sum(s.traces) AS traces, sum(s.input_tokens + s.output_tokens) AS tokens,
+       sum(s.cost_usd) AS cost_usd
+FROM insights.trace_spend s
+LEFT JOIN insights.users u ON u.user_id = s.user_id
+WHERE s.ts >= now() - interval '30 days'
+GROUP BY u.username
+ORDER BY cost_usd DESC
+LIMIT 100",
     },
     Example {
         tool: PG_QUERY_TOOL,
@@ -1111,7 +1138,12 @@ mod tests {
             }
         }
         for v in PG_VIEWS {
-            assert!(v.column(v.time_column).is_some(), "{} time", v.name);
+            let timeless = v.kind == ViewKind::Lookup && v.time_column.is_empty();
+            assert!(
+                timeless || v.column(v.time_column).is_some(),
+                "{} time",
+                v.name
+            );
         }
     }
 
@@ -1160,7 +1192,11 @@ mod tests {
         for v in PG_VIEWS {
             match v.dataset {
                 Some(name) => assert!(dataset(name).is_some(), "{}: {name}", v.name),
-                None => assert_eq!(v.kind, ViewKind::AllHistory, "{}", v.name),
+                None => assert!(
+                    matches!(v.kind, ViewKind::AllHistory | ViewKind::Lookup),
+                    "{}",
+                    v.name
+                ),
             }
         }
     }
@@ -1263,8 +1299,8 @@ mod tests {
 
     #[test]
     fn examples_query_real_views_and_datasets() {
-        for tool in [PG_QUERY_TOOL, LANCE_QUERY_TOOL] {
-            assert_eq!(examples_for(tool).count(), 2, "{tool}");
+        for (tool, count) in [(PG_QUERY_TOOL, 3), (LANCE_QUERY_TOOL, 2)] {
+            assert_eq!(examples_for(tool).count(), count, "{tool}");
         }
         for e in EXAMPLES {
             let rels = relations(e.sql);

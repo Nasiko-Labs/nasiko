@@ -195,6 +195,13 @@ SELECT pg_temp.scoped_view('token_savings_daily', pg_temp.scoped(
      uncalibrated_tokens, raw_cost_usd, priced_cost_usd, unpriced_tokens',
     'public.token_savings_daily', 'user_id', 'user_id IS NULL'));
 
+-- ── usernames ────────────────────────────────────────────────────────────────
+-- The views above name a user by user_id only; this one gives the username, and nothing else from
+-- `users`. A user always has an id, so there are no rows of no user.
+SELECT pg_temp.scoped_view('users', pg_temp.scoped(
+    'id AS user_id, username',
+    'public.users', 'id', 'false'));
+
 DROP FUNCTION pg_temp.scoped_view(text, text[]);
 DROP FUNCTION pg_temp.scoped(text, text, text, text);
 

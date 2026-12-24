@@ -23,6 +23,7 @@ Writing queries:
 - Every query must filter each table's time column, e.g. started_at >= TIMESTAMP '2026-06-01 00:00:00'.
 - When results cover every user (an admin's), a query also needs = or IN on user_id, agent_id or session_id, or a range of at most 31 days on each table's time column (a lower bound; with no upper bound the range runs to cold_max), or it is refused ("narrow the query: add user/agent filter or shorten the range").
 - Ids are text here (uuid in Postgres).
+- Usernames are not here: when an answer lists users, look their names up by user_id in insights.users with insights_pg_query.
 - Percentiles: approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms).
 - = and IN filters on a table's indexed columns are fast; other filters scan.
 

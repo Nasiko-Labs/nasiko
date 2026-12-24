@@ -15,6 +15,7 @@ Views (time column, then key columns with [unit]):
 - insights.flows (hot rows; not split by time; one row per flow). Multi-agent flows still in Postgres: running ones and recently finished ones. Time: created_at timestamptz. Columns: flow_id text (the flow's trace id: equal to trace_id), user_id uuid, session_id text, root_agent_id uuid (the agent the flow started at), root_agent_name text, status text (a finished flow is 'completed' or 'failed'), total_invocations integer [count], total_tokens_used bigint [tokens], total_cost_usd numeric [usd], duration_ms bigint [ms].
 - insights.flow_participants (hot rows; not split by time; one row per (flow, agent)). Agents taking part in the flows of insights.flows. Time: created_at timestamptz. Columns: flow_id text (the flow's trace id: equal to trace_id), agent_id uuid, user_id uuid (the flow's user).
 - insights.chat_messages (hot rows; not split by time; one row per message). Metadata of chat messages still in Postgres: role, time, tokens and cost. Message text is never exposed. Time: timestamp timestamptz. Columns: session_id text, user_id uuid (the session's owner), role text, input_tokens integer [tokens], output_tokens integer [tokens], model text, cost_usd numeric [usd], trace_id text (set on agent replies only, never on the user's messages; join a whole conversation on session_id).
+- insights.users (names, no usage; one row per user). The username behind each user_id, to join to any other view. A username missing here is unknown or not one your account may see. Columns: user_id uuid, username text.
 
 Join keys:
 - trace_id: insights.trace_usage.trace_id, insights.tool_calls.trace_id, insights.context_reports.trace_id, insights.context_reports_spend.trace_id, insights.chat_messages.trace_id. One request through the platform; every hop of a multi-agent call shares it. A flow's flow_id is the same value.
@@ -26,6 +27,7 @@ Choosing where to read:
 - Totals over any range: insights.trace_spend, insights.context_reports_spend each cover all history in one query. Savings: add insights.token_savings_daily (tiered rows) and insights.token_savings (the rest) over the same range.
 - Rows, percentiles and columns no total keeps: the hot views of trace_usage, tool_calls, token_savings, context_reports, user_setting_changes hold only rows not yet moved to Lance. For a range reaching back to a dataset's cold_max or earlier, query insights_lance_query and this tool over the whole range and add the results: each row is in exactly one, and older rows can still be here.
 - flows, flow_participants, chat_messages are not split by time: query both tools over the whole range and keep one row per row_key.
+- When an answer lists users, show usernames, not ids: LEFT JOIN insights.users on user_id, as in the example below.
 
 Examples:
 1. Spend per agent over the last 90 days (all history, no split needed):
@@ -36,7 +38,17 @@ GROUP BY agent_name
 ORDER BY cost_usd DESC
 LIMIT 10
 
-2. Tools that failed most in the last 7 days (hot rows):
+2. Usage per user by username over the last 30 days (LEFT JOIN keeps the calls no user is known for):
+SELECT u.username, sum(s.traces) AS traces, sum(s.input_tokens + s.output_tokens) AS tokens,
+       sum(s.cost_usd) AS cost_usd
+FROM insights.trace_spend s
+LEFT JOIN insights.users u ON u.user_id = s.user_id
+WHERE s.ts >= now() - interval '30 days'
+GROUP BY u.username
+ORDER BY cost_usd DESC
+LIMIT 100
+
+3. Tools that failed most in the last 7 days (hot rows):
 SELECT tool_name, count(*) AS calls, count(*) FILTER (WHERE status IN ('error', 'failed', 'timed_out')) AS failures
 FROM insights.tool_calls
 WHERE started_at >= now() - interval '7 days'

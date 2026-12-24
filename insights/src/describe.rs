@@ -80,6 +80,9 @@ fn pg_query_text() -> String {
                      row per row_key.",
                     names_with_split(&[Split::BySession, Split::ByFlow])
                 ),
+                "When an answer lists users, show usernames, not ids: LEFT JOIN insights.users on \
+                 user_id, as in the example below."
+                    .to_string(),
             ],
         ),
         examples_section(PG_QUERY_TOOL),
@@ -132,6 +135,10 @@ fn lance_query_text() -> String {
                     LIMITS.lance_max_days_without_id_filter
                 ),
                 "Ids are text here (uuid in Postgres).".to_string(),
+                format!(
+                    "Usernames are not here: when an answer lists users, look their names up by \
+                     user_id in insights.users with {PG_QUERY_TOOL}."
+                ),
                 "Percentiles: approx_percentile_cont(0.95) WITHIN GROUP (ORDER BY duration_ms)."
                     .to_string(),
                 "= and IN filters on a table's indexed columns are fast; other filters scan."
@@ -208,17 +215,20 @@ fn view_line(v: &PgView) -> String {
     let coverage = match (v.kind, split) {
         (ViewKind::AllHistory, _) => "all history",
         (ViewKind::TieredRollup, _) => "tiered rows only",
+        (ViewKind::Lookup, _) => "names, no usage",
         (ViewKind::Hot, Some(Split::ByTime)) => "hot rows, not yet in Lance",
         (ViewKind::Hot, _) => "hot rows; not split by time",
     };
-    let time_type = v.column(v.time_column).map_or("", |c| c.sql_type);
+    let time = v.column(v.time_column).map_or(String::new(), |c| {
+        format!(" Time: {} {}.", c.doc.name, c.sql_type)
+    });
     let keys = key_columns(
         v.time_column,
         v.columns.iter().map(|c| (&c.doc, c.sql_type.to_string())),
     );
     format!(
-        "{} ({coverage}; {}). {} Time: {} {time_type}. Columns: {keys}.",
-        v.name, v.grain, v.note, v.time_column
+        "{} ({coverage}; {}). {}{time} Columns: {keys}.",
+        v.name, v.grain, v.note
     )
 }
 
