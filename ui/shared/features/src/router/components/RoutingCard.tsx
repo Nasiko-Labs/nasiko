@@ -1,6 +1,7 @@
 /**
  * The agent detail's routing card (plan §4.5, Overview under the status block): the routing sentence, the key
- * source and "Change routing". The read is enabled only for the owner or a superuser (eng #9); a 403 or any other
+ * source and "Change routing". The read is enabled only for whoever manages the agent (`can_manage`: the owner, a
+ * superuser or a workspace admin; eng #9); a 403 or any other
  * failed read hides the card (never the 401 path, which the query client owns). Non-owners see nothing.
  */
 import { useQuery } from '@tanstack/react-query'
@@ -25,13 +26,16 @@ export function RoutingCard({
     ownerId: string
     /** The harness behind it, when it is one (`AgentView.integrationId`). */
     integrationId?: string | null
+    /** `AgentView.canManage`: the server's llm-config read admits whoever manages the agent. */
+    canManage?: boolean
   }
 }) {
   const me = useQuery(meQuery).data
   const superuser = !!me?.is_superuser
   const owner = !!me?.sub && me.sub === agent.ownerId
-  const routing = useAgentRouting(agent.id, owner || superuser)
-  if (!owner && !superuser) return null
+  const reader = agent.canManage ?? (owner || superuser)
+  const routing = useAgentRouting(agent.id, reader)
+  if (!reader) return null
   if (routing.isError) return null
   return (
     <Announcer>

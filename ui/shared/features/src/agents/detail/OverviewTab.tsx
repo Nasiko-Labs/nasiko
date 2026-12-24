@@ -136,13 +136,13 @@ function Summary({ agent, onViewDetails }: { agent: AgentView; onViewDetails: ()
 
 /**
  * Laid out as Details' facts (label, then value): the routing sentence with its config and source beneath, then whose
- * key pays. Shown only when routing is configured, and only to who may read it (`RoutingCard`'s rule: the owner or a
- * superuser).
+ * key pays. Shown only when routing is configured, and only to who may read it (`RoutingCard`'s rule: whoever manages
+ * the agent).
  */
 function RoutingFacts({ agent }: { agent: AgentView }) {
   const me = useQuery(meQuery).data
   const owner = !!me?.sub && me.sub === agent.ownerId
-  const reader = owner || !!me?.is_superuser
+  const reader = agent.canManage
   const r = useAgentRouting(agent.id, reader).data
   if (!reader || !r || (!r.llm_config && !r.pinned_model && !r.granted)) return null
   const key = keySource(r.llm_config, r.granted)

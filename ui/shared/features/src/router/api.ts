@@ -136,6 +136,20 @@ export function useCustomProviders() {
   })
 }
 
+/**
+ * `GET /api/custom-providers?scope=managed`: every provider the caller manages, for the Providers page's All providers
+ * view (workspace managers only, 403 otherwise). Configs keep the default list: no one routes through a member's provider.
+ */
+export function useManagedCustomProviders(enabled: boolean) {
+  return useQuery({
+    queryKey: [...routerKeys.custom, 'managed'],
+    queryFn: ({ signal }) =>
+      apiData<CustomProvider[]>('/api/custom-providers?scope=managed', { signal }),
+    ...list,
+    enabled,
+  })
+}
+
 /** The provider catalog, shared with TokenOps (same key and type), refetched on focus here. */
 export function useCatalog(enabled = true) {
   return useQuery({ ...providersQuery, enabled, refetchOnWindowFocus: true })

@@ -238,7 +238,7 @@ function Body({
     )
   })
   const isOwner = viewer.sub === target.ownerId
-  // A superuser on someone else's agent sees only their own configs, never the owner's (R-L7).
+  // A manager (superuser or workspace admin) on someone else's agent sees only their own configs, never the owner's (R-L7).
   const canReadConfigs = isOwner
   const idx = useMemo(() => catalogIndex(catalog), [catalog])
   const ownerConfigs = canReadConfigs ? (configs ?? []) : []
