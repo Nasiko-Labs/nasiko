@@ -25,7 +25,8 @@ import {
 import { copy } from '../copy'
 import { downloadName } from '../format'
 
-const SAFE_HREF = /^(https?:|mailto:)/i
+// The one in-app path allowed: a saved dashboard. Other relative links stay plain text.
+const SAFE_HREF = /^(https?:|mailto:|\/workspace\/weave_[\w-]+$)/i
 
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [state, onCopy] = useCopy(code)
