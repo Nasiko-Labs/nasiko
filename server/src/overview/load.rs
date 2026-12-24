@@ -644,7 +644,7 @@ async fn agents(db: &PgPool, scope: &Scope) -> Result<Vec<AgentRow>, sqlx::Error
              FROM agents a
             WHERE a.deleted_at IS NULL AND NOT a.is_internal AND {access}
             ORDER BY a.created_at"#,
-        access = agent_access_predicate("$1", "$2", "a")
+        access = agent_access_predicate("$1", "$2", "a", scope.manages)
     );
     sqlx::query_as(&sql)
         .bind(scope.listing_user())
@@ -1448,6 +1448,7 @@ mod tests {
             superuser: sees_everyone,
             sees_everyone,
             org_granted: Vec::new(),
+            manages: sees_everyone,
             visible_people: visible,
         }
     }
