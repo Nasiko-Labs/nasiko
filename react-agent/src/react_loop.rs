@@ -503,11 +503,7 @@ async fn admit_call(
 /// prefix, while the far larger stable block ahead of it still caches. Ordering
 /// them the other way would re-bury the rules behind a `{custom}` that grows
 /// with the size of the fleet.
-fn build_preamble(
-    config: &OrchestratorConfig,
-    agents: &[AgentInfo],
-    has_other_tools: bool,
-) -> String {
+fn build_preamble(config: &OrchestratorConfig, agents: &[AgentInfo]) -> String {
     let agent_list: String = agents
         .iter()
         .map(|a| {
@@ -545,12 +541,6 @@ fn build_preamble(
         .collect::<Vec<_>>()
         .join("\n\n");
 
-    let agent_list = if agents.is_empty() && has_other_tools {
-        "  (none) Answer the user yourself, using your other tools where they help.".to_string()
-    } else {
-        agent_list
-    };
-
     // Each section carries its OWN separator rather than taking one from the
     // template, so an absent section leaves nothing behind — not even the blank
     // line a `{placeholder}` wrapped in newlines would. With no policy and no
@@ -566,18 +556,6 @@ fn build_preamble(
         Some(text) if !text.trim().is_empty() => format!("\n\n{text}"),
         _ => String::new(),
     };
-
-    let no_agent_fits = if has_other_tools {
-        "use your other tools; only when none of them fits either, tell the user directly"
-    } else {
-        "tell the user directly"
-    };
-
-    let current_time = config
-        .clock
-        .note()
-        .map(|note| format!("\n\n{note}"))
-        .unwrap_or_default();
 
     let policy = config.policy.as_ref();
     let delegation_policy = match policy.map(|p| p.preamble_policy()) {
@@ -611,8 +589,8 @@ fn build_preamble(
 - Pass the user's own wording through when the request is itself the thing to relay — an exact
   phrase, a quoted string, a command, an identifier, a fixed test input. Paraphrasing it loses
   information the agent matches on, and the agent then answers a question the user never asked.
-- If no agent fits, {no_agent_fits}.
-- When calling an agent tool, call it directly — do not first restate its message as your own chat reply. If that agent pauses to ask the user something, your own words would otherwise repeat the same question twice.{custom}{current_time}{policy_footer}"#
+- If no agent fits, tell the user directly.
+- When calling an agent tool, call it directly — do not first restate its message as your own chat reply. If that agent pauses to ask the user something, your own words would otherwise repeat the same question twice.{custom}{policy_footer}"#
     )
 }
 
@@ -729,9 +707,6 @@ pub struct OrchestratorConfig {
     /// Whether each agent call carries the current date and time as its own part, after
     /// `outbound_prefix` (`nasiko_types::agent_clock`). Off by default: the server switches it on.
     pub clock: AgentClock,
-    /// Tell the model to try its other tools before saying no agent fits. Off by default; the
-    /// server turns it on only when an edition installs extra control-plane tools.
-    pub try_other_tools: bool,
     /// Extra HTTP headers on every model call (e.g. `traceparent`, which the LLM router
     /// requires on agent calls).
     pub llm_headers: Vec<(String, String)>,
@@ -765,7 +740,6 @@ impl Default for OrchestratorConfig {
             outbound_prefix: None,
             attachment_note: None,
             clock: AgentClock::OFF,
-            try_other_tools: false,
             llm_headers: Vec::new(),
             custom_provider: None,
             native_history: false,
@@ -1038,11 +1012,7 @@ impl Orchestrator {
 
         let model = self.build_model()?;
         let (toolset, tool_defs) = self.build_tools(&agents).await;
-        let preamble = build_preamble(
-            &self.config,
-            &agents,
-            self.config.try_other_tools && !self.extra_tools.is_empty(),
-        );
+        let preamble = build_preamble(&self.config, &agents);
         let prior = prior_messages(&self.prior_turns);
         let prior_chars = prior_chars(&self.prior_turns);
 
@@ -1501,11 +1471,7 @@ async fn run_stream_inner(
     builder = add_extra_tools(builder, &mut tool_defs, extra_tools).await;
     let toolset = builder.build();
 
-    let preamble = build_preamble(
-        config,
-        &agents,
-        config.try_other_tools && !extra_tools.is_empty(),
-    );
+    let preamble = build_preamble(config, &agents);
 
     let mut context_compacted = false;
     // Set once any agent call in this run returns successfully. Handed to the
@@ -2687,7 +2653,7 @@ mod awaiting_human_tests {
 
         // The free function, not a method: `run()` and `run_stream_inner()` used to carry
         // byte-identical copies of this prompt, and this is the single builder both now call.
-        let preamble = build_preamble(&config, &agents, false);
+        let preamble = build_preamble(&config, &agents);
 
         let agents_pos = preamble
             .find("## Available Agents")
@@ -2793,7 +2759,7 @@ mod policy_seam_tests {
     /// unconfigured deployment is byte-identical to one built before it.
     #[test]
     fn no_policy_leaves_the_preamble_untouched() {
-        let preamble = build_preamble(&OrchestratorConfig::default(), &[], false);
+        let preamble = build_preamble(&OrchestratorConfig::default(), &[]);
 
         // Byte-exact, NOT trimmed. An earlier version of this test trimmed, and
         // so could not see that the two empty placeholders were each leaving a
@@ -2830,7 +2796,7 @@ mod policy_seam_tests {
             policy: Some(Arc::new(StubPolicy)),
             ..Default::default()
         };
-        let preamble = build_preamble(&config, &[], false);
+        let preamble = build_preamble(&config, &[]);
 
         let rules_at = preamble.find("## Rules").expect("built-in rules");
         let custom_at = preamble
@@ -2853,43 +2819,6 @@ mod policy_seam_tests {
     }
 
     #[test]
-    fn with_other_tools_the_model_tries_them_before_saying_nothing_fits() {
-        let without = build_preamble(&OrchestratorConfig::default(), &[], false);
-        assert!(without.contains("\n- If no agent fits, tell the user directly.\n"));
-        let with = build_preamble(&OrchestratorConfig::default(), &[], true);
-        assert!(
-            !with.contains("- If no agent fits, tell the user directly."),
-            "{with}"
-        );
-        assert!(
-            with.contains("\n- If no agent fits, use your other tools; only when none of them fits either, tell the user directly.\n"),
-            "{with}"
-        );
-    }
-
-    #[test]
-    fn the_current_time_follows_caller_context_and_precedes_the_footer() {
-        let config = OrchestratorConfig {
-            preamble: Some("## Known facts about specific agents".into()),
-            policy: Some(Arc::new(StubPolicy)),
-            clock: AgentClock::ON,
-            ..Default::default()
-        };
-        let preamble = build_preamble(&config, &[], false);
-
-        let custom_at = preamble
-            .find("## Known facts about specific agents")
-            .expect("caller preamble");
-        let time_at = preamble
-            .find(nasiko_types::agent_clock::NOTE_LEAD)
-            .expect("the orchestrator is told the current time");
-        let footer_at = preamble.find("## Stub Footer").expect("policy footer");
-        assert!(custom_at < time_at, "{preamble}");
-        assert!(time_at < footer_at, "{preamble}");
-        assert!(preamble.ends_with("## Stub Footer"), "{preamble:?}");
-    }
-
-    #[test]
     fn no_policy_returns_the_model_answer_verbatim() {
         let out = finalize_answer(
             "Paris is the capital of France.",
@@ -2906,7 +2835,7 @@ mod policy_seam_tests {
     /// the last thing the model reads to survive at all.
     #[test]
     fn a_policy_lands_in_both_prompt_positions_in_order() {
-        let preamble = build_preamble(&with_policy(), &[], false);
+        let preamble = build_preamble(&with_policy(), &[]);
 
         let policy_at = preamble.find("## Stub Policy").expect("policy section");
         let protocol_at = preamble.find("## Protocol").expect("protocol section");

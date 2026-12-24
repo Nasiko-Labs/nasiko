@@ -8,10 +8,7 @@ use uuid::Uuid;
 use nasiko_mcp_gateway::McpError;
 
 use super::super::openapi::McpEnvelope;
-use super::super::{
-    ApiError, ApiResponse, AppPath, AppQuery, audit_connector_change, connector_owner, parse_user,
-    service, share_rights,
-};
+use super::super::{ApiError, ApiResponse, AppPath, AppQuery, parse_user, service};
 use crate::auth::Claims;
 use crate::state::AppState;
 
@@ -53,14 +50,8 @@ pub async fn list(
     let caller = parse_user(&claims)?;
     let shows_emails = state.auth.can_manage_users(&claims.clone().into()).await;
     Ok(ApiResponse::ok(
-        service::connectors::list_shares(
-            &state,
-            caller,
-            share_rights(&state, &claims).await,
-            shows_emails,
-            id,
-        )
-        .await?,
+        service::connectors::list_shares(&state, caller, claims.is_superuser, shows_emails, id)
+            .await?,
         "Connector grants retrieved successfully",
     ))
 }
@@ -86,12 +77,11 @@ pub async fn grant_public(
     let view = service::connectors::share(
         &state,
         caller,
-        share_rights(&state, &claims).await,
+        super::super::share_rights(&state, &claims).await,
         id,
         service::connectors::ShareTarget::Public,
     )
     .await?;
-    audit(&state, &claims, id, "mcp_connector.share.public").await;
     Ok(grant_response(
         view,
         "Connector made public",
@@ -119,12 +109,11 @@ pub async fn revoke_public(
     service::connectors::revoke(
         &state,
         caller,
-        share_rights(&state, &claims).await,
+        claims.is_superuser,
         id,
         service::connectors::ShareTarget::Public,
     )
     .await?;
-    audit(&state, &claims, id, "mcp_connector.unshare.public").await;
     Ok(ApiResponse::ok(
         serde_json::Value::Null,
         "Public access revoked",
@@ -155,12 +144,11 @@ pub async fn grant_user(
     let view = service::connectors::share(
         &state,
         caller,
-        share_rights(&state, &claims).await,
+        service::connectors::ShareRights::all(claims.is_superuser),
         id,
         service::connectors::ShareTarget::User(user_id),
     )
     .await?;
-    audit(&state, &claims, id, "mcp_connector.share.user").await;
     Ok(grant_response(
         view,
         "Connector shared with user",
@@ -191,12 +179,11 @@ pub async fn revoke_user(
     service::connectors::revoke(
         &state,
         caller,
-        share_rights(&state, &claims).await,
+        claims.is_superuser,
         id,
         service::connectors::ShareTarget::User(user_id),
     )
     .await?;
-    audit(&state, &claims, id, "mcp_connector.unshare.user").await;
     Ok(ApiResponse::ok(
         serde_json::Value::Null,
         "User access revoked",
@@ -229,9 +216,8 @@ pub async fn grant_agent(
             "agent '{agent_id}' not found"
         ))));
     }
-    let rights = share_rights(&state, &claims).await;
-    let view = service::connectors::grant_agent(&state, caller, rights, id, agent_id).await?;
-    audit(&state, &claims, id, "mcp_connector.share.agent").await;
+    let view =
+        service::connectors::grant_agent(&state, caller, claims.is_superuser, id, agent_id).await?;
     Ok(grant_response(
         view,
         "Connector granted to agent",
@@ -259,9 +245,7 @@ pub async fn revoke_agent(
     AppPath((id, agent_id)): AppPath<(Uuid, Uuid)>,
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
-    let rights = share_rights(&state, &claims).await;
-    service::connectors::revoke_agent(&state, caller, rights, id, agent_id).await?;
-    audit(&state, &claims, id, "mcp_connector.unshare.agent").await;
+    service::connectors::revoke_agent(&state, caller, claims.is_superuser, id, agent_id).await?;
     Ok(ApiResponse::ok(
         serde_json::Value::Null,
         "Agent access revoked",
@@ -342,20 +326,9 @@ pub async fn consumers(
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
     Ok(ApiResponse::ok(
-        service::connectors::list_consumers(
-            &state,
-            caller,
-            share_rights(&state, &claims).await,
-            id,
-        )
-        .await?,
+        service::connectors::list_consumers(&state, caller, claims.is_superuser, id).await?,
         "Connector consumers retrieved successfully",
     ))
-}
-
-async fn audit(state: &AppState, claims: &Claims, id: Uuid, action: &'static str) {
-    let owner = connector_owner(state, id).await;
-    audit_connector_change(state, claims, id, owner, action).await;
 }
 
 async fn agent_exists(state: &AppState, agent_id: Uuid) -> nasiko_mcp_gateway::Result<bool> {

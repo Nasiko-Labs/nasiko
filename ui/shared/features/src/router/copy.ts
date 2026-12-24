@@ -132,6 +132,7 @@ export const copy = {
   defaultBadge: 'Default',
   yourKey: (name: string) => `Your key · ${name}`,
   platformKey: 'Platform key',
+  providedKey: 'Provided by your organization',
 
   // Routing sentence (plan §4.7)
   overridden: (model: string) => `Overridden to ${model} (agent) · tiers and fallbacks off`,
@@ -141,6 +142,8 @@ export const copy = {
   single: (provider: string, model: string, fallbacks: string) =>
     `${provider} · ${model} · ${fallbacks}`,
   noConfig: 'Not set up: the model the agent asks for, platform key',
+  provided: (provider: string, model: string) =>
+    `Provided by your organization: ${provider} · ${model}`,
   fallsBack: (n: number) =>
     n === 0 ? 'no fallbacks' : n === 1 ? 'falls back to 1 model' : `falls back to ${n} models`,
 
@@ -227,15 +230,6 @@ export const copy = {
   noProvidersText:
     'Add Together AI, Fireworks, Novita, Mistral, Azure OpenAI, AWS Bedrock or your own endpoint to use its models in a config. Calls to it spend the key you save with it.',
   noProvidersAdd: 'Add your first provider',
-  managedTitle: 'All providers',
-  managedNote:
-    'Every provider your members added, to rename, sync or delete. You can manage them, not route your configs through them.',
-  managedEmpty: 'No member has added a provider yet.',
-  managedColProvider: 'Provider',
-  managedColOwner: 'Added by',
-  managedColActions: 'Actions',
-  managedOwnerUnknown: 'Unknown',
-  managedEdit: (name: string) => `Edit ${name}`,
   groups: {
     yours: 'Yours',
     yoursNote: 'Only you can use these. Every call spends the key you saved.',
@@ -480,7 +474,6 @@ export const copy = {
   cpBaseUrlBad: 'Use an http:// or https:// URL.',
   cpKey: 'API key',
   cpKeyKeep: 'Leave empty to keep the saved key.',
-  cpKeyAgain: 'Changing the URL needs the key again.',
   cpKeyNewHost: 'New host: enter the key again. The saved key isn’t sent to a different host.',
   cpDefaultModel: 'Default model',
   cpDefaultModelPlaceholder: 'e.g. llama-3.1-70b-instruct',

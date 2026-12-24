@@ -63,7 +63,6 @@ pub mod prompt_context;
 pub mod rate_limit;
 pub mod refusal;
 pub mod registry_a2a;
-pub mod resource_audit;
 pub mod router;
 pub mod runtime;
 pub mod sandbox_wiring;
@@ -202,7 +201,7 @@ where
     // `agents::router()` so a caller composing its own app can replace it
     // wholesale with a grants router at the same `/api/agents/{id}/…` paths;
     // mounting both would panic on route conflicts at startup. Handlers gate
-    // themselves on manage reach (`acl::can_manage_agent`), so the mount
+    // themselves on owner-or-superuser (`acl::can_manage_agent`), so the mount
     // needs only `require_auth`.
     let grant_routes = Router::new()
         .nest("/agents", agents::grants::router())
@@ -266,6 +265,7 @@ where
                         nasiko_llm_router::LlmRouterCtx {
                             ledger: state.usage_tracker.ledger(),
                             payer: state.shared_call_payer.clone(),
+                            key_grants: state.key_grants.clone(),
                             ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
                         },
                     ),
@@ -603,6 +603,7 @@ where
     let llm_ctx = nasiko_llm_router::LlmRouterCtx {
         ledger: state.usage_tracker.ledger(),
         payer: state.shared_call_payer.clone(),
+        key_grants: state.key_grants.clone(),
         // A discovered A2A agent's calls become turns of its chat session, so it shows in Sessions.
         turn_recorder: std::sync::Arc::new(chat::discovered_turns::DiscoveredAgentSessions::new(
             state.db.clone(),
@@ -949,8 +950,6 @@ struct MeResponse {
     claims: Claims,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
-    /// The caller manages every user's agents, MCP servers and providers (`acl::manages_all`).
-    manages_all_resources: bool,
 }
 
 async fn me(
@@ -974,10 +973,5 @@ async fn me(
             Err(e) => tracing::warn!(%e, "me: role lookup failed"),
         }
     }
-    let manages_all_resources = crate::acl::manages_all(&state, &claims).await;
-    Json(MeResponse {
-        claims,
-        role,
-        manages_all_resources,
-    })
+    Json(MeResponse { claims, role })
 }

@@ -89,7 +89,6 @@ import {
   listSecrets,
   deleteSecret,
   managedCustom,
-  listManagedCustom,
   myChoice,
   patchRouting,
   touchSecret,
@@ -476,10 +475,7 @@ const orgAdmin = () =>
 /** An edition's mocks may keep their own session (`configureMocks({ session })`); null: the viewer. */
 let editionSession: (() => SessionUser) | null = null
 function sessionUser(): SessionUser {
-  return editionSession ? editionSession() : actor()
-}
-/** The viewer (the persona) with /api/me's flags for the seed admin: whom the agent routes judge, in every edition. */
-function actor(): SessionUser {
+  if (editionSession) return editionSession()
   const v = viewer()
   // The seed admin's flag follows `?superuser=0` / configureMocks({ superuser }) (v1c DX2).
   const su = v.id === ADMIN_ID ? superuser() : v.is_superuser
@@ -492,8 +488,6 @@ function actor(): SessionUser {
 }
 /** `AuthService::can_manage_users`: superuser or an admin role. */
 const managesUsers = (u: SessionUser) => u.is_superuser || u.role === 'admin'
-/** `AuthService::manages_all_resources` (Track C): the same rule off a shared plane, and OSS has no shared plane. */
-const managesAll = managesUsers
 
 /** The signed-in user as `custom_providers::usable_by` sees them. */
 function providerViewer(): ProviderViewer {
@@ -1170,7 +1164,6 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         username: v.username,
         is_superuser: v.is_superuser,
         ...(v.role ? { role: v.role } : {}),
-        manages_all_resources: managesAll(v),
       })
     }),
     http.post('/api/auth/login', async ({ request }) => {
@@ -1259,7 +1252,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       const a = findAgent(String(prm.id))
       // get_one: a bare 404 with an empty body for unknown and deleted agents.
       if (!a) return new HttpResponse(null, { status: 404 })
-      const body = detailBody(a, canManage(a), canChangeCode(a), canInvoke(a))
+      const body = detailBody(a, canManage(a))
       // Partial-live mode: the seed admin's agents are the live user's (as in the `owner=` list above).
       return envelope(
         personaLocked && liveOwner && a.owner_id === ADMIN_ID
@@ -1278,18 +1271,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         compress_enabled?: boolean
         minimal_code_enabled?: boolean
         parking_policy?: string
-        image?: string
-        version?: string
-        activate_version?: boolean
-        url?: string
       }
-      // Track C: these fields change what the agent runs, so they are its owner's or a superuser's.
-      const code =
-        body.image !== undefined ||
-        body.version !== undefined ||
-        body.activate_version === true ||
-        body.url !== undefined
-      if (code && !canChangeCode(a)) return codeChangeRefused()
       if (
         body.parking_policy !== undefined &&
         body.parking_policy !== 'auto' &&
@@ -1340,7 +1322,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       })
     }),
     http.post('/api/agents/:id/rollback', async ({ params: prm, request }) => {
-      const a = managed(String(prm.id), true)
+      const a = managed(String(prm.id))
       if (a instanceof Response) return a
       const body = (await request.json().catch(() => ({}))) as { target_version?: string }
       const target = a.versions.find((v) => v.version === body.target_version)
@@ -2219,32 +2201,20 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     // custom_providers.rs: register and test for anyone (a non-superuser's URL must be public); the list (never
     // the key) holds the caller's own, and for a superuser other superusers' (`usable_by`); edit, delete and sync
     // for its creator or a superuser (`managed`: 403).
-    http.get('/api/custom-providers', ({ request }) =>
-      routed(() => {
-        // Track C: every provider the caller manages; 403 without `manages_all_resources`.
-        if (new URL(request.url).searchParams.get('scope') === 'managed') {
-          if (!managesAll(sessionUser())) throw new MockHttpError(403, 'requires a workspace admin')
-          return envelope(
-            listManagedCustom(
-              getRouter(),
-              mayManageCustom,
-              (id) => getHarnessSeed().users.find((u) => u.id === id)?.username ?? null,
-            ),
-          )
-        }
-        return envelope(
-          listCustom(getRouter(), providerViewer()).map((c) => ({
-            ...c,
-            can_manage: mayManageCustom(c),
-            ...(hasVariant('router-price-gate')
+    http.get('/api/custom-providers', () =>
+      routed(() =>
+        envelope(
+          listCustom(getRouter(), providerViewer()).map((c) =>
+            hasVariant('router-price-gate')
               ? {
+                  ...c,
                   last_pricing_sync_status: 'failed',
                   last_pricing_sync_error: 'price book unreachable',
                 }
-              : {}),
-          })),
-        )
-      }),
+              : c,
+          ),
+        ),
+      ),
     ),
     http.post('/api/custom-providers', async ({ request }) => {
       const body = (await request.json().catch(() => ({}))) as { base_url?: string }
@@ -2285,23 +2255,9 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       })
     }),
     http.patch('/api/custom-providers/:id', async ({ params: prm, request }) => {
-      const body = (await request.json().catch(() => ({}))) as {
-        base_url?: string
-        api_key?: string
-      }
+      const body = (await request.json().catch(() => ({}))) as { base_url?: string }
       return routed(() => {
-        const p = manageCustom(String(prm.id))
-        // Track C: anyone but its creator, superusers included, sends the key with a new base URL.
-        if (
-          body.base_url !== undefined &&
-          body.base_url !== p.base_url &&
-          p.created_by !== sessionUser().id &&
-          !body.api_key
-        )
-          throw new MockHttpError(400, 'changing base_url needs api_key', {
-            error: 'changing base_url needs api_key',
-            code: 'api_key_required',
-          })
+        manageCustom(String(prm.id))
         publicEndpoint(body.base_url)
         return envelope(updateCustom(getRouter(), String(prm.id), body as never))
       })
@@ -2402,47 +2358,18 @@ function findAgent(ref: string): MockAgent | undefined {
   return getAgents().agents.find((a) => !a.deleted && (a.id === ref || a.name === ref))
 }
 
-/** Whether a user is a superuser as /api/me would say it: the seed admin's flag follows `?superuser=0`. */
-function isSuperuserId(id: string): boolean {
-  if (id === ADMIN_ID) return superuser()
-  return !!getHarnessSeed().users.find((u) => u.id === id)?.is_superuser
-}
-
-/**
- * acl.rs can_manage_agent (Track C): the owner, a superuser, or a workspace manager on an agent that is neither a
- * harness agent nor a superuser's. The signed-in user is the seed admin (superuser) by default.
- */
+/** acl.rs can_manage_agent: owner or superuser. The mock viewer is the seed admin (superuser) by default. */
 function canManage(a: MockAgent): boolean {
-  const me = actor()
-  if (me.is_superuser || a.owner_id === me.id) return true
-  return managesAll(me) && a.harness === null && !isSuperuserId(a.owner_id)
-}
-
-/** acl.rs can_change_agent_code: a new version, an activation, a roll back or a URL is the owner's or a superuser's. */
-function canChangeCode(a: MockAgent): boolean {
-  const me = actor()
+  const me = viewer()
   return me.is_superuser || a.owner_id === me.id
 }
 
-/** `can_access_agent` for the signed-in user: managing an agent is not calling it. */
-function canInvoke(a: MockAgent): boolean {
-  const me = actor()
-  return me.is_superuser || a.owner_id === me.id || a.is_public || a.userGrants.includes(me.id)
-}
-
-const codeChangeRefused = () =>
-  HttpResponse.json(
-    { error: "only the agent's owner can change its code", code: 'code_change_not_allowed' },
-    { status: 403 },
-  )
-
-/** The agent, or the response a manage-only route sends instead; `code`: a route that changes its code. */
-function managed(ref: string, code = false): MockAgent | Response {
+/** The agent, or the response a manage-only route sends instead. */
+function managed(ref: string): MockAgent | Response {
   if (!loggedIn) return unauthorized()
   const a = findAgent(ref)
   if (!a) return new HttpResponse(null, { status: 404 })
   if (!canManage(a)) return new HttpResponse(null, { status: 403 })
-  if (code && !canChangeCode(a)) return codeChangeRefused()
   return a
 }
 
@@ -2471,15 +2398,9 @@ function routed(fn: () => Response, superuserOnly = false): Response {
   }
 }
 
-/** custom_providers.rs `managed` (Track C): the creator, a superuser, or a manager on a provider no superuser made. */
-function mayManageCustom(p: { created_by?: string }): boolean {
-  const me = sessionUser()
-  if (me.is_superuser || p.created_by === me.id) return true
-  return managesAll(me) && !!p.created_by && !isSuperuserId(p.created_by)
-}
-
 function manageCustom(id: string) {
-  return managedCustom(getRouter(), id, mayManageCustom)
+  const me = sessionUser()
+  managedCustom(getRouter(), id, me.id, me.is_superuser)
 }
 
 /** custom_providers.rs `check_endpoint`: a non-superuser's base URL must be public. The server resolves the host;
@@ -2499,12 +2420,11 @@ function publicEndpoint(url: string | undefined) {
     )
 }
 
-/** agents/llm_config.rs `agent_owner_or_reject`: 404 unknown, 403 "not the agent owner" unless owner or a manager (Track C). */
+/** agents/llm_config.rs `agent_owner_or_reject`: 404 unknown, 403 "not the agent owner" unless owner or superuser. */
 function routingAgent(ref: string): MockAgent {
   const a = getAgents().agents.find((x) => !x.deleted && x.id === ref)
   if (!a) throw new MockHttpError(404, 'agent not found')
-  if (a.owner_id !== ADMIN_ID && !superuser() && !canManage(a))
-    throw new MockHttpError(403, 'not the agent owner')
+  if (a.owner_id !== ADMIN_ID && !superuser()) throw new MockHttpError(403, 'not the agent owner')
   return a
 }
 

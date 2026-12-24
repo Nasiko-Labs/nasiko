@@ -695,9 +695,7 @@ pub(crate) async fn orchestrator_stream(
         });
     }
 
-    // A user turn always carries the control-plane tools, so it needs no agents. A continuation
-    // gets no tools, so with no agents it has nothing to run with.
-    if agents.is_empty() && kind != TurnKind::User {
+    if agents.is_empty() {
         return Err(A2aDispatchError::NoAgents);
     }
 
@@ -828,7 +826,6 @@ pub(crate) async fn orchestrator_stream(
         // Set once the turn's flow exists, below.
         cut_reply_recoverer: None,
         clock: state.agent_clock(),
-        try_other_tools: false,
         // IP-3. Read here rather than defaulted, because `ContextConfig::default()` is
         // deliberately inert — without this the compressor is compiled in but unreachable.
         context: nasiko_react_agent::ContextConfig {
@@ -1084,8 +1081,6 @@ pub(crate) async fn orchestrator_stream(
     let mut delegate_execution: Option<Uuid> = None;
     // Last `sub_task` part per (execution, step): saved on the reply so a reloaded chat keeps its lanes.
     let mut saved_lanes: Vec<serde_json::Value> = Vec::new();
-    // Built-in tool calls (no args/results): they own no flow step, so a reload reads them here.
-    let mut saved_tools: Vec<serde_json::Value> = Vec::new();
 
     let stream = async_stream::stream! {
         yield Ok::<_, Infallible>(to_sse(a2a::status_event(a2a::working(&task_id, &context_id))));
@@ -1144,10 +1139,8 @@ pub(crate) async fn orchestrator_stream(
                             .await;
 
                             }
-                            // Record agent invocation in OTel (built-in tools are not agents)
-                            if !is_builtin_tool(&agent) {
-                                genai_metrics.record_invocation(&agent, "");
-                            }
+                            // Record agent invocation in OTel
+                            genai_metrics.record_invocation(&agent, "");
 
                             if agent == nasiko_orchestrator::maf::delegate::TOOL_NAME {
                                 delegate_turn = turn;
@@ -1155,7 +1148,7 @@ pub(crate) async fn orchestrator_stream(
                             }
                             let mut payload = json!({
                                 "type": "tool_call",
-                                (call_subject_key(&agent)): agent,
+                                "agent": agent,
                                 "message": message,
                                 "turn": turn,
                             });
@@ -1173,9 +1166,6 @@ pub(crate) async fn orchestrator_stream(
                         }
                         OrchestratorEvent::ToolResult { agent, result, success, turn, duration_ms } => {
                             let status_str = if success { "completed" } else { "failed" };
-                            if let Some(t) = saved_tool_entry(&agent, success, duration_ms) {
-                                saved_tools.push(t);
-                            }
                             // Built-in tools own no flow step; keyed by turn, this would hit an agent's row.
                             if !is_builtin_tool(&agent) {
                             let _ = sqlx::query(
@@ -1194,7 +1184,7 @@ pub(crate) async fn orchestrator_stream(
 
                             let mut payload = json!({
                                 "type": "tool_result",
-                                (call_subject_key(&agent)): agent,
+                                "agent": agent,
                                 "result": result,
                                 "success": success,
                                 "turn": turn,
@@ -1469,7 +1459,6 @@ pub(crate) async fn orchestrator_stream(
                                     &flow_id_cleanup,
                                     is_refusal,
                                     &saved_lanes,
-                                    &saved_tools,
                                 )
                                 .await;
                             }
@@ -4085,61 +4074,17 @@ pub(crate) fn normalize_agent_event(data: &str, task_id: &str, context_id: &str)
     }
 }
 
-/// The dashboard and insights tools the orchestrator calls through `cp_call_tool`; they surface
-/// under their own names. Mirrors the names the server build registers; this crate cannot import them.
-const BUILTIN_TOOL_NAMES: &[&str] = &[
-    "tool_spec_list",
-    "dashboard_list",
-    "dashboard_get",
-    "dashboard_save",
-    "insights_catalog",
-    "insights_pg_query",
-    "insights_lance_query",
-];
-
 /// Orchestrator tools that are built in, not agents. Fed the event name, which for
 /// `cp_call_tool` is the inner tool (`cp_deploy_agent`), so every `cp_` name is built in.
 /// Agent tools display as their hyphenated agent name, never with a `cp_` prefix.
 fn is_builtin_tool(name: &str) -> bool {
     use nasiko_orchestrator::maf::delegate::TOOL_NAME as DELEGATE;
-    name == DELEGATE || name.starts_with("cp_") || BUILTIN_TOOL_NAMES.contains(&name)
-}
-
-/// A built-in tool call as saved on the reply; `run_dynamic_workflow` is left out (its lanes are saved).
-fn saved_tool_entry(
-    name: &str,
-    success: bool,
-    duration_ms: impl Into<u64>,
-) -> Option<serde_json::Value> {
-    use nasiko_orchestrator::maf::delegate::TOOL_NAME as DELEGATE;
-    (is_builtin_tool(name) && name != DELEGATE)
-        .then(|| json!({"name": name, "success": success, "duration_ms": duration_ms.into()}))
-}
-
-/// The wire key naming the callee of a `tool_call`/`tool_result`: `tool` for a built-in tool,
-/// `agent` for a real agent (the UI marks a row an agent only when `agent` is set).
-fn call_subject_key(name: &str) -> &'static str {
-    if is_builtin_tool(name) {
-        "tool"
-    } else {
-        "agent"
-    }
+    name == DELEGATE || name.starts_with("cp_")
 }
 
 #[cfg(test)]
 mod builtin_tool_tests {
-    use super::{is_builtin_tool, saved_tool_entry};
-
-    #[test]
-    fn builtin_tool_saved_entry_has_no_args_and_skips_workflow_and_agents() {
-        let e = saved_tool_entry("insights_pg_query", true, 12u64).unwrap();
-        assert_eq!(
-            e,
-            serde_json::json!({"name": "insights_pg_query", "success": true, "duration_ms": 12})
-        );
-        assert!(saved_tool_entry("run_dynamic_workflow", true, 1u64).is_none());
-        assert!(saved_tool_entry("legal-agent", true, 1u64).is_none());
-    }
+    use super::is_builtin_tool;
 
     #[test]
     fn builtins_are_not_agents() {
@@ -4149,32 +4094,6 @@ mod builtin_tool_tests {
         // `cp_call_tool` surfaces under its inner tool's name.
         assert!(is_builtin_tool("cp_deploy_agent"));
         assert!(!is_builtin_tool("legal-agent"));
-    }
-
-    #[test]
-    fn dashboard_and_insights_tools_are_builtin() {
-        for n in [
-            "tool_spec_list",
-            "dashboard_list",
-            "dashboard_get",
-            "dashboard_save",
-            "insights_catalog",
-            "insights_pg_query",
-            "insights_lance_query",
-        ] {
-            assert!(is_builtin_tool(n), "{n}");
-        }
-        assert!(!is_builtin_tool("dashboard-agent"));
-        assert!(!is_builtin_tool("insights"));
-    }
-
-    #[test]
-    fn builtin_calls_are_keyed_tool_and_agents_agent() {
-        use super::call_subject_key;
-        assert_eq!(call_subject_key("insights_pg_query"), "tool");
-        assert_eq!(call_subject_key("run_dynamic_workflow"), "tool");
-        assert_eq!(call_subject_key("cp_call_tool"), "tool");
-        assert_eq!(call_subject_key("legal-agent"), "agent");
     }
 }
 

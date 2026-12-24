@@ -84,9 +84,6 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
-    /// Where a change to a resource by someone other than its owner is recorded. OSS wires
-    /// `NoResourceAudit`; a distribution with an audit trail replaces it.
-    pub resource_audit: Arc<dyn crate::resource_audit::ResourceAudit>,
     /// Told of every stored Agent X-ray report. OSS wires `NoReportAudit`, which records
     /// nothing; an edition with an audit trail installs its own into this cell (the build worker's
     /// clone of the state is taken before any composition root runs).
@@ -105,6 +102,10 @@ pub struct AppState {
     /// same way it replaces `shared_call_payer` — both must be set before the app build, which
     /// copies them into the router's context.
     pub content_guardrail: Arc<dyn nasiko_content_guardrail::ContentGuardrail>,
+    /// Asked before the gateway resolves a call's own configuration, whether a key someone else
+    /// granted the caller runs it instead. OSS wires `NoKeyGrants`; the EE composition root may
+    /// replace it.
+    pub key_grants: Arc<dyn nasiko_llm_router::grants::KeyGrants>,
     /// Asked before a harness session is opened and before each of its turns starts. OSS wires
     /// `AdmitEverySession`; an edition whose sessions can add an agent installs its limit check
     /// through this cell (`SwappableSessionAdmission::install`), once it has what that needs.
@@ -483,6 +484,7 @@ impl AppState {
                         nasiko_llm_router::LlmRouterCtx {
                             ledger: usage_tracker.ledger(),
                             payer: Arc::new(nasiko_llm_router::payer::CallerPays),
+                            key_grants: Arc::new(nasiko_llm_router::grants::NoKeyGrants),
                             ..nasiko_llm_router::LlmRouterCtx::from_shared(db.clone())
                         },
                     ),
@@ -621,10 +623,6 @@ impl AppState {
             &config,
             Some(Arc::clone(&routing_backend)),
         );
-        mcp.authorizer = crate::mcp::managed_reach::ManagedConnectorAuthorizer::wrap(
-            mcp.authorizer.clone(),
-            auth.clone(),
-        );
         // Swap in the real, ContainerRuntime-backed endpoint refresher (Step
         // 13) — the gateway crate's own default is a no-op, since it has no
         // ContainerRuntime dependency by design.
@@ -677,13 +675,13 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
-            resource_audit: Arc::new(crate::resource_audit::NoResourceAudit),
             xray_audit: Arc::new(crate::agents::xray::SwappableReportAudit::new(Arc::new(
                 crate::agents::xray::NoReportAudit,
             ))),
             push_sender: Arc::new(crate::push::NoPush),
             shared_call_payer: Arc::new(nasiko_llm_router::payer::CallerPays),
             content_guardrail,
+            key_grants: Arc::new(nasiko_llm_router::grants::NoKeyGrants),
             session_admission,
             agent_admission: Arc::new(crate::agents::admission::AdmitEveryAgent),
             tiering_hold,

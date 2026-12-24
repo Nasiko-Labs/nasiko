@@ -1,7 +1,6 @@
 //! Integration tests for session modes over HTTP: `GET /api/sessions/{id}/modes`,
 //! `PUT /api/sessions/{id}/mode`, an agent's `max_session_mode` cap (`PUT /api/agents/{id}`), the
-//! constraint on `chat_sessions.desired_mode`, and each harness's own modes as `GET /api/harnesses`
-//! lists them.
+//! constraint on `chat_sessions.desired_mode`, and the harness catalog's seeded `mode_map`.
 //!
 //! Requires infra (Postgres :5432, Redis, S3); skips when Postgres is unreachable:
 //!   cargo test -p nasiko-server --test session_modes_api -- --test-threads=1
@@ -9,6 +8,7 @@
 mod common;
 
 use chrono::{DateTime, Utc};
+use nasiko_server::coding::modes::mapping::ModeMap;
 use serde_json::{Value, json};
 use serial_test::serial;
 use uuid::Uuid;
@@ -140,26 +140,6 @@ async fn set_cap(server: &common::TestServer, admin: &str, harness: &str, cap: i
     assert_eq!(resp.status(), 200);
 }
 
-/// The ids of the harness modes a modes view (or a catalog entry) lists.
-fn mode_ids(modes: &Value) -> Vec<String> {
-    modes
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["id"].as_str().unwrap().to_owned())
-        .collect()
-}
-
-/// Which of the listed harness modes can be picked.
-fn selectable(modes: &Value) -> Vec<bool> {
-    modes
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|m| m["selectable"].as_bool().unwrap())
-        .collect()
-}
-
 fn mode_names(canonical: &Value) -> Vec<String> {
     canonical
         .as_array()
@@ -187,7 +167,7 @@ async fn code_of(resp: reqwest::Response) -> String {
 
 #[tokio::test]
 #[serial]
-async fn a_session_that_never_picked_runs_in_its_harness_default_and_every_mode_can_be_picked() {
+async fn a_session_that_never_picked_runs_in_ask_and_auto_is_off_for_picks() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "claude-code").await;
 
@@ -197,111 +177,21 @@ async fn a_session_that_never_picked_runs_in_its_harness_default_and_every_mode_
         modes.get("managed").is_none(),
         "every session is held to a mode"
     );
+    assert_eq!(modes["effective"], "ask", "no pick: ask");
     assert_eq!(
-        mode_ids(&modes["modes"]),
-        ["plan", "default", "acceptEdits", "bypassPermissions"]
-    );
-    assert_eq!(selectable(&modes["modes"]), [true, true, true, true]);
-    assert_eq!(modes["modes"][1]["name"], "Manual");
-    assert_eq!(modes["modes"][1]["level"], "ask");
-    assert_eq!(modes["modes"][1]["default"], true);
-    assert!(modes["modes"][1]["reason"].is_null());
-    assert_eq!(modes["current_mode_id"], "default", "no pick: Manual");
-    assert_eq!(modes["effective"], "ask", "no pick: Manual, at ask");
-    assert_eq!(
-        modes["ceiling"], "auto",
-        "with no cap, auto can be picked (DECISIONS #47)"
+        modes["ceiling"], "auto_edit",
+        "auto is off until an administrator allows it"
     );
     assert_eq!(
         mode_names(&modes["canonical"]),
         ["plan", "ask", "auto_edit", "auto"]
     );
-    assert_eq!(enabled(&modes["canonical"]), [true, true, true, true]);
+    assert_eq!(enabled(&modes["canonical"]), [true, true, true, false]);
     assert_eq!(
-        mode_ids(&modes["agent_modes"]),
-        mode_ids(&modes["modes"]),
-        "the older field lists the same modes"
+        modes["agent_modes"],
+        json!([]),
+        "nothing advertised before a turn"
     );
-    server.cleanup().await;
-}
-
-/// OpenCode and Codex have no mode at ask: a session that never picked runs in their default, and a
-/// level name with no mode behind it is refused.
-#[tokio::test]
-#[serial]
-async fn each_harness_offers_its_own_modes_and_starts_in_its_default() {
-    let (server, admin) = server_with_admin().await;
-    for (harness, ids, default, level) in [
-        (
-            "opencode",
-            ["plan", "auto-edit", "build"],
-            "auto-edit",
-            "auto_edit",
-        ),
-        (
-            "codex",
-            ["read-only", "workspace-write", "agent-full-access"],
-            "workspace-write",
-            "auto_edit",
-        ),
-    ] {
-        let sid = create_session(&server, &admin, harness).await;
-        let modes = get_modes(&server, &admin, &sid).await;
-        assert_eq!(mode_ids(&modes["modes"]), ids, "{harness}");
-        assert_eq!(modes["current_mode_id"], default, "{harness}");
-        assert_eq!(modes["effective"], level, "{harness}");
-        assert_eq!(modes["canonical"][1]["enabled"], false, "{harness}: ask");
-        assert_eq!(
-            modes["canonical"][1]["reason"], "mode_unsupported_harness",
-            "{harness}"
-        );
-        let refused = put_mode(&server, &admin, &sid, "ask").await;
-        assert_eq!(refused.status(), 400, "{harness}");
-        assert_eq!(code_of(refused).await, "mode_unsupported_harness");
-    }
-    server.cleanup().await;
-}
-
-/// The catalog lists each harness's modes, with the level each counts as and its default.
-#[tokio::test]
-#[serial]
-async fn the_harness_catalog_lists_each_harnesss_modes() {
-    let (server, admin) = server_with_admin().await;
-    let catalog: Value = common::as_superuser(
-        server.client.get(server.url("/api/harnesses")),
-        &admin,
-        "admin",
-    )
-    .send()
-    .await
-    .unwrap()
-    .json()
-    .await
-    .unwrap();
-    let harness = |id: &str| {
-        catalog["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|h| h["id"] == id)
-            .unwrap_or_else(|| panic!("{id} is listed"))
-            .clone()
-    };
-    let codex = harness("codex");
-    assert_eq!(
-        codex["modes"][1],
-        json!({
-            "id": "workspace-write", "name": "Workspace access",
-            "description": "Edit workspace files; ask before writing outside the workspace or \
-                            accessing the network.",
-            "level": "auto_edit", "default": true
-        })
-    );
-    assert_eq!(
-        mode_ids(&harness("claude-code")["modes"]),
-        ["plan", "default", "acceptEdits", "bypassPermissions"]
-    );
-    assert_eq!(harness("opencode")["modes"][2]["level"], "auto");
     server.cleanup().await;
 }
 
@@ -327,20 +217,19 @@ async fn picking_a_mode_applies_at_the_next_turn_and_leaves_the_lease_alone() {
     };
     let before = lease(&server, sid.clone()).await;
 
-    let resp = put_mode(&server, &admin, &sid, "plan").await;
+    let resp = put_mode(&server, &admin, &sid, "ask").await;
     assert_eq!(resp.status(), 200);
     let data = resp.json::<Value>().await.unwrap()["data"].clone();
-    assert_eq!(data["desired"], "plan");
-    assert_eq!(data["mode_id"], "plan");
-    assert_eq!(data["effective"], "plan");
+    assert_eq!(data["desired"], "ask");
+    assert_eq!(data["effective"], "ask");
     assert_eq!(data["applies"], "next_turn");
 
     // A running turn's heartbeat is fenced on these columns: picking a mode must not move them.
     assert_eq!(lease(&server, sid.clone()).await, before);
 
     let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(modes["desired"], "plan");
-    assert_eq!(modes["effective"], "plan");
+    assert_eq!(modes["desired"], "ask");
+    assert_eq!(modes["effective"], "ask");
 
     let session: Value = common::as_superuser(
         server
@@ -355,7 +244,7 @@ async fn picking_a_mode_applies_at_the_next_turn_and_leaves_the_lease_alone() {
     .json()
     .await
     .unwrap();
-    assert_eq!(session["data"]["desired_mode"], "plan");
+    assert_eq!(session["data"]["desired_mode"], "ask");
     server.cleanup().await;
 }
 
@@ -387,8 +276,6 @@ async fn a_mode_above_the_agents_cap_is_refused_and_shown_as_disabled() {
 
     let modes = get_modes(&server, &admin, &sid).await;
     assert_eq!(modes["ceiling"], "ask");
-    assert_eq!(selectable(&modes["modes"]), [true, true, false, false]);
-    assert_eq!(modes["modes"][3]["reason"], "above_ceiling");
     assert_eq!(enabled(&modes["canonical"]), [true, true, false, false]);
     assert_eq!(modes["canonical"][3]["reason"], "above_ceiling");
     server.cleanup().await;
@@ -404,30 +291,6 @@ async fn a_cap_below_the_default_holds_a_session_that_never_picked() {
     let modes = get_modes(&server, &admin, &sid).await;
     assert!(modes["desired"].is_null());
     assert_eq!(modes["effective"], "plan");
-    assert_eq!(modes["current_mode_id"], "plan");
-    server.cleanup().await;
-}
-
-/// A harness whose default is above the cap runs in its loosest mode the cap allows: OpenCode has
-/// nothing at ask, so an agent held to ask plans.
-#[tokio::test]
-#[serial]
-async fn a_default_above_the_cap_runs_in_the_loosest_mode_the_cap_allows() {
-    let (server, admin) = server_with_admin().await;
-    set_cap(&server, &admin, "opencode", "ask").await;
-    let sid = create_session(&server, &admin, "opencode").await;
-
-    let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(modes["current_mode_id"], "plan");
-    assert_eq!(modes["effective"], "plan");
-    assert_eq!(selectable(&modes["modes"]), [true, false, false]);
-    assert!(
-        modes["warnings"][0]
-            .as_str()
-            .unwrap()
-            .contains("at most ask"),
-        "{modes}"
-    );
     server.cleanup().await;
 }
 
@@ -523,13 +386,34 @@ async fn someone_elses_session_is_a_404_for_both_routes() {
     server.cleanup().await;
 }
 
+/// What a turn would have stored: the modes Claude Code's adapter advertises.
+async fn advertise(server: &common::TestServer, sid: &str, modes: Value) {
+    sqlx::query("UPDATE chat_sessions SET available_modes = $2 WHERE session_id = $1")
+        .bind(sid)
+        .bind(modes)
+        .execute(&server.db)
+        .await
+        .unwrap();
+}
+
 #[tokio::test]
 #[serial]
-async fn a_harness_mode_can_be_picked_by_id_before_any_turn_and_counts_as_its_level() {
+async fn an_agents_own_mode_can_be_picked_once_advertised_and_counts_as_what_it_maps_to() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "claude-code").await;
+    advertise(
+        &server,
+        &sid,
+        json!([
+            { "id": "default", "name": "Default", "description": null },
+            { "id": "plan", "name": "Plan", "description": null },
+            { "id": "bypassPermissions", "name": "Bypass", "description": null }
+        ]),
+    )
+    .await;
 
-    let by_id = |modes: &Value, id: &str| {
+    let modes = get_modes(&server, &admin, &sid).await;
+    let by_id = |id: &str| {
         modes["agent_modes"]
             .as_array()
             .unwrap()
@@ -538,60 +422,28 @@ async fn a_harness_mode_can_be_picked_by_id_before_any_turn_and_counts_as_its_le
             .unwrap()
             .clone()
     };
-    let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(by_id(&modes, "plan")["counts_as"], "plan");
-    assert_eq!(by_id(&modes, "bypassPermissions")["counts_as"], "auto");
+    assert_eq!(by_id("plan")["counts_as"], "plan");
+    assert_eq!(by_id("bypassPermissions")["counts_as"], "auto");
+    assert_eq!(by_id("plan")["selectable"], true);
 
-    let picked = put_mode(&server, &admin, &sid, "agent:acceptEdits").await;
+    let picked = put_mode(&server, &admin, &sid, "agent:plan").await;
     assert_eq!(picked.status(), 200);
-    let data = picked.json::<Value>().await.unwrap()["data"].clone();
-    assert_eq!(data["desired"], "agent:acceptEdits");
-    assert_eq!(data["mode_id"], "acceptEdits");
-    assert_eq!(data["effective"], "auto_edit");
-
-    // A bare id is the same pick, stored with its prefix.
-    let bare = put_mode(&server, &admin, &sid, "bypassPermissions").await;
-    assert_eq!(bare.status(), 200);
-    let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(modes["desired"], "agent:bypassPermissions");
-    assert_eq!(modes["current_mode_id"], "bypassPermissions");
-    assert_eq!(modes["effective"], "auto");
-
-    for unknown in ["agent:nope", "agent:dontAsk"] {
-        let resp = put_mode(&server, &admin, &sid, unknown).await;
-        assert_eq!(resp.status(), 400, "{unknown}");
-        assert_eq!(code_of(resp).await, "unknown_agent_mode");
-    }
-    server.cleanup().await;
-}
-
-/// A level name picks the harness's mode at that level and is stored as the name, so CLI and A2A
-/// callers keep working; a stored one from before the tables reads the same way.
-#[tokio::test]
-#[serial]
-async fn a_level_name_picks_the_harness_mode_at_that_level() {
-    let (server, admin) = server_with_admin().await;
-    let sid = create_session(&server, &admin, "codex").await;
-
-    let resp = put_mode(&server, &admin, &sid, "auto").await;
-    assert_eq!(resp.status(), 200);
-    let data = resp.json::<Value>().await.unwrap()["data"].clone();
-    assert_eq!(data["desired"], "auto");
     assert_eq!(
-        data["mode_id"], "agent-full-access",
-        "a bare level name is the level"
+        picked.json::<Value>().await.unwrap()["data"]["effective"],
+        "plan"
     );
 
-    // Codex's own mode, named by its id.
+    let unknown = put_mode(&server, &admin, &sid, "agent:nope").await;
+    assert_eq!(unknown.status(), 400);
+    assert_eq!(code_of(unknown).await, "unknown_agent_mode");
+
+    // `default` stands for both ask and auto_edit; the gate holds it to the stricter.
+    let shared = put_mode(&server, &admin, &sid, "agent:default").await;
+    assert_eq!(shared.status(), 200);
     assert_eq!(
-        put_mode(&server, &admin, &sid, "agent:workspace-write")
-            .await
-            .status(),
-        200
+        shared.json::<Value>().await.unwrap()["data"]["effective"],
+        "ask"
     );
-    let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(modes["current_mode_id"], "workspace-write");
-    assert_eq!(modes["effective"], "auto_edit");
     server.cleanup().await;
 }
 
@@ -728,44 +580,71 @@ async fn a_superuser_can_clear_a_cap_and_a_member_cannot() {
 
 #[tokio::test]
 #[serial]
-async fn a_harness_mode_above_the_cap_cannot_be_picked() {
+async fn an_agent_mode_cannot_be_picked_before_the_agent_has_advertised_any() {
     let (server, admin) = server_with_admin().await;
-    set_cap(&server, &admin, "claude-code", "ask").await;
     let sid = create_session(&server, &admin, "claude-code").await;
 
-    for pick in ["agent:bypassPermissions", "acceptEdits"] {
+    for pick in ["agent:plan", "agent:acceptEdtis"] {
         let resp = put_mode(&server, &admin, &sid, pick).await;
-        assert_eq!(resp.status(), 403, "{pick}");
-        assert_eq!(code_of(resp).await, "mode_above_ceiling");
+        assert_eq!(resp.status(), 409, "{pick}");
+        assert_eq!(code_of(resp).await, "agent_modes_unknown");
     }
-    assert!(get_modes(&server, &admin, &sid).await["desired"].is_null());
+    assert!(
+        get_modes(&server, &admin, &sid).await["desired"].is_null(),
+        "an unchecked id is never stored"
+    );
     server.cleanup().await;
 }
 
-/// Codex's modes are its adapter's own, switched to every turn, each counting as its level; its
-/// Auto review, where Codex's own model answers its approval requests, is not offered.
 #[tokio::test]
 #[serial]
-async fn codex_modes_can_be_picked_and_count_as_their_level() {
+async fn an_agent_mode_above_the_cap_cannot_be_picked() {
+    let (server, admin) = server_with_admin().await;
+    set_cap(&server, &admin, "claude-code", "ask").await;
+    let sid = create_session(&server, &admin, "claude-code").await;
+    advertise(
+        &server,
+        &sid,
+        json!([{ "id": "bypassPermissions", "name": "Bypass", "description": null }]),
+    )
+    .await;
+
+    let resp = put_mode(&server, &admin, &sid, "agent:bypassPermissions").await;
+    assert_eq!(resp.status(), 403);
+    assert_eq!(code_of(resp).await, "mode_above_ceiling");
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn codex_modes_are_listed_but_cannot_be_picked() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "codex").await;
+    advertise(
+        &server,
+        &sid,
+        json!([
+            { "id": "read-only", "name": "Read Only", "description": null },
+            { "id": "full-access", "name": "Full Access", "description": null }
+        ]),
+    )
+    .await;
+
+    let modes = get_modes(&server, &admin, &sid).await;
+    let listed = modes["agent_modes"].as_array().unwrap();
+    assert_eq!(listed.len(), 2);
+    assert!(listed.iter().all(|m| m["selectable"] == false));
+    assert!(
+        listed
+            .iter()
+            .all(|m| m["reason"] == "agent_mode_not_selectable")
+    );
 
     let resp = put_mode(&server, &admin, &sid, "agent:read-only").await;
-    assert_eq!(resp.status(), 200);
-    assert_eq!(
-        resp.json::<Value>().await.unwrap()["data"]["effective"],
-        "plan"
-    );
-    assert_eq!(
-        put_mode(&server, &admin, &sid, "agent-full-access")
-            .await
-            .status(),
-        200
-    );
-    assert_eq!(get_modes(&server, &admin, &sid).await["effective"], "auto");
-    let refused = put_mode(&server, &admin, &sid, "agent:agent").await;
-    assert_eq!(refused.status(), 400);
-    assert_eq!(code_of(refused).await, "unknown_agent_mode");
+    assert_eq!(resp.status(), 400);
+    assert_eq!(code_of(resp).await, "agent_mode_not_selectable");
+    // The four Nasiko modes work on Codex: the gate and the posture implement them.
+    assert_eq!(put_mode(&server, &admin, &sid, "plan").await.status(), 200);
     server.cleanup().await;
 }
 
@@ -789,6 +668,38 @@ async fn the_database_refuses_a_stored_mode_that_is_not_a_mode() {
     assert!(set("agent:").await.is_err());
     assert!(set("plan").await.is_ok());
     assert!(set("agent:acceptEdits").await.is_ok());
+    server.cleanup().await;
+}
+
+#[tokio::test]
+#[serial]
+async fn the_seeded_mode_maps_parse_and_say_what_each_harness_can_do() {
+    let (server, _admin) = server_with_admin().await;
+    let rows: Vec<(String, Value)> =
+        sqlx::query_as("SELECT id, mode_map FROM harness_catalog ORDER BY id")
+            .fetch_all(&server.db)
+            .await
+            .unwrap();
+    let map_of = |id: &str| {
+        let (_, json) = rows.iter().find(|(row_id, _)| row_id == id).unwrap();
+        ModeMap::from_json(json).unwrap_or_else(|e| panic!("{id}: {e}"))
+    };
+
+    // Claude Code and OpenCode map every Nasiko mode to a real agent mode: they can always be
+    // put back, so their own modes may be picked.
+    assert!(map_of("claude-code").resets_natively());
+    assert!(map_of("opencode").resets_natively());
+    // Codex's presets would loosen its ask posture, so it maps to none and lists only.
+    assert!(!map_of("codex").resets_natively());
+    assert!(
+        !map_of("codex").is_empty(),
+        "explicit nulls, not an unmapped agent"
+    );
+
+    assert_eq!(
+        map_of("claude-code").canonical_for_native("bypassPermissions"),
+        nasiko_types::session_mode::SessionMode::Auto
+    );
     server.cleanup().await;
 }
 
@@ -848,8 +759,8 @@ async fn a_session_opened_in_a_mode_starts_its_sandbox_set_up_for_it() {
     let modes = get_modes(&server, &admin, &sid).await;
     assert_eq!(modes["effective"], "plan");
 
-    // Opened without a mode, a session runs in OpenCode's default, auto-edit, which is below auto,
-    // so its sandbox is set up with the agent forced to ask too.
+    // Opened without a mode, a session runs in ask, so its sandbox is
+    // set up with the agent forced to ask too.
     let plain = create_session(&server, &admin, "opencode").await;
     assert_eq!(after_the_start(&server, &plain).await, (None, true));
     server.cleanup().await;
@@ -864,9 +775,7 @@ async fn opening_a_session_in_a_mode_it_cannot_have_creates_nothing() {
     for (mode, status, code) in [
         ("turbo", 400, "unknown_mode"),
         ("auto", 403, "mode_above_ceiling"),
-        ("agent:auto-edit", 403, "mode_above_ceiling"),
-        ("ask", 400, "mode_unsupported_harness"),
-        ("agent:nope", 400, "unknown_agent_mode"),
+        ("agent:plan", 409, "agent_modes_unknown"),
     ] {
         let resp = open_with(&server, &admin, json!({ "mode": mode })).await;
         assert_eq!(resp.status(), status, "{mode}");
@@ -888,7 +797,8 @@ async fn a_refused_mode_on_a_first_open_creates_no_harness_agent() {
     let (server, admin) = server_with_admin().await;
     for (mode, status, code) in [
         ("turbo", 400, "unknown_mode"),
-        ("agent:nope", 400, "unknown_agent_mode"),
+        ("auto", 403, "mode_above_ceiling"),
+        ("agent:plan", 409, "agent_modes_unknown"),
     ] {
         let resp = open_with(&server, &admin, json!({ "mode": mode })).await;
         assert_eq!(resp.status(), status, "{mode}");
@@ -909,100 +819,22 @@ async fn a_refused_mode_on_a_first_open_creates_no_harness_agent() {
     );
     assert_eq!(count("SELECT count(*) FROM chat_sessions").await, 0);
 
-    // With no cap, a first open may ask for `auto` (DECISIONS #47).
-    let resp = open_with(&server, &admin, json!({ "mode": "auto" })).await;
+    // The default ceiling lets `auto_edit` in on a first open.
+    let resp = open_with(&server, &admin, json!({ "mode": "auto_edit" })).await;
     assert_eq!(resp.status(), 201);
     let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["data"]["desired_mode"], "auto");
+    assert_eq!(body["data"]["desired_mode"], "auto_edit");
     server.cleanup().await;
 }
 
-/// `POST /api/chat/sessions` with `mode` (the web's New chat) for the caller's own harness agent.
-async fn open_chat(
-    server: &common::TestServer,
-    admin: &str,
-    agent: Uuid,
-    mode: &str,
-) -> reqwest::Response {
-    common::as_superuser(
-        server.client.post(server.url("/api/chat/sessions")),
-        admin,
-        "admin",
-    )
-    .json(&json!({ "agent_id": agent.to_string(), "mode": mode }))
-    .send()
-    .await
-    .unwrap()
-}
-
-/// The web's New chat picks one of the harness's own modes before its first message: the pick is
-/// stored with the row and is the mode the session runs in; one above the cap is refused and
-/// creates no session.
+/// A user's own harness agent never asks a person by default, and the user controls that flag, so
+/// it cannot be what keeps `auto` off: with no cap `auto` cannot be picked, on any agent, until a
+/// superuser allows it.
 #[tokio::test]
 #[serial]
-async fn a_new_chat_is_opened_in_a_harness_mode_held_to_the_cap() {
-    let (server, admin) = server_with_admin().await;
-    let agent = harness_agent_id(&server, "claude-code").await;
-
-    let resp = open_chat(&server, &admin, agent, "agent:acceptEdits").await;
-    assert!(resp.status().is_success(), "{}", resp.status());
-    let body: Value = resp.json().await.unwrap();
-    let sid = body["data"]["session_id"].as_str().unwrap().to_owned();
-    let stored: Option<String> =
-        sqlx::query_scalar("SELECT desired_mode FROM chat_sessions WHERE session_id = $1")
-            .bind(&sid)
-            .fetch_one(&server.db)
-            .await
-            .unwrap();
-    assert_eq!(stored.as_deref(), Some("agent:acceptEdits"));
-    let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(modes["current_mode_id"], "acceptEdits");
-    assert_eq!(modes["effective"], "auto_edit");
-
-    set_cap(&server, &admin, "claude-code", "ask").await;
-    let refused = open_chat(&server, &admin, agent, "agent:bypassPermissions").await;
-    assert_eq!(refused.status(), 403);
-    assert_eq!(code_of(refused).await, "mode_above_ceiling");
-    let sessions: i64 = sqlx::query_scalar("SELECT count(*) FROM chat_sessions")
-        .fetch_one(&server.db)
-        .await
-        .unwrap();
-    assert_eq!(sessions, 1, "the refused open created nothing");
-    server.cleanup().await;
-}
-
-/// A session can be opened in one of its harness's own modes: they are known without a turn.
-#[tokio::test]
-#[serial]
-async fn a_session_can_be_opened_in_one_of_its_harness_modes() {
-    let (server, admin) = server_with_admin().await;
-    let resp = open_with(&server, &admin, json!({ "mode": "agent:build" })).await;
-    assert_eq!(resp.status(), 201);
-    let body: Value = resp.json().await.unwrap();
-    assert_eq!(body["data"]["desired_mode"], "agent:build");
-    let sid = body["data"]["session_id"].as_str().unwrap().to_owned();
-    assert_eq!(
-        after_the_start(&server, &sid).await,
-        (Some("agent:build".to_owned()), false),
-        "build is at auto: the agent is not forced to ask"
-    );
-    let modes = get_modes(&server, &admin, &sid).await;
-    assert_eq!(modes["current_mode_id"], "build");
-    assert_eq!(modes["effective"], "auto");
-    server.cleanup().await;
-}
-
-/// With no cap `auto` can be picked (DECISIONS #47: everything then runs inside the session's
-/// sandbox); a superuser can still keep it off with a cap below it.
-#[tokio::test]
-#[serial]
-async fn auto_can_be_picked_by_default_and_a_superuser_can_keep_it_off() {
+async fn auto_is_off_by_default_until_a_superuser_allows_it() {
     let (server, admin) = server_with_admin().await;
     let sid = create_session(&server, &admin, "claude-code").await;
-    assert_eq!(put_mode(&server, &admin, &sid, "auto").await.status(), 200);
-    assert_eq!(get_modes(&server, &admin, &sid).await["effective"], "auto");
-
-    set_cap(&server, &admin, "claude-code", "auto_edit").await;
     let refused = put_mode(&server, &admin, &sid, "auto").await;
     assert_eq!(refused.status(), 403);
     assert_eq!(code_of(refused).await, "mode_above_ceiling");
@@ -1010,5 +842,9 @@ async fn auto_can_be_picked_by_default_and_a_superuser_can_keep_it_off() {
         put_mode(&server, &admin, &sid, "auto_edit").await.status(),
         200
     );
+
+    set_cap(&server, &admin, "claude-code", "auto").await;
+    assert_eq!(put_mode(&server, &admin, &sid, "auto").await.status(), 200);
+    assert_eq!(get_modes(&server, &admin, &sid).await["effective"], "auto");
     server.cleanup().await;
 }

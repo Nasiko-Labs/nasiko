@@ -46,30 +46,7 @@ const PUBLIC = {
     'sessionLookup',
     // Home's try-a-run card sends one real turn to the agent it offers.
     'runOnce',
-    // The Overview's recent chats name a coding session for its harness from the catalog, as the rail does.
-    'coding/api',
-    // Code (features/code), coding sessions' one home: it starts sessions with Chat's start flow, shows their state and
-    // repository as the chat header does, renders a session's conversation as Chat renders it, and speaks through
-    // Chat's one live region.
-    'coding/start',
-    'coding/session',
-    'CodingConversation',
-    'components/StatusAnnouncer',
-    'announce',
-    // A coding session's Suspend and Delete, the same calls and words in Code's lists as in the workspace header.
-    'coding/actions',
-    // Code's list status: a session's pending approvals and this tab's running turns.
-    'coding/signals',
-    // Code's rail draws its rows as Chat's rail does.
-    'components/turnStyles',
-    // Code's launcher is Chat's query box.
-    'components/Composer',
-    // Code's Files panel: the files a session's turns changed, and whether a turn runs there now.
-    'coding/changes',
   ],
-  // Code: the shell's `_app` layout runs its nav rule; Home's card, Coding harnesses' button and the starting guide's
-  // link show only while it does (`useCodeHarnesses`).
-  code: ['nav'],
   // The onboarding guide's Coding harnesses step shows the CLI installer the CLI guide does.
   // Every guide that hands out the CLI connects it to this server first (`commands`).
   cli: ['copy', 'commands'],
@@ -233,17 +210,7 @@ const PUBLIC = {
   // The Overview's setup steps ask whether any workflow exists (the list page's own query).
   workflows: ['api'],
   // The chat's composer mounts the session-mode picker for a conversation with a harness agent.
-  // Code's launcher offers the harness catalog's modes before a first session, when there is no agent to ask
-  // (`ModeSelector`, `logic`); the coding-session catalog types name a harness's modes (`types`).
-  'session-modes': [
-    'SessionModePicker',
-    'nextTurn',
-    'NewSessionModePicker',
-    'ModeSelector',
-    'logic',
-    'copy',
-    'types',
-  ],
+  'session-modes': ['SessionModePicker', 'NewSessionModePicker'],
 }
 
 /** Raw controls outside components/ui (Phase 1 guard): shadcn primitives or shared composites instead. */

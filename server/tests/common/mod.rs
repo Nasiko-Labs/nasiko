@@ -618,6 +618,7 @@ struct Overrides {
     spend_gate: Option<Arc<dyn nasiko_server::spend_gate::SpendGate>>,
     entitlements: Option<Arc<dyn nasiko_mcp_gateway::ToolEntitlements>>,
     egress: Option<nasiko_mcp_gateway::egress::EgressPolicy>,
+    key_grants: Option<Arc<dyn nasiko_llm_router::grants::KeyGrants>>,
     /// A GitHub service only the request handlers use (the build worker's state was taken at
     /// construction).
     github: Option<Arc<nasiko_github::GitHubService>>,
@@ -717,6 +718,25 @@ impl TestServer {
             fake_runtime,
             Overrides {
                 spend_gate: Some(spend_gate),
+                ..Overrides::default()
+            },
+        )
+        .await
+    }
+
+    /// Same as [`start`](Self::start), with `key_grants` on the app's `AppState`: how a test plays
+    /// an edition that lends callers a key (the OSS default grants nothing).
+    #[allow(dead_code)]
+    pub async fn start_with_key_grants(
+        key_grants: Arc<dyn nasiko_llm_router::grants::KeyGrants>,
+    ) -> Self {
+        let fake_runtime = Arc::new(FakeRuntime::default());
+        Self::start_with_runtime_and_handle(
+            |_, _| {},
+            fake_runtime.clone(),
+            fake_runtime,
+            Overrides {
+                key_grants: Some(key_grants),
                 ..Overrides::default()
             },
         )
@@ -918,6 +938,7 @@ impl TestServer {
             spend_gate,
             entitlements,
             egress,
+            key_grants,
             github,
         } = overrides;
         let pg_admin = pg_admin_url();
@@ -988,6 +1009,9 @@ impl TestServer {
         clear_rate_limits(&state).await;
         if let Some(spend_gate) = spend_gate {
             state.spend_gate = spend_gate;
+        }
+        if let Some(key_grants) = key_grants {
+            state.key_grants = key_grants;
         }
         // The platform's default wake starts a parked row's own workload through the runtime, and
         // `FakeRuntime` models no scaling, so it would wait out its budget for an address a seeded

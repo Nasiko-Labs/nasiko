@@ -9,8 +9,7 @@
  * The grids follow the page area's width, not the viewport, because the sidebar changes it (design review 1A). The summary
  * is a bento: the headline in a lead card beside the KPI tiles (2×2) from 1100 px of content, stacked below (tiles 2
  * across from 560 px). Below it, from 1100 px, twelve columns: Needs you and Spend each span the row, then Fleet health
- * beside Recent sessions and Recent chats; 2 columns from 700 px, 1 below. "Run a coding agent" (Code's way in) follows the
- * harness activity while coding sessions can run. DOM order stays the priority order (Needs you first); wide layouts place cards
+ * beside Recent sessions and Recent chats; 2 columns from 700 px, 1 below. DOM order stays the priority order (Needs you first); wide layouts place cards
  * explicitly, so nothing leaves a hole. A card below Needs you with nothing to show steps out (user 2026-11-06).
  *
  * Restored at `/` on 2026-10-17 in place of the agent-centric Home (its table, scope switch and chart band are gone),
@@ -64,7 +63,6 @@ import { NeedsYou } from './components/NeedsYou'
 import { usePausedFlows } from '@nasiko/features/flows/paused'
 import { RecentChats } from './components/RecentChats'
 import { RecentSessions } from './components/RecentSessions'
-import { RunCodingAgent } from './components/RunCodingAgent'
 import { SavedByAgent } from './components/SavedByAgent'
 import { SetupGuide } from './components/SetupGuide'
 import { SetUpNow } from './components/SetUpNow'
@@ -255,7 +253,6 @@ const PLACE = {
   saved: '@[1100px]/overview:flex-5',
   chats: FULL,
   harness: FULL,
-  code: FULL,
 } as const
 
 export function OverviewPage({
@@ -517,21 +514,13 @@ function Overview({
           <RevealItem>
             <FirstRunHero />
           </RevealItem>
+          {FirstRunStrip ? (
+            <RevealItem>
+              <FirstRunStrip />
+            </RevealItem>
+          ) : null}
           <RevealItem className="mt-3">
             <SetUpNow harnesses={harnesses} days={days} />
-          </RevealItem>
-          {/* Two more things that work before the first agent, side by side under its cells (user 2026-12-07): a coding
-              session first, then the spending limit. Either takes the whole row when the other steps out (OSS has no
-              budgets; coding sessions may be off). */}
-          <RevealItem className="flex flex-col gap-3 @[1100px]/overview:flex-row">
-            <div className="grid min-w-0 flex-1 empty:hidden">
-              <RunCodingAgent />
-            </div>
-            {FirstRunStrip ? (
-              <div className="grid min-w-0 flex-1 empty:hidden">
-                <FirstRunStrip />
-              </div>
-            ) : null}
           </RevealItem>
           <RevealItem className="mt-5">
             <FirstRunPreview />
@@ -632,8 +621,6 @@ function Overview({
         {harnesses.ownOnly || harnesses.notVisible ? null : (
           <HarnessActivity data={harnesses} days={days} className={PLACE.harness} />
         )}
-        {/* Code's way in from Home, beside the harnesses' own card; only while the catalog lists a harness. */}
-        <RunCodingAgent className={PLACE.code} />
         {burn.node ? <div className={PLACE.burn}>{burn.node}</div> : null}
         {/* Each card below renders nothing when it has nothing to show (user 2026-11-06); elsewhere (Weave) they keep
             their quiet states. */}

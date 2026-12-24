@@ -173,6 +173,7 @@ mod tests {
             status,
             message: "refused".into(),
             retryable: false,
+            headers: Default::default(),
         }))
         .kind
     }
