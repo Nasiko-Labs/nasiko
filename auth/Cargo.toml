@@ -31,3 +31,5 @@ serde_json = { workspace = true }
 base64 = { workspace = true }
 # Generates the throwaway Ed25519 keypair the assertion tests sign with.
 ring = { workspace = true }
+# Integration tests that need a live PostgreSQL database (marked #[ignore]).
+sqlx = { workspace = true }
