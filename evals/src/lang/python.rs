@@ -207,6 +207,11 @@ fn project_dir(paths: &[String]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether `paths` hold a Python marker at the repository root.
+pub(crate) fn is_root_project(paths: &[String]) -> bool {
+    paths.iter().any(|p| is_root_marker(p))
+}
+
 fn is_root_marker(path: &str) -> bool {
     !path.contains('/')
         && (PACKAGE_FILES.contains(&path)
