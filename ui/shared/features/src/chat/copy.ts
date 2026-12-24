@@ -359,19 +359,9 @@ export const copy = {
   statusWriting: 'Writing the reply…',
   answeredBy: 'Answered by the Orchestrator',
   answeredByUsing: (agents: string) => `Answered by the Orchestrator, using ${agents}`,
-  statusUsing: (tool: string) => `Using ${tool}…`,
-  /** "Activity · 2 agents", "Activity · 2 tools", "Activity · 1 agent · 2 tools". */
-  activity: (agents: number, tools = 0) =>
-    `Activity · ${[
-      agents || !tools ? (agents === 1 ? '1 agent' : `${agents} agents`) : '',
-      tools ? (tools === 1 ? '1 tool' : `${tools} tools`) : '',
-    ]
-      .filter(Boolean)
-      .join(' · ')}`,
+  activity: (n: number) => (n === 1 ? 'Activity · 1 agent' : `Activity · ${n} agents`),
   activityFailed: (n: number) => `${n} failed`,
   agentsUsedLabel: 'Agents used',
-  toolsUsedLabel: 'Tools used',
-  agentsAndToolsUsedLabel: 'Agents and tools used',
   summaryRunning: 'Running',
   summaryCompleted: 'Completed',
   summaryFailed: 'Failed',
@@ -583,6 +573,19 @@ export const copy = {
   announceReply: (agent: string) => `Reply from ${agent} complete`,
   announceRequest: (agent: string) => `Approval requested by ${agent}`,
   announceFailed: 'The turn failed',
+  // The model and effort picked under the chat box (components/ChatModelSlot.tsx).
+  modelLabel: 'Model',
+  effortLabel: 'Effort',
+  useDefault: 'Use the default',
+  defaultMark: 'default',
+  effortDefault: 'Harness default',
+  agentDecides: 'This agent has its own model access. It decides the model.',
+  agentKeepsOwn: 'An agent with its own model access keeps its own.',
+  pickUnavailable: 'No longer available. The default runs.',
+  modelLoadFailed: "Couldn't load the model choices.",
+  effort: { low: 'Low', medium: 'Medium', high: 'High' } as Record<string, string>,
+  modelSaved: (model: string) => `Model set to ${model}. It applies from your next message.`,
+  effortSaved: (effort: string) => `Effort set to ${effort}. It applies from your next message.`,
   request: {
     header: 'The agent needs you',
     requestedBy: 'Requested by',
