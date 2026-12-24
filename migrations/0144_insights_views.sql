@@ -25,6 +25,9 @@
 -- DB per test) can both pass the NOT EXISTS check, so the loser's duplicate is ignored.
 DO $$ BEGIN
     IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'insights_ro') THEN
+        IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = current_user AND (rolsuper OR rolcreaterole)) THEN
+            RAISE EXCEPTION 'role insights_ro is missing and % lacks CREATEROLE: an admin must run CREATE ROLE insights_ro NOLOGIN; GRANT insights_ro TO %; first', current_user, current_user;
+        END IF;
         CREATE ROLE insights_ro NOLOGIN;
     END IF;
 EXCEPTION WHEN duplicate_object OR unique_violation THEN
@@ -35,7 +38,9 @@ END $$;
 -- insights_ro` inside the read-only transaction, so it must be a member of it.
 -- Same race as above on pg_auth_members.
 DO $$ BEGIN
-    GRANT insights_ro TO CURRENT_USER;
+    IF NOT pg_has_role(current_user, 'insights_ro', 'MEMBER') THEN
+        GRANT insights_ro TO CURRENT_USER;
+    END IF;
 EXCEPTION WHEN duplicate_object OR unique_violation THEN
     NULL;
 END $$;
