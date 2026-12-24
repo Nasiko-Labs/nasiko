@@ -4086,7 +4086,7 @@ pub(crate) fn normalize_agent_event(data: &str, task_id: &str, context_id: &str)
 }
 
 /// The dashboard and insights tools the orchestrator calls through `cp_call_tool`; they surface
-/// under their own names. Mirrors `ee/server/src/dashboard_cp_tools.rs` (oss cannot depend on ee).
+/// under their own names. Mirrors the names the server build registers; this crate cannot import them.
 const BUILTIN_TOOL_NAMES: &[&str] = &[
     "tool_spec_list",
     "dashboard_list",

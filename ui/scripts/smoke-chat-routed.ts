@@ -325,8 +325,8 @@ async function runOnce(client: Client, args: Args): Promise<Run> {
     const parts = frames.flatMap(dataParts)
     traceId = (parts.find((p) => p.type === 'trace_meta')?.trace_id as string | undefined) ?? null
     const agents = parts
-        .filter((p) => p.type === 'tool_call' && typeof p.agent === 'string')
-        .map((p) => String(p.agent))
+      .filter((p) => p.type === 'tool_call' && typeof p.agent === 'string')
+      .map((p) => String(p.agent))
     if (!agents.includes(EXPECTED_AGENT))
       throw new Failure(
         'agent',

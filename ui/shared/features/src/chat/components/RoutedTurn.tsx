@@ -110,8 +110,8 @@ function RoutedStatusLine({ live, now: fixed }: { live: LiveTurn; now?: number }
             )
           : copy.statusUsing(line.tool)
         : line.kind === 'writing'
-        ? copy.statusWriting
-        : copy.statusWorking
+          ? copy.statusWriting
+          : copy.statusWorking
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
   return <WaitingLine label={text} secs={secs} testId="routed-status" />
 }
@@ -367,7 +367,9 @@ export function Activity({
                 key={`tool-${r.name}`}
                 row={r}
                 live={live}
-                excerpt={[...r.calls].reverse().find((c) => c.detail && c.status !== 'running')?.detail}
+                excerpt={
+                  [...r.calls].reverse().find((c) => c.detail && c.status !== 'running')?.detail
+                }
                 agents={undefined}
                 traceId={null}
               />
