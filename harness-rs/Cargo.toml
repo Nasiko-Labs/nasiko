@@ -15,7 +15,7 @@ path = "src/lib.rs"
 nasiko-react-agent = { workspace = true }
 nasiko-harness-tools = { workspace = true }
 nasiko-types = { workspace = true }
-agent-client-protocol = { workspace = true, features = ["stdio"] }
+agent-client-protocol = { workspace = true }
 rig-core = { workspace = true }
 tokio = { workspace = true }
 tokio-util = { workspace = true }

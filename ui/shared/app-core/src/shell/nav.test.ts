@@ -24,7 +24,6 @@ describe('nav items', () => {
     // Enterprise only (docs/requirements/budgets.md), so the item is an EE nav patch, not a core item.
     expect(now.filter((n) => !OLD_NAV.some((o) => o.to === n.to))).toEqual([
       { to: '/', label: 'Home', shared: false },
-      { to: '/code', label: 'Coding sessions', shared: false },
       { to: '/workflows', label: 'Workflows', shared: false },
       { to: '/flows', label: 'Flows', shared: false },
       { to: '/evals', label: 'Evals', shared: false },
@@ -51,7 +50,6 @@ describe('nav items', () => {
     expect(NAV_ITEMS.map((n) => n.label)).toEqual([
       'Home',
       'Chat',
-      'Coding sessions',
       'Agents',
       'Coding harnesses',
       'Workflows',
@@ -96,9 +94,6 @@ describe('nav items', () => {
     expect(activeItem('/agents/5eed0000-0000-4000-8000-000000000001')?.label).toBe('Agents')
     expect(activeItem('/sessions/abc')?.label).toBe('Sessions')
     expect(activeItem('/chat/abc')?.label).toBe('Chat')
-    // A coding session's workspace is Code's, never Chat's.
-    expect(activeItem('/code/abc')?.label).toBe('Coding sessions')
-    expect(activeItem('/code')?.label).toBe('Coding sessions')
     expect(activeItem('/tokenops')?.label).toBe('Monitor')
     expect(activeItem('/')?.label).toBe('Home')
     expect(activeItem('/status')).toBeUndefined()

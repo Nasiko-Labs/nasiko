@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use agent_client_protocol::v1::schema::{
+use agent_client_protocol::schema::v1::{
     ContentChunk, SessionUpdate, ToolCall, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields,
     ToolKind,
 };

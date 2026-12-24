@@ -16,9 +16,6 @@ pub trait CpExtraTools: Send + Sync {
     fn definitions(&self) -> Vec<Value>;
     /// Runs `name` as `user_id`. `None` when the name is not this provider's.
     async fn call(&self, user_id: Uuid, name: &str, args: Value) -> Option<Result<Value, String>>;
-    fn search_hint(&self) -> Option<String> {
-        None
-    }
 }
 
 /// Feature admission for the built-in control-plane tools that write or run workflows

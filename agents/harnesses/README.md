@@ -13,25 +13,16 @@ stdio. Sandboxes are reached only over the network, so each image runs `harness-
   attached the shim buffers the harness's output (`--buffer-lines`, default 10000) and flushes it,
   in order, on the next attach. When full it drops the oldest notifications first and never drops a
   frame carrying an `id`, so permission prompts (`session/request_permission`) survive.
-- Requests from the harness to the client (a frame with both `method` and `id`:
-  `session/request_permission`, `fs/*`, `terminal/*`) are delivered at least once; notifications
-  and responses at most once. A request given to a client that disconnects or is replaced before
-  its answer reaches the shim is given to the next client again, before anything else and in the
-  order the requests were first sent. So a client may be given a request it already acted on (its
-  answer was lost with the socket) and must expect that. A response with the request's id, from
-  any client, settles it. A new harness process starts with no pending requests, and once the
-  harness has exited its requests are not given out again.
-- `GET /healthz` returns 200 `{"child":"running","attached":bool,"buffered":n,"unanswered":n}`
-  (`buffered`: frames no client has been given; `unanswered`: requests waiting for a client's
-  answer), or 503 once the harness has exited. When the harness exits the shim closes the socket
-  with 1011 and exits with the harness's code.
+- `GET /healthz` returns 200 `{"child":"running","attached":bool,"buffered":n}`, or 503 once the
+  harness has exited. When the harness exits the shim closes the socket with 1011 and exits with the
+  harness's code.
 - A repeated `initialize` is answered by the shim. A sandbox resume means a fresh client that
   re-sends `initialize` to a harness that is already initialised. The shim caches the child's
   response to the first `initialize`, answers any later one from that cache (with the new request
   id), and does not forward it to the child.
 - If the harness's stdout closes while it is still running, or one line exceeds 64 MiB, the shim
   terminates it and exits 1. A client that stops answering WebSocket pings (every 20 s) is
-  detached; its undelivered frames stay buffered and its unanswered requests go to the next client.
+  detached; its undelivered frames stay buffered.
 - Optional auth: if `HARNESS_SHIM_TOKEN` is set, `/acp` requires `Authorization: Bearer <token>`
   (401 otherwise). Unset means open, relying on network isolation.
 - The command comes from `-- <cmd> args` or `HARNESS_CMD`; the images set `HARNESS_CMD`. It is
@@ -105,7 +96,7 @@ just build-harness-images [TAG]   # needs the x86_64-unknown-linux-musl target a
 On macOS the musl cross-link needs `musl-cross` or `cargo-zigbuild`.
 
 Harness and adapter versions are pinned in each Dockerfile (`ARG`s) and passed by the recipe:
-OpenCode `1.19.5`; Claude Code `2.1.337` with `@agentclientprotocol/claude-agent-acp` `0.115.1`; Codex
+OpenCode `1.19.5`; Claude Code `2.1.312` with `@zed-industries/claude-code-acp` `0.16.2`; Codex
 `0.165.0` with `@zed-industries/codex-acp` `0.16.0` (npm releases current when pinned). Bump them
 together in the Dockerfile and the recipe.
 

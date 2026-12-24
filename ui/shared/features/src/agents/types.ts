@@ -16,16 +16,7 @@ import type { components } from '@nasiko/data-access/schema.gen'
 
 type S = components['schemas']
 
-/**
- * A `GET /api/agents` row. The generated spec predates `workload_kind` and `harness_id` (catalog/models.rs `Agent`,
- * nasiko-cloud-rs eadcdae1c), so they are added here, optional: an older server sends neither.
- */
-export type Agent = S['Agent'] & {
-  /** `agent` (the column default), `external`, or `harness` for a user's own harness agent (sessions/own_agent.rs). */
-  workload_kind?: string
-  /** The harness a `harness` agent runs sessions of (an id from `GET /api/harnesses`); null for every other agent. */
-  harness_id?: string | null
-}
+export type Agent = S['Agent']
 export type AgentDetailResponse = S['AgentDetailResponse']
 export type AgentVersion = S['AgentVersion']
 export type DeploymentRow = S['DeploymentRow']

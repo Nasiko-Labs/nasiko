@@ -503,8 +503,7 @@ function EditorForm({
             <Select
               value={form.provider}
               onValueChange={(p) => {
-                // In every key mode: a default name left behind would replace another provider's key.
-                if (form.newKeyName === defaultSecretName(form.provider))
+                if (form.keyMode === 'add' && form.newKeyName === defaultSecretName(form.provider))
                   setKeyName(defaultSecretName(p))
                 setValue('provider', p, { shouldDirty: true })
               }}

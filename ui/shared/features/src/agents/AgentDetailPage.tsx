@@ -312,20 +312,6 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
           {copy.stoppedByOwner}
         </p>
       ) : null}
-      {/* A workspace admin manages a member's agent without access to call it; access is a grant they give themselves. */}
-      {agent.canManage && !agent.canInvoke && !agent.isHarness ? (
-        <p role="note" className="text-sm text-muted-foreground">
-          {copy.manageNotInvoke}{' '}
-          <Button
-            variant="link"
-            className="h-auto p-0 align-baseline"
-            onClick={() => setTab('access')}
-          >
-            {copy.tabAccess}
-          </Button>{' '}
-          {copy.manageNotInvokeTail}
-        </p>
-      ) : null}
       {/* Under the header on every tab: what Parked means, and Start (in the header) or Always on for a manager. */}
       {display === 'parked' ? (
         // A note, not the primitive's `alert`: it explains a state, nothing just went wrong.
@@ -406,11 +392,7 @@ function AgentDetail({ id, tab }: { id: string; tab?: string }) {
         {/* The owner's or a superuser's view only: the server answers anyone else {available:false} (plans/feat-deploy.md §6). */}
         {allowed.includes('builds') ? (
           <TabsContent value="builds" className="pt-3">
-            <AgentBuildsTab
-              agentId={agent.id}
-              agentName={agent.name}
-              canChangeCode={agent.canChangeCode}
-            />
+            <AgentBuildsTab agentId={agent.id} agentName={agent.name} />
           </TabsContent>
         ) : null}
         {allowed.includes('mcp') ? (
@@ -512,15 +494,13 @@ function Header({
         stepper={stepper}
         actions={
           <>
-            {agent.canInvoke ? (
-              <TryItLink
-                id={agent.id}
-                name={agent.displayName}
-                display={display}
-                harness={agent.isHarness}
-                variant="default"
-              />
-            ) : null}
+            <TryItLink
+              id={agent.id}
+              name={agent.displayName}
+              display={display}
+              harness={agent.isHarness}
+              variant="default"
+            />
             {agent.canManage ? (
               <LifecycleButtons flow={flow} display={display} name={agent.displayName} collapse />
             ) : null}

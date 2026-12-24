@@ -85,11 +85,6 @@ export const HARNESS_MOCK_VARIANTS = [
   'pending-fail',
   'pending-flaky',
   'transcribe-unconfigured',
-  'coding-off',
-  'coding-not-ready',
-  'coding-session',
-  'coding-turn-running',
-  'coding-agents-working',
   // LLM router page variants; same reason.
   'router-empty',
   'router-409',

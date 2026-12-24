@@ -15,11 +15,11 @@ import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/t
 import { fmtCostPerOp, fmtLatency, fmtTokens } from '@nasiko/ui/lib/format'
 import { useCopy } from '@nasiko/ui/lib/useCopy'
 import { cn } from '@nasiko/ui/lib/utils'
-import { copy } from '../copy'
+import { copy, errorCopy } from '../copy'
 import { docAnchor } from '../copyDetails'
 import { tuning } from '../tuning'
 import type { ChatRefusal } from '@nasiko/app-core/edition/edition'
-import { errorWords, type ChatError } from '../errors'
+import type { ChatError } from '../errors'
 import type { TurnUsage } from '../format'
 import { DISCLOSE, TOUCH } from './turnStyles'
 
@@ -179,7 +179,6 @@ export function ErrorNotice({
   links,
   details,
   refusal,
-  harness,
 }: {
   error: ChatError
   actions: NoticeAction[]
@@ -187,10 +186,8 @@ export function ErrorNotice({
   details?: string
   /** A layer's words for a failure it recognises (the `chatRefusal` slot), in place of the key's. */
   refusal?: ChatRefusal | null
-  /** A coding session's harness, by its display name, for the words that name it (`errorWords`). */
-  harness?: string
 }) {
-  const c = refusal ?? errorWords(error, harness)
+  const c = refusal ?? errorCopy[error.key]
   // The server's reason is the notice's second line (NAS-1624): it says what went wrong when the key's words can't.
   // A layer's refusal words already say it, so its detail stays under Details.
   const said = refusal ? refusal.detail : error.serverDetail

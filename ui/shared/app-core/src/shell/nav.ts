@@ -8,7 +8,6 @@
  */
 import {
   Bot,
-  CodeXml,
   Cloud,
   DollarSign,
   FlaskConical,
@@ -49,7 +48,6 @@ export interface NavItem {
   to:
     | '/'
     | '/chat'
-    | '/code'
     | '/agents'
     | '/providers'
     | '/router'
@@ -74,9 +72,6 @@ export const NAV_ITEMS: readonly NavItem[] = [
   // Home, then Chat on its own, ahead of Fleet (user request 2026-11-05).
   { to: '/', label: copy.nav.home, icon: House, group: 'work', shared: false },
   { to: '/chat', label: copy.nav.chat, icon: MessageSquare, group: 'work', shared: false },
-  // Coding sessions' one home (`/code`, `/code/<id>`), right under Chat. Hidden while the harness catalog lists none
-  // (sessions off or not set up): the `_app` layout's `useCodeNavHidden`.
-  { to: '/code', label: copy.nav.code, icon: CodeXml, group: 'work', shared: false },
   // plans/feat-deploy.md §3: Deploy and Builds are Agents' sub-pages (its sub-nav and "Deploy an agent").
   {
     to: '/agents',

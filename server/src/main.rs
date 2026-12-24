@@ -186,13 +186,7 @@ async fn main() {
     tracing::info!("nasiko-server (OSS) listening on {bind}");
     // Peer addresses (for per-address limits), an idle-connection limit and a drain on SIGTERM:
     // see `serve` and `shutdown`.
-    nasiko_server::serve::serve(listener, app, shutdown.clone(), grace).await;
-    // Background phases are no requests: let them give their sessions up before the runtime goes,
-    // within the grace the pod is given.
-    nasiko_server::sessions::background::wait_for_release(
-        nasiko_server::sessions::background::release_wait(shutdown.grace_left(grace)),
-    )
-    .await;
+    nasiko_server::serve::serve(listener, app, shutdown, grace).await;
     tracing::info!("nasiko-server stopped");
 }
 

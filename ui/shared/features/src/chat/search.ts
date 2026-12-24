@@ -7,14 +7,11 @@ import { CHAT_PAGE_VARIANT_KEYS, CHAT_SCENARIO_KEYS } from './scenarioKeys'
  * - `agent` keeps its presence whatever its value: the router's JSON search parser turns
  *   `?agent=123` into a number and `?agent=true` into a boolean, and a blank, oversized or
  *   non-string value must show the banner, never fall back to another kind of chat (DX-1, G-16).
- * - `harness` (a harness's catalog id) is read only to send `/chat?harness=<id>` on to Code's launcher, where coding
- *   sessions start (the route redirects; `?agent=` decides first).
  * - `auto` arrives as the number 1 through that parser (`main.tsx`), or as '1'.
  * `mock` and `debug` are dev/mock aids; they survive the create and opt-in navigations (DX-A2).
  */
 export const chatSearchSchema = z.object({
   agent: z.optional(z.unknown()),
-  harness: z.optional(z.unknown()),
   auto: opt(z.union([z.literal(1), z.literal('1')])),
   // Kept raw so an unknown value can be named in the dev banner (DX-7); isChatScenario checks it.
   mock: opt(z.string().check(z.maxLength(200))),

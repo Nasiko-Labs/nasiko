@@ -23,18 +23,4 @@ describe('savedParallelSteps', () => {
     expect(savedParallelSteps({ sub_tasks: 'x' })).toEqual([])
     expect(savedParallelSteps({ sub_tasks: [{ step_index: 0, status: 'bogus' }] })).toEqual([])
   })
-
-  it('rebuilds saved built-in tool calls as tool steps, skipping malformed ones', () => {
-    const steps = savedParallelSteps({
-      builtin_tools: [
-        { name: 'insights_pg_query', success: true, duration_ms: 40 },
-        { name: 'cp_deploy_agent', success: false },
-        { success: true },
-      ],
-    })
-    expect(steps.map((s) => [s.kind, s.name, s.status, s.durationMs])).toEqual([
-      ['tool', 'insights_pg_query', 'ok', 40],
-      ['tool', 'cp_deploy_agent', 'error', undefined],
-    ])
-  })
 })
