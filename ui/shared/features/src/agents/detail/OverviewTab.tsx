@@ -136,29 +136,33 @@ function Summary({ agent, onViewDetails }: { agent: AgentView; onViewDetails: ()
 
 /**
  * Laid out as Details' facts (label, then value): the routing sentence with its config and source beneath, then whose
- * key pays. Shown only when routing is configured, and only to who may read it (`RoutingCard`'s rule: whoever manages
- * the agent).
+ * key pays. Shown only when routing is configured, and only to who may read it (`RoutingCard`'s rule: the owner or a
+ * superuser).
  */
 function RoutingFacts({ agent }: { agent: AgentView }) {
   const me = useQuery(meQuery).data
   const owner = !!me?.sub && me.sub === agent.ownerId
-  const reader = agent.canManage
+  const reader = owner || !!me?.is_superuser
   const r = useAgentRouting(agent.id, reader).data
-  if (!reader || !r || (!r.llm_config && !r.pinned_model)) return null
-  const key = keySource(r.llm_config)
-  const from = sourceLabel(r.source, owner)
+  if (!reader || !r || (!r.llm_config && !r.pinned_model && !r.granted)) return null
+  const key = keySource(r.llm_config, r.granted)
+  const from = sourceLabel(r.source, owner, !!r.granted)
   return (
     <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 border-t pt-3 text-sm">
       <dt className="text-muted-foreground">{routerCopy.cardTitle}</dt>
       <dd className="min-w-0">
-        {routingSentence(r.llm_config, r.pinned_model).full}
+        {routingSentence(r.llm_config, r.pinned_model, r.granted).full}
         <span className="block text-xs text-muted-foreground">
           {r.llm_config ? `${r.llm_config.name} · ${from}` : from}
         </span>
       </dd>
       <dt className="text-muted-foreground">{routerCopy.colKey}</dt>
       <dd className="min-w-0">
-        {key.kind === 'user' ? routerCopy.yourKey(key.secret) : routerCopy.platformKey}
+        {key.kind === 'user'
+          ? routerCopy.yourKey(key.secret)
+          : key.kind === 'granted'
+            ? routerCopy.providedKey
+            : routerCopy.platformKey}
       </dd>
     </dl>
   )

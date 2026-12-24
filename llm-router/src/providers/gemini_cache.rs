@@ -229,6 +229,7 @@ async fn create(
             status: status.as_u16(),
             message: resp.text().await.unwrap_or_default(),
             retryable: false,
+            headers: Default::default(),
         });
     }
     let created: Value = resp

@@ -226,7 +226,12 @@ async fn chat_attempts(
         let mut work_cfg = attempt.clone();
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
-            log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
+            log.start(
+                &attempt.provider,
+                &attempt.model,
+                attempt.platform_paid,
+                attempt.key_grant.as_ref(),
+            );
             let ends = attempt_deadline(deadline, total - i);
             match within_attempt_budget(&attempt.model, ends, provider.chat(&work_req, &work_cfg))
                 .await
@@ -285,7 +290,11 @@ impl Failures {
     fn note(&mut self, attempt: &ResolvedConfig, err: ProviderError) -> Option<GatewayError> {
         let ends_chain = ends_the_chain(&err);
         let rejected = matches!(err, ProviderError::Rejected(_));
-        let key_owner = KeyOwner::of(attempt.platform_paid, attempt.custom_endpoint.is_some());
+        let key_owner = if attempt.key_grant.is_some() {
+            KeyOwner::Granted
+        } else {
+            KeyOwner::of(attempt.platform_paid, attempt.custom_endpoint.is_some())
+        };
         let err = super::rejected_key_error(&err, &attempt.provider, key_owner)
             .unwrap_or_else(|| GatewayError::from(err));
         self.last_timeout = match &err {
@@ -373,7 +382,12 @@ async fn chat_stream_attempts(
         let mut work_cfg = attempt.clone();
         let mut applied: Vec<ParamFix> = Vec::new();
         loop {
-            log.start(&attempt.provider, &attempt.model, attempt.platform_paid);
+            log.start(
+                &attempt.provider,
+                &attempt.model,
+                attempt.platform_paid,
+                attempt.key_grant.as_ref(),
+            );
             let ends = attempt_deadline(deadline, total - i);
             match within_attempt_budget(
                 &attempt.model,
@@ -643,12 +657,12 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
             tracing::warn!(%entry, "skipping fallback: no api key available");
             continue;
         }
-        // Same-provider fallbacks reuse the primary's key (and payer); cross-provider
-        // fallbacks always use the platform key.
-        let platform_paid = if provider == primary.provider {
-            primary.platform_paid
+        // Same-provider fallbacks reuse the primary's key (and payer, and the grant it came
+        // from); cross-provider fallbacks always use the platform key.
+        let (platform_paid, key_grant) = if provider == primary.provider {
+            (primary.platform_paid, primary.key_grant.clone())
         } else {
-            true
+            (true, None)
         };
         // A same-provider fallback inherits the primary's endpoint, so a custom
         // provider's own fallback still targets it in the same dialect; a
@@ -682,6 +696,7 @@ pub(crate) fn build_attempts(primary: &ResolvedConfig, cfg: &GatewayConfig) -> V
             is_discovered_agent: primary.is_discovered_agent,
             compress_enabled: primary.compress_enabled,
             agent_id: primary.agent_id.clone(),
+            key_grant,
         });
     }
     attempts
@@ -731,6 +746,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         }
     }
 
@@ -761,6 +777,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -815,6 +832,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         let mut req = chat_req();
         let mut cfg = primary("openai", vec![]); // temperature: Some(0.3)
@@ -849,6 +867,7 @@ mod tests {
                 status: 401,
                 message: json!({ "error": { "code": "invalid_api_key" } }).to_string(),
                 retryable: false,
+                headers: Default::default(),
             },
             &mut req,
             &mut cfg,
@@ -897,6 +916,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         let mut req = chat_req();
         let mut cfg = primary("openai", vec![]);
@@ -1055,6 +1075,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         };
         let req: ChatRequest =
             serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
@@ -1137,6 +1158,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         };
         let req: ChatRequest =
             serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
@@ -1258,6 +1280,7 @@ mod tests {
             })
             .to_string(),
             retryable: false,
+            headers: Default::default(),
         };
         let mut req = chat_req();
         let mut cfg = primary("openai", vec![]);
@@ -1530,6 +1553,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         };
         let req: ChatRequest = serde_json::from_value(json!({
             "temperature": 0.7,
@@ -1583,6 +1607,7 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
+            key_grant: None,
         };
         let req: ChatRequest =
             serde_json::from_value(json!({ "messages": [{ "role": "user", "content": "hi" }] }))
@@ -1603,6 +1628,7 @@ mod tests {
             status,
             message: body.into(),
             retryable: false,
+            headers: Default::default(),
         }
     }
 
@@ -2269,7 +2295,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_rejected_key_says_whose_key_it_was_and_is_a_400_no_sdk_retries() {
+    async fn a_rejected_key_says_whose_key_it_was_and_stays_a_502() {
         let mut openai = mockito::Server::new_async().await;
         let refused =
             json!({"error": {"message": "Incorrect API key provided: sk-..."}}).to_string();
@@ -2279,7 +2305,7 @@ mod tests {
         let err = execute_chat(&reqwest::Client::new(), &cfg, &platform, &hi())
             .await
             .unwrap_err();
-        assert_eq!(err.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(err.status(), axum::http::StatusCode::BAD_GATEWAY);
         assert_eq!(
             err.to_string(),
             "Upstream LLM error: provider 'openai' rejected this server's API key (HTTP 401). \
@@ -2305,6 +2331,7 @@ mod tests {
             status: 400,
             message: "API key not valid. Please pass a valid API key.".into(),
             retryable: false,
+            headers: Default::default(),
         };
         assert!(!ends_the_chain(&bad_key));
     }

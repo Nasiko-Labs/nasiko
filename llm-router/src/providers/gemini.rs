@@ -108,7 +108,9 @@ impl GeminiProvider {
         request: &GeminiRequest,
         cfg: &ResolvedConfig,
     ) -> Option<gemini_cache::CachedRequest> {
-        if !self.explicit_cache {
+        // A granted key's calls never create a cache: it stores prompt content at the provider
+        // and is billed outside the price list.
+        if !self.explicit_cache || cfg.key_grant.is_some() {
             return None;
         }
         let fallback;
@@ -147,11 +149,13 @@ async fn require_success(resp: reqwest::Response) -> Result<reqwest::Response, P
     if status.is_success() {
         return Ok(resp);
     }
+    let headers = resp.headers().clone();
     let text = resp.text().await.unwrap_or_default();
     Err(ProviderError::Status {
         status: status.as_u16(),
         message: text,
         retryable: status.as_u16() == 429 || status.is_server_error(),
+        headers: Box::new(headers),
     })
 }
 
@@ -211,6 +215,7 @@ impl ProviderClient for GeminiProvider {
                         status,
                         message: message.to_string(),
                         retryable: status == 429 || status >= 500,
+                        headers: Default::default(),
                     });
                     return;
                 }
@@ -375,6 +380,7 @@ impl ProviderClient for GeminiProvider {
                     status: status.as_u16(),
                     message: text,
                     retryable: status.as_u16() == 429 || status.is_server_error(),
+                    headers: Default::default(),
                 });
             }
 
@@ -446,6 +452,7 @@ impl GeminiProvider {
                 status: status.as_u16(),
                 message: text,
                 retryable: status.as_u16() == 429 || status.is_server_error(),
+                headers: Default::default(),
             });
         }
         let value: Value = resp
@@ -1159,6 +1166,7 @@ mod tests {
             is_coding_agent: false,
             coding_integration: None,
             is_discovered_agent: false,
+            key_grant: None,
         }
     }
 
