@@ -852,7 +852,7 @@ impl EventStore {
     }
 
     /// INS-12: adds the `tool_calls` batches tiered before `tool_calls_daily` existed
-    /// (listed by migration 0145) to it, read back from Lance. Each chunk's rollup and its
+    /// (listed by migration 0146) to it, read back from Lance. Each chunk's rollup and its
     /// removal from the list commit together, so a crash repeats no batch and skips none.
     async fn backfill_tool_calls_daily(&self) -> Result<u64> {
         let mut done: u64 = 0;
@@ -2175,7 +2175,7 @@ impl EventStore {
     }
 }
 
-/// Adds the tool calls in the CTE `gone` to `tool_calls_daily` (INS-12, migration 0145):
+/// Adds the tool calls in the CTE `gone` to `tool_calls_daily` (INS-12, migration 0146):
 /// the tiering batch's deleted hot rows, or a backfilled batch read back from Lance.
 const TOOL_CALLS_DAILY_UPSERT: &str = "INSERT INTO tool_calls_daily AS d (day, user_id, agent_id,
          agent_name, tool_kind, tool_name, status, calls, failures, total_ms, timed_calls)

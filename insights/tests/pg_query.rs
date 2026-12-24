@@ -286,7 +286,7 @@ async fn a_member_cannot_switch_the_scope_from_sql() {
     assert_eq!(count(&db, &Scope::member(a)).await, 2);
 }
 
-/// Migration 0144 promises each `insights.*` view is exactly one `spec::PG_VIEWS` entry, column
+/// Migration 0145 promises each `insights.*` view is exactly one `spec::PG_VIEWS` entry, column
 /// for column; the descriptions and the catalog are generated from the spec, so a column the
 /// view lacks (or types differently) would be advertised to agents and then fail. Every view
 /// in the schema has an entry, and each entry's columns are the view's, in order, same types.

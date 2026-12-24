@@ -359,9 +359,19 @@ export const copy = {
   statusWriting: 'Writing the reply…',
   answeredBy: 'Answered by the Orchestrator',
   answeredByUsing: (agents: string) => `Answered by the Orchestrator, using ${agents}`,
-  activity: (n: number) => (n === 1 ? 'Activity · 1 agent' : `Activity · ${n} agents`),
+  statusUsing: (tool: string) => `Using ${tool}…`,
+  /** "Activity · 2 agents", "Activity · 2 tools", "Activity · 1 agent · 2 tools". */
+  activity: (agents: number, tools = 0) =>
+    `Activity · ${[
+      agents || !tools ? (agents === 1 ? '1 agent' : `${agents} agents`) : '',
+      tools ? (tools === 1 ? '1 tool' : `${tools} tools`) : '',
+    ]
+      .filter(Boolean)
+      .join(' · ')}`,
   activityFailed: (n: number) => `${n} failed`,
   agentsUsedLabel: 'Agents used',
+  toolsUsedLabel: 'Tools used',
+  agentsAndToolsUsedLabel: 'Agents and tools used',
   summaryRunning: 'Running',
   summaryCompleted: 'Completed',
   summaryFailed: 'Failed',

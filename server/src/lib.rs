@@ -45,6 +45,7 @@ pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
 pub mod hitl;
+pub mod insights;
 pub mod invalidation;
 pub mod llm_configs;
 pub mod llm_router;
@@ -458,6 +459,7 @@ where
         .merge(onboarding::router())
         .merge(assessment::router(assessment_limiter))
         .merge(overview::router(state.clone()))
+        .merge(insights::router())
         .merge(activity::router())
         .merge(coding_agent_onboarding::router())
         .merge(sessions::router())

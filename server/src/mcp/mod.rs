@@ -12,6 +12,7 @@ pub mod managed_reach;
 pub mod openapi;
 pub(crate) mod search_sync;
 mod service;
+pub mod user_policy;
 pub mod wiring;
 
 use axum::{
