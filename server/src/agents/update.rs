@@ -96,7 +96,7 @@ pub(crate) struct UpdateAgentForm {
     responses(
         (status = 202, description = "Build queued", body = UpdateAgentResponse),
         (status = 400, description = "Invalid version/strategy or parking_policy, non-.zip or empty source, or an unreadable upload"),
-        (status = 403, description = "Caller cannot manage this agent"),
+        (status = 403, description = "Caller cannot manage this agent, or `code_change_not_allowed`: only the owner or a superuser changes its code"),
         (status = 404, description = "No such agent"),
         (status = 409, description = "Version already exists or is not greater than current"),
         (status = 413, description = "Upload larger than 100 MiB"),
@@ -156,9 +156,11 @@ pub(crate) async fn update_agent(
         return StatusCode::NOT_FOUND.into_response();
     };
 
-    // Superusers bypass ACL; everyone else needs owner or explicit ACL grant.
     if !crate::acl::can_manage_agent(&state, &claims, agent_id).await {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !crate::acl::can_change_agent_code(&state, &claims, agent_id).await {
+        return crate::acl::code_change_not_allowed();
     }
 
     // Parse multipart fields.
@@ -406,6 +408,15 @@ pub(crate) async fn update_agent(
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     }
     state.wake_build_worker().await;
+    crate::acl::audit_change(
+        &state,
+        &claims,
+        crate::resource_audit::ResourceKind::Agent,
+        agent_id,
+        Some(agent_owner_id),
+        "agent.code.update",
+    )
+    .await;
 
     (
         StatusCode::ACCEPTED,
@@ -839,7 +850,7 @@ pub async fn execute_agent_update(
     responses(
         (status = 202, description = "Rollback queued", body = RollbackResponse),
         (status = 400, description = "Target version is not rollback-eligible"),
-        (status = 403, description = "Caller cannot manage this agent"),
+        (status = 403, description = "Caller cannot manage this agent, or `code_change_not_allowed`: only the owner or a superuser changes its code"),
         (status = 404, description = "No such agent, or no such target version"),
         (status = 409, description = "No eligible rollback version"),
         (status = 422, description = "Invalid JSON body"),
@@ -891,9 +902,11 @@ pub(crate) async fn rollback_agent(
         None => return StatusCode::NOT_FOUND.into_response(),
     };
 
-    // Superusers bypass ACL; everyone else needs owner or explicit ACL grant.
     if !crate::acl::can_manage_agent(&state, &claims, agent_id).await {
         return StatusCode::FORBIDDEN.into_response();
+    }
+    if !crate::acl::can_change_agent_code(&state, &claims, agent_id).await {
+        return crate::acl::code_change_not_allowed();
     }
 
     let reason = req.as_ref().and_then(|b| b.reason.clone());
@@ -1006,6 +1019,15 @@ pub(crate) async fn rollback_agent(
         return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
     }
     state.wake_build_worker().await;
+    crate::acl::audit_change(
+        &state,
+        &claims,
+        crate::resource_audit::ResourceKind::Agent,
+        agent_id,
+        Some(agent_owner_id),
+        "agent.code.rollback",
+    )
+    .await;
 
     (
         StatusCode::ACCEPTED,

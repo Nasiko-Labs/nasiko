@@ -84,6 +84,9 @@ pub struct AppState {
     /// Where a security-relevant change to a person's account is recorded for them to be told
     /// about. OSS wires `NoAccountNotices`; a distribution that can deliver replaces it.
     pub account_notices: Arc<dyn crate::account_notices::AccountNotices>,
+    /// Where a change to a resource by someone other than its owner is recorded. OSS wires
+    /// `NoResourceAudit`; a distribution with an audit trail replaces it.
+    pub resource_audit: Arc<dyn crate::resource_audit::ResourceAudit>,
     /// Told of every stored Agent X-ray report. OSS wires `NoReportAudit`, which records
     /// nothing; an edition with an audit trail installs its own into this cell (the build worker's
     /// clone of the state is taken before any composition root runs).
@@ -623,6 +626,10 @@ impl AppState {
             &config,
             Some(Arc::clone(&routing_backend)),
         );
+        mcp.authorizer = crate::mcp::managed_reach::ManagedConnectorAuthorizer::wrap(
+            mcp.authorizer.clone(),
+            auth.clone(),
+        );
         // Swap in the real, ContainerRuntime-backed endpoint refresher (Step
         // 13) — the gateway crate's own default is a no-op, since it has no
         // ContainerRuntime dependency by design.
@@ -675,6 +682,7 @@ impl AppState {
             spend_gate,
             workflow_call_gate: Arc::new(crate::workflow_call_gate::NoWorkflowCallGate),
             account_notices: Arc::new(crate::account_notices::NoAccountNotices),
+            resource_audit: Arc::new(crate::resource_audit::NoResourceAudit),
             xray_audit: Arc::new(crate::agents::xray::SwappableReportAudit::new(Arc::new(
                 crate::agents::xray::NoReportAudit,
             ))),
