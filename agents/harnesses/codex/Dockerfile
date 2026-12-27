@@ -56,8 +56,8 @@ COPY harness-supervisor /usr/local/bin/harness-supervisor
 ENV HOME=/workspace/home
 # No update-check opt-out is needed: the upgrade notice belongs to Codex's interactive terminal UI,
 # which never runs here (the adapter starts `codex app-server`). The provider and model arrive per
-# session as the server's harness profile: a `config.toml` the shim writes to `~/.codex` before the
-# harness starts (Codex derives its home from the session's HOME), so nothing is baked here.
+# session as the server's harness profile, in the `CODEX_CONFIG` variable the adapter reads when it
+# starts, so nothing is baked here and `~/.codex/config.toml` is the user's own.
 WORKDIR /workspace
 # Debian's nobody:nogroup, the uid the sandbox providers use; they own the /workspace mount.
 USER 65534:65534

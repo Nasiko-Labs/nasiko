@@ -3,8 +3,9 @@
 //!
 //! Per session it creates the session's directory (and, when the pod has a scratch area, the
 //! session's scratch directory in it), starts one `harness-shim` in handshake mode with that
-//! directory as its workspace and `HOME`, reports the session's resource use, and stops the shim
-//! when the platform suspends or releases the session. The platform tells it which port
+//! directory as its workspace, reports the session's resource use, and stops the shim when the
+//! platform suspends or releases the session. Every session has the same `HOME`, as a user's
+//! sessions of a harness do on their own machine. The platform tells it which port
 //! each session listens on: its placement record owns a session's port for the life of the
 //! session, so a port picked here could disagree with the one the platform dials.
 
@@ -24,6 +25,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 
 use crate::procstats::Sampler;
+use crate::workspace::HOME_DIR;
 
 /// Where the supervisor's API is served. A session's shim inherits it, and so knows the port it
 /// must never preview.
@@ -39,11 +41,6 @@ pub const DEFAULT_LISTEN: &str = "0.0.0.0:7001";
 const DEFAULT_SHIM_BINARY: &str = "/usr/local/bin/harness-shim";
 const DEFAULT_WORKSPACE_ROOT: &str = "/workspace";
 const DEFAULT_MAX_SESSIONS: usize = 8;
-
-/// A session's `HOME`, inside its directory. Everything the supervisor creates for a session lives
-/// under it: the shim's clone check (`workspace::needs_clone`) treats any other entry at the top of
-/// the directory as the user's content and would skip the session's repository.
-const SESSION_HOME: &str = "home";
 
 /// Runtime settings for [`run`].
 pub struct SupervisorConfig {
@@ -223,8 +220,16 @@ impl Supervisor {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// The session's directory: its shim's workspace and cwd, with `home/` inside. The id must
-    /// already have been checked to be one path segment.
+    /// The `HOME` of every session, beside their directories: what a user installs or sets in one
+    /// session (a skill, a plugin, a setting) is there in all of them. It is where the harness
+    /// images point `HOME`, and no session's to purge.
+    fn shared_home(&self) -> PathBuf {
+        self.config.workspace_root.join(HOME_DIR)
+    }
+
+    /// The session's directory: its shim's workspace and cwd. The supervisor puts nothing in it:
+    /// the shim's clone check (`workspace::needs_clone`) would take that for the user's content and
+    /// skip the session's repository. The id must already have been checked to be one path segment.
     fn session_dir(&self, id: &str) -> PathBuf {
         self.config.workspace_root.join(id)
     }

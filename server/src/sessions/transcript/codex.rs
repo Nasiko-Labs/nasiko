@@ -2,7 +2,7 @@
 //!
 //! Codex 0.172 runs a spawned subagent as a thread of its own and keeps every thread's rollout in
 //! `$CODEX_HOME/sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl`, the folder being the day the
-//! thread started; `CODEX_HOME` is `~/.codex` in a session (`sessions::profile`). codex-acp 2.13
+//! thread started; `CODEX_HOME` is unset in a session, so `~/.codex`. codex-acp 2.13
 //! names the child ACP session `<root session>:subagent:<thread id>`. Thread ids are UUIDv7, which
 //! carry when they were made, so the day folder comes from the id: that day in UTC, or the one
 //! either side of it for a sandbox whose clock keeps another time zone.
@@ -21,7 +21,7 @@ use super::entries::{CallAnswered, CallMade, TranscriptBuilder, blocks_text};
 use super::{TranscriptError, open_file};
 use crate::sessions::files::{BrowseError, Listing, ShimFiles};
 
-/// Where Codex keeps its rollouts, in the workspace (`HOME` is `<workspace>/home`).
+/// Where Codex keeps its rollouts, as the shim names them (`home` is the harness's `HOME`).
 const SESSIONS: &str = "home/.codex/sessions";
 /// What codex-acp puts between the root session and the thread in a child session's id.
 const SUBAGENT: &str = ":subagent:";

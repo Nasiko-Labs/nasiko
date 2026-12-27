@@ -8,7 +8,9 @@
 //! `nextChildSessionId`): the id itself, or `<agent id>:generation:<n>` for a later run of the same
 //! agent, which goes on in the same file. `<session>` is the turn's own ACP session id, which is the
 //! CLI's session id. `<cwd slug>` is the session's working directory as the CLI encodes it; it
-//! differs by provider, so every project folder is tried rather than the encoding copied.
+//! differs by provider, so every project folder is tried rather than the encoding copied. Where a
+//! user's sessions share a home there is one per session, so the session's own goes first
+//! ([`project_folders`]).
 //!
 //! Each line is one record. The conversation is the `user` and `assistant` records: a user record
 //! holds the subagent's task (or a later message to it) or the answers to its tool calls
@@ -21,9 +23,9 @@ use serde_json::Value;
 
 use super::entries::{CallAnswered, CallMade, TranscriptBuilder, blocks_text};
 use super::{TranscriptError, is_path_component, open_file};
-use crate::sessions::files::{BrowseError, ShimFiles};
+use crate::sessions::files::{BrowseError, Listing, ShimFiles};
 
-/// Where the CLI keeps its sessions' transcripts, in the workspace (`HOME` is `<workspace>/home`).
+/// Where the CLI keeps its sessions' transcripts, as the shim names them (`home` is the harness's `HOME`).
 const PROJECTS: &str = "home/.claude/projects";
 /// Most project folders tried for one transcript.
 const MAX_PROJECT_DIRS: usize = 32;
@@ -51,10 +53,26 @@ pub(super) fn transcript_path(project: &str, root: &str, agent_id: &str) -> Stri
     format!("{PROJECTS}/{project}/{root}/subagents/agent-{agent_id}.jsonl")
 }
 
-/// The transcript of agent `agent_id` of session `root`, opened: the first project folder that
-/// has it.
+/// The project folders to look in, at most [`MAX_PROJECT_DIRS`]: first those named after
+/// `own_folder`, the session's folder where several share a sandbox, which the CLI's slug keeps.
+pub(super) fn project_folders<'a>(projects: &'a Listing, own_folder: &str) -> Vec<&'a str> {
+    let (own, others): (Vec<&str>, Vec<&str>) = projects
+        .entries
+        .iter()
+        .filter(|entry| entry.kind == "dir" && is_path_component(&entry.name))
+        .map(|entry| entry.name.as_str())
+        .partition(|name| name.contains(own_folder));
+    own.into_iter()
+        .chain(others)
+        .take(MAX_PROJECT_DIRS)
+        .collect()
+}
+
+/// The transcript of agent `agent_id` of session `root`, opened: the first of the
+/// [`project_folders`] that has it.
 pub(super) async fn open(
     shim: &ShimFiles,
+    own_folder: &str,
     root: &str,
     agent_id: &str,
 ) -> Result<reqwest::Response, TranscriptError> {
@@ -65,13 +83,8 @@ pub(super) async fn open(
         }
         Err(e) => return Err(TranscriptError::Sandbox(e)),
     };
-    let folders = projects
-        .entries
-        .iter()
-        .filter(|entry| entry.kind == "dir" && is_path_component(&entry.name))
-        .take(MAX_PROJECT_DIRS);
-    for folder in folders {
-        let path = transcript_path(&folder.name, root, agent_id);
+    for folder in project_folders(&projects, own_folder) {
+        let path = transcript_path(folder, root, agent_id);
         if let Some(file) = open_file(shim, &path).await? {
             return Ok(file);
         }

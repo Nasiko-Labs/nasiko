@@ -1084,7 +1084,7 @@ fn responses_stream(item: Value) -> Response {
 
 /// Run the Codex harness image in the mode a session starts in (its Workspace access, which asks
 /// before every patch and every command its rules do not allow), its model making the scripted
-/// calls, its `config.toml` the one the harness profile renders.
+/// calls, its config the one the harness profile renders.
 async fn run_codex(scenarios: &[Scenario]) -> Wire {
     let port = serve(
         axum::Router::new()
@@ -1119,9 +1119,17 @@ fn codex_launch(port: u16) -> (Launch, PathBuf) {
     });
     let home = std::env::temp_dir().join(format!("nasiko-capture-home-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.toml"), &profile.files[0].content).unwrap();
+    let env: String = profile
+        .env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}\n"))
+        .collect();
+    let env_file = home.join("codex.env");
+    std::fs::write(&env_file, env).unwrap();
     let launch = docker_launch(&format!(
-        "-e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex --entrypoint codex-acp {}",
+        "--env-file {} -e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex \
+         --entrypoint codex-acp {}",
+        env_file.display(),
         home.display(),
         codex_image()
     ));

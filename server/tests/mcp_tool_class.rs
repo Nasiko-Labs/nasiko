@@ -142,7 +142,7 @@ async fn a_trusted_servers_hints_class_its_tools_and_an_override_wins() {
 
 #[tokio::test]
 #[serial]
-async fn only_a_workspace_admin_sets_trust_or_a_class() {
+async fn only_a_superuser_sets_trust_or_a_class() {
     let server = common::TestServer::start().await;
     let admin = init_admin(&server).await;
     let cid = connector_with_tools(&server).await;
@@ -171,41 +171,6 @@ async fn only_a_workspace_admin_sets_trust_or_a_class() {
     .await
     .unwrap();
     assert_eq!(refused.status(), 403);
-
-    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1::uuid")
-        .bind(&member)
-        .execute(&server.db)
-        .await
-        .unwrap();
-    let trusted = common::as_member(
-        server
-            .client
-            .put(server.url(&format!("/api/mcp/connectors/{cid}/hints-trust"))),
-        &member,
-        "bob",
-    )
-    .json(&json!({"trusted": true}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(trusted.status(), 200, "a workspace admin sets trust");
-    let class = common::as_member(
-        server
-            .client
-            .put(server.url(&format!("/api/mcp/connectors/{cid}/tools/nope/class"))),
-        &member,
-        "bob",
-    )
-    .json(&json!({"class": "read"}))
-    .send()
-    .await
-    .unwrap();
-    assert_eq!(
-        class.status(),
-        404,
-        "a workspace admin passes the class gate"
-    );
-
     let unknown_connector = put(
         &server,
         &format!("/api/mcp/connectors/{}/hints-trust", Uuid::new_v4()),
@@ -415,13 +380,13 @@ async fn a_lowered_agent_cap_holds_a_running_sessions_gateway_calls_to_it() {
     set("turn_mode", Some("plan")).await;
     assert_eq!(enforced().await, Ok(Some(SessionMode::Plan)));
 
-    // Raised again, the recorded mode is back in force; with no cap an unset agent still holds
-    // `auto` off (the default ceiling is `auto_edit`).
+    // Raised again, the recorded mode is back in force; with no cap, `auto` stands for an agent
+    // that never asks (DECISIONS #46: the ceiling with no cap is `auto`).
     set("turn_mode", Some("auto")).await;
     set("max_session_mode", Some("auto")).await;
     assert_eq!(enforced().await, Ok(Some(SessionMode::Auto)));
     set("max_session_mode", None).await;
-    assert_eq!(enforced().await, Ok(Some(SessionMode::AutoEdit)));
+    assert_eq!(enforced().await, Ok(Some(SessionMode::Auto)));
     server.cleanup().await;
 }
 
@@ -592,7 +557,7 @@ async fn the_stream_describes_a_connector_tool_from_the_rows_the_gate_classes_it
 #[tokio::test]
 #[serial]
 async fn a_gateway_call_in_a_turn_stream_gets_its_facts_from_the_database() {
-    use agent_client_protocol::schema::v1::{SessionUpdate, ToolCall, ToolCallStatus, ToolKind};
+    use agent_client_protocol::v1::schema::{SessionUpdate, ToolCall, ToolCallStatus, ToolKind};
     use futures::StreamExt as _;
     use nasiko_acp_client::{StopReason, TurnEvent};
     use nasiko_server::coding::sse::{StreamIds, frames};
@@ -625,6 +590,7 @@ async fn a_gateway_call_in_a_turn_stream_gets_its_facts_from_the_database() {
         context_id: "ctx-1".into(),
         agent: "claude-code".into(),
         files: None,
+        roots: Default::default(),
         approvals: None,
         mcp: Some(std::sync::Arc::new(GatewayCatalog {
             db: server.db.clone(),

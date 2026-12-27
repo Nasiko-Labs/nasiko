@@ -5,6 +5,7 @@
 use serde_json::{Value, json};
 
 use super::*;
+use crate::coding::modes::scope::WorkspaceRoots;
 
 fn call<'a>(kind: &'a str, input: &'a Value) -> CallInput<'a> {
     CallInput {
@@ -751,7 +752,7 @@ fn a_call_with_no_input_and_no_diff_has_no_view() {
 /// The view a call renders as, and the risk judged for it, as the event stream sends them.
 fn assess(kind: &str, input: &Value) -> (Value, Risk) {
     let rendered = render_args(&call(kind, input)).expect("a view");
-    let judged = risk(&rendered.asked, None);
+    let judged = risk(&rendered.asked, None, &WorkspaceRoots::default());
     (serde_json::to_value(&rendered.view).unwrap(), judged)
 }
 
@@ -863,7 +864,10 @@ fn a_sensitive_location_past_the_listed_twenty_is_still_judged() {
     let mut c = call("delete", &input);
     c.locations = &locations;
     let rendered = render_args(&c).unwrap();
-    assert_eq!(risk(&rendered.asked, None).severity, risk::Severity::High);
+    assert_eq!(
+        risk(&rendered.asked, None, &WorkspaceRoots::default()).severity,
+        risk::Severity::High
+    );
 }
 
 #[test]
@@ -984,7 +988,7 @@ fn a_command_with_a_patch_in_a_heredoc_is_a_command_with_its_risk() {
                 (kind == "other").then_some("execute"),
                 "{kind}"
             );
-            let judged = risk(&rendered.asked, None);
+            let judged = risk(&rendered.asked, None, &WorkspaceRoots::default());
             assert!(codes(&judged).contains(&code), "{kind} {code}: {judged:?}");
             assert_eq!(judged.severity, risk::Severity::High);
         }

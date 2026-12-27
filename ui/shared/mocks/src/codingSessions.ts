@@ -240,6 +240,7 @@ export function seedCodingSession(ctx: CodingSessionsCtx) {
     running_turn_id: null,
     available_commands: MOCK_COMMANDS,
     last_turn_state: failed ? 'failed' : 'completed',
+    last_start_error: null,
   }
   const chat = ctx.openChat({
     sessionId: SEEDED_CODING_SESSION,
@@ -294,6 +295,12 @@ export const codingSessionsMockState = () => ({
     if (!s) throw new Error(`no mock coding session ${sessionId}`)
     s.view = { ...s.view, runtime_state: state }
     s.chat.setRuntimeState(state)
+  },
+  /** A start (an open or a wake) failed in the background: the session is asleep again and says why. */
+  failStart: (sessionId: string, code: string) => {
+    codingSessionsMockState().setRuntimeState(sessionId, 'parked')
+    const s = sessions.get(sessionId)!
+    s.view = { ...s.view, last_start_error: code }
   },
   /** A turn runs on the session (`running_turn_id`), or none (null), without streaming anything. */
   setRunningTurn: (sessionId: string, taskId: string | null) => {
@@ -354,7 +361,9 @@ export function codingSessionHandle(sessionId: string): CodingSessionHandle | nu
       s.view = {
         ...s.view,
         running_turn_id: taskId,
-        ...(taskId ? { last_turn_at: new Date(clock()).toISOString() } : {}),
+        ...(taskId
+          ? { last_turn_at: new Date(clock()).toISOString(), last_start_error: null }
+          : {}),
       }
       if (ending) s.view = turnEnded(s.view, outcome, clock())
     },
@@ -580,6 +589,7 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
         running_turn_id: null,
         available_commands: [],
         last_turn_state: null,
+        last_start_error: null,
       }
       const chat = ctx.openChat({
         sessionId,
@@ -680,7 +690,7 @@ export function codingSessionsHandlers(ctx: CodingSessionsCtx): HttpHandler[] {
           { status: 409 },
         )
       const next = slowWake ? 'starting' : 'running'
-      s.view = { ...s.view, runtime_state: next, suspended_at: null }
+      s.view = { ...s.view, runtime_state: next, suspended_at: null, last_start_error: null }
       s.chat.setRuntimeState(next)
       return HttpResponse.json({ data: viewOf(s) }, { status: 202 })
     }),

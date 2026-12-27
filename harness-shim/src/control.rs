@@ -119,7 +119,8 @@ async fn status(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response
     .into_response()
 }
 
-/// `GET /control/stats`. `processes` is `null` when `/proc` cannot be read.
+/// `GET /control/stats`. `processes` is `null` when `/proc` cannot be read, and `cpu_millicores`
+/// is `null` while there is no rate to report (see [`crate::procstats::Sampler::record`]).
 async fn stats(State(relay): State<Arc<Relay>>, headers: HeaderMap) -> Response {
     if !authorized(&relay, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();

@@ -29,6 +29,7 @@ use crate::coding::approval_guard::ApprovalGuard;
 use crate::coding::events::StreamSeed;
 use crate::coding::files::SessionFiles;
 use crate::coding::mcp_facts::McpCatalog;
+use crate::coding::modes::scope::WorkspaceRoots;
 use crate::coding::sse::StreamIds;
 use crate::coding::turn::CodingTurnEvent;
 use crate::sessions::live::{FramePublisher, LiveRegistration, LiveTurn};
@@ -50,6 +51,8 @@ pub(crate) struct PhaseStream {
     /// The harness, reported as each tool call's `source.agent`.
     pub agent: String,
     pub files: Option<Arc<dyn SessionFiles>>,
+    /// The session's own directories, as the turn's stream has them ([`StreamIds::roots`]).
+    pub roots: WorkspaceRoots,
     pub approvals: Option<Arc<ApprovalGuard>>,
     pub mcp: Option<Arc<dyn McpCatalog>>,
     /// Where the frames reach other replicas; `None` keeps them to this one.
@@ -104,6 +107,7 @@ impl PhaseStream {
             context_id: self.context_id,
             agent: self.agent,
             files: self.files,
+            roots: self.roots,
             approvals: self.approvals,
             mcp: self.mcp,
         };
@@ -218,6 +222,7 @@ mod tests {
             context_id: "ses-outlet".into(),
             agent: "claude-code".into(),
             files: None,
+            roots: WorkspaceRoots::default(),
             approvals: Some(ApprovalGuard::new()),
             mcp: None,
             redis: None,

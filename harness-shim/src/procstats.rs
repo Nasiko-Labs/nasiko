@@ -12,7 +12,11 @@
 
 use std::collections::HashMap;
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+/// The shortest window a CPU rate is measured over. Over a few milliseconds, at ~100 ticks a
+/// second, light work reads as no work at all.
+const MIN_RATE_WINDOW: Duration = Duration::from_secs(2);
 
 /// One process's accounting fields from `/proc/<pid>/stat`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -179,32 +183,46 @@ pub fn sample(root: u32) -> Sample {
     }
 }
 
-/// Remembers the previous sample so CPU can be reported as a rate.
+/// Remembers an earlier sample so CPU can be reported as a rate.
 #[derive(Default)]
 pub struct Sampler {
-    previous: Mutex<Option<Sample>>,
+    baseline: Mutex<Option<Baseline>>,
+}
+
+/// The sample the next rate is measured from, and the rate that led up to it.
+struct Baseline {
+    sample: Sample,
+    millicores: Option<u32>,
 }
 
 impl Sampler {
-    /// Stores `current` and returns the CPU use since the previous sample (0 for the first).
-    pub fn record(&self, current: Sample) -> u32 {
-        let previous = self
-            .previous
+    /// The CPU use over the latest window of at least [`MIN_RATE_WINDOW`]. A call inside the
+    /// window answers with the last rate and leaves the baseline where it is. `None` means no
+    /// rate yet (never "idle"): the first sample, or one that could not read `/proc`.
+    pub fn record(&self, current: Sample) -> Option<u32> {
+        // A failed read counts nothing, so it is neither a baseline nor the end of a window.
+        current.processes?;
+        let mut guard = self
+            .baseline
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .replace(current);
-        let Some(previous) = previous else {
-            return 0;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some(baseline) = guard.as_mut() else {
+            *guard = Some(Baseline {
+                sample: current,
+                millicores: None,
+            });
+            return None;
         };
-        let secs = current
-            .at
-            .saturating_duration_since(previous.at)
-            .as_secs_f64();
-        millicores(
-            current.cpu_ticks.saturating_sub(previous.cpu_ticks),
-            clock_ticks_per_sec(),
-            secs,
-        )
+        let elapsed = current.at.saturating_duration_since(baseline.sample.at);
+        if elapsed >= MIN_RATE_WINDOW {
+            baseline.millicores = Some(millicores(
+                current.cpu_ticks.saturating_sub(baseline.sample.cpu_ticks),
+                clock_ticks_per_sec(),
+                elapsed.as_secs_f64(),
+            ));
+            baseline.sample = current;
+        }
+        baseline.millicores
     }
 }
 
@@ -363,6 +381,31 @@ mod tests {
                 start_time: 1100
             }]
         );
+    }
+
+    #[test]
+    fn a_rate_is_only_ever_measured_over_a_whole_window() {
+        let sampler = Sampler::default();
+        let start = Instant::now();
+        let hz = clock_ticks_per_sec();
+        // A sample `secs` after the start, by when the tree has used `cpu_secs` of CPU.
+        let at = |secs: f64, cpu_secs: u64| Sample {
+            at: start + Duration::from_secs_f64(secs),
+            processes: Some(1),
+            cpu_ticks: cpu_secs * hz,
+            memory_bytes: 0,
+        };
+        assert_eq!(sampler.record(at(0.0, 0)), None);
+        assert_eq!(sampler.record(at(0.01, 0)), None);
+        assert_eq!(sampler.record(at(4.0, 1)), Some(250));
+        assert_eq!(sampler.record(at(4.005, 1)), Some(250));
+        let unread = Sample {
+            processes: None,
+            ..at(9.0, 0)
+        };
+        assert_eq!(sampler.record(unread), None);
+        // From the 4 s baseline, not from the 4.005 s call: 3 CPU-seconds over 6 s.
+        assert_eq!(sampler.record(at(10.0, 4)), Some(500));
     }
 
     #[test]

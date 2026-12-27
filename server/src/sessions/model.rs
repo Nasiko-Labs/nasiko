@@ -9,6 +9,7 @@ use nasiko_runtime::{RuntimeError, SandboxHandle, SandboxKey, SandboxProviderKin
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
+use super::background::recovery::named_phase_pattern;
 pub use crate::coding::lifecycle::SessionRuntimeState;
 use crate::coding::lifecycle::TurnLease;
 use nasiko_types::session_mode::SessionMode;
@@ -49,7 +50,7 @@ const COLUMNS: &str = "s.session_id, s.user_id, s.agent_id, s.acp_session_id, \
     s.turn_fence, s.last_turn_at, s.active_turn_id, s.sandbox_ref, s.suspended_at, \
     s.workspace_repo, s.pending_permission, s.desired_mode, s.current_agent_mode_id, \
     s.available_modes, s.ask_posture, s.sandbox_posture, s.available_commands, \
-    s.last_turn_state, s.created_at, \
+    s.last_turn_state, s.last_start_error, s.created_at, \
     COALESCE(s.lease_expires_at > now(), false) AS lease_live";
 
 /// One `chat_sessions` row, with the harness-session columns.
@@ -92,12 +93,21 @@ pub struct SessionRow {
     pub available_commands: Option<serde_json::Value>,
     /// How the session's last finished turn ended: `completed`, `failed` or `canceled`.
     pub last_turn_state: Option<String>,
+    /// Why the last background start (`sessions::start`) failed, as a turn's stream error code;
+    /// `None` once a later start or turn has begun.
+    pub last_start_error: Option<String>,
     pub created_at: DateTime<Utc>,
     /// Whether `lease_expires_at` was still ahead when the row was read, by the database's clock:
     /// the one clock every replica's lease writes are judged by ([`lease_is_live`]).
     ///
     /// [`lease_is_live`]: Self::lease_is_live
     pub lease_live: bool,
+}
+
+/// The UUID the sandbox of the session `session_id` is keyed by ([`SessionRow::sandbox_uuid`]).
+pub(crate) fn sandbox_uuid_of(session_id: &str) -> Uuid {
+    Uuid::parse_str(session_id)
+        .unwrap_or_else(|_| Uuid::new_v5(&SANDBOX_KEY_NAMESPACE, session_id.as_bytes()))
 }
 
 impl SessionRow {
@@ -111,8 +121,7 @@ impl SessionRow {
     /// be client-minted text, so a UUID-shaped id is used as is and anything else is hashed
     /// deterministically (same id, same sandbox, across restarts).
     pub fn sandbox_uuid(&self) -> Uuid {
-        Uuid::parse_str(&self.session_id)
-            .unwrap_or_else(|_| Uuid::new_v5(&SANDBOX_KEY_NAMESPACE, self.session_id.as_bytes()))
+        sandbox_uuid_of(&self.session_id)
     }
 
     /// When the session's sandbox last did anything the platform knows of: its last turn's end,
@@ -394,12 +403,16 @@ impl SessionStore {
     }
 
     /// The sessions of `agent_id` other than `except` whose sandbox runs and that no turn or
-    /// suspend holds, least recently used first (`COALESCE(last_turn_at, created_at)`): the ones
-    /// that may be suspended to make room in a full harness agent.
+    /// suspend holds, least recently used first (by the later of its last turn, or creation, and
+    /// its last activity, `last_activity_at`): the ones that may be suspended to make room in a
+    /// full harness agent. A session with activity in the last `recent_use_secs` is not one: its
+    /// files or an app preview are in use. A session still named for a background phase is not one, even with no
+    /// holder: a replica gave the phase up and another is about to take it up.
     pub async fn list_suspendable_in_agent(
         &self,
         agent_id: Uuid,
         except: &str,
+        recent_use_secs: i64,
     ) -> sqlx::Result<Vec<SessionRow>> {
         sqlx::query_as(&format!(
             "SELECT {COLUMNS} FROM {FROM} \
@@ -407,10 +420,16 @@ impl SessionStore {
                AND s.runtime_state = 'running' AND s.sandbox_ref IS NOT NULL \
                AND NOT (s.turn_owner IS NOT NULL \
                         AND (s.lease_expires_at IS NULL OR s.lease_expires_at > now())) \
-             ORDER BY COALESCE(s.last_turn_at, s.created_at), s.session_id"
+               AND COALESCE(s.active_turn_id, '') NOT LIKE $3 \
+               AND (s.last_activity_at IS NULL \
+                    OR s.last_activity_at < now() - ($4::bigint * interval '1 second')) \
+             ORDER BY GREATEST(COALESCE(s.last_turn_at, s.created_at), s.last_activity_at), \
+                      s.session_id"
         ))
         .bind(agent_id)
         .bind(except)
+        .bind(named_phase_pattern())
+        .bind(recent_use_secs)
         .fetch_all(&self.db)
         .await
     }
@@ -751,14 +770,16 @@ impl SessionStore {
     }
 
     /// Move a session's runtime state on behalf of the turn holding `lease`; same guard as
-    /// [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    /// [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced). Moving to `starting` begins a
+    /// new attempt, so it clears the reason the last one failed.
     pub async fn set_runtime_state_fenced(
         &self,
         lease: &TurnLease,
         state: SessionRuntimeState,
     ) -> sqlx::Result<bool> {
         sqlx::query(
-            "UPDATE chat_sessions SET runtime_state = $2 \
+            "UPDATE chat_sessions SET runtime_state = $2, \
+                 last_start_error = CASE WHEN $5 THEN NULL ELSE last_start_error END \
              WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
                AND runtime_state <> 'stopping' AND deleted_at IS NULL",
         )
@@ -766,6 +787,30 @@ impl SessionStore {
         .bind(state.as_str())
         .bind(lease.fence)
         .bind(&lease.owner)
+        .bind(state == SessionRuntimeState::Starting)
+        .execute(&self.db)
+        .await
+        .map(|done| done.rows_affected() == 1)
+    }
+
+    /// Leave the state a background start came to, with why it failed (`None` when it did not).
+    /// Same guard as [`set_sandbox_ref_fenced`](Self::set_sandbox_ref_fenced).
+    pub async fn finish_start_fenced(
+        &self,
+        lease: &TurnLease,
+        state: SessionRuntimeState,
+        error_code: Option<&str>,
+    ) -> sqlx::Result<bool> {
+        sqlx::query(
+            "UPDATE chat_sessions SET runtime_state = $2, last_start_error = $5 \
+             WHERE session_id = $1 AND turn_fence = $3 AND turn_owner = $4 \
+               AND runtime_state <> 'stopping' AND deleted_at IS NULL",
+        )
+        .bind(&lease.session_id)
+        .bind(state.as_str())
+        .bind(lease.fence)
+        .bind(&lease.owner)
+        .bind(error_code)
         .execute(&self.db)
         .await
         .map(|done| done.rows_affected() == 1)
@@ -992,6 +1037,7 @@ mod tests {
             sandbox_posture: None,
             available_commands: None,
             last_turn_state: None,
+            last_start_error: None,
             created_at: Utc::now(),
         }
     }

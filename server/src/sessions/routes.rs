@@ -46,7 +46,7 @@ pub(crate) mod subagent_stop;
 mod transcript;
 mod workspace;
 
-pub(crate) use workspace::record_file_activity;
+pub(crate) use workspace::{file_activity_period, record_file_activity};
 
 const MAX_REPO_LEN: usize = 2048;
 const DEFAULT_LIST_LIMIT: i64 = 50;
@@ -192,6 +192,9 @@ struct SessionView {
     available_commands: Vec<SessionCommand>,
     /// How the last finished turn ended: `completed`, `failed` or `canceled`; null before any.
     last_turn_state: Option<String>,
+    /// Why the last start of the sandbox (opening or waking the session) failed: a turn's stream
+    /// error code; null when it did not, or once a later start or turn has begun.
+    last_start_error: Option<String>,
     /// When the session was opened.
     created_at: DateTime<Utc>,
     /// The background phase running now (`{task_id, since, subagents}`), `null` while none runs.
@@ -208,6 +211,7 @@ impl SessionView {
             title: None,
             available_commands: commands::stored(row.available_commands.as_ref()),
             last_turn_state: row.last_turn_state,
+            last_start_error: row.last_start_error,
             created_at: row.created_at,
             session_id: row.session_id,
             harness,
@@ -1310,6 +1314,7 @@ mod tests {
             sandbox_posture: None,
             available_commands: None,
             last_turn_state: None,
+            last_start_error: None,
             created_at: Utc::now(),
         }
     }

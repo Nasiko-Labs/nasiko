@@ -2,6 +2,10 @@
 export const tuning = {
   /** A directory's entries stay fresh this long; a turn's end, Refresh and a change the agent made read them again. */
   LISTING_STALE_MS: 30_000,
+  /** How long a click marks the read it causes as the person's (`asked.ts`). */
+  ASKED_MS: 5_000,
+  /** While the person types, the server hears of it at most this often (its own throttle on stamping use). */
+  TYPING_NOTE_MS: 60_000,
   /** How often the session is read while its sandbox starts or stops (after Wake, or a `starting` refusal). */
   WAKE_POLL_MS: 1_500,
   /** The panel's width, px: its default, the narrowest it shrinks to, and the most of the workspace it may take. */

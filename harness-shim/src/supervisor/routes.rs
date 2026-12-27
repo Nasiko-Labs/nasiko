@@ -49,8 +49,8 @@ async fn healthz(State(sup): State<Arc<Supervisor>>) -> Response {
     Json(json!({"sessions": sup.running_count()})).into_response()
 }
 
-/// `PUT /sessions/{id}` `{"port", "shim_token"?}`: start the session in `<root>/<id>` or
-/// confirm it runs.
+/// `PUT /sessions/{id}` `{"port", "shim_token"?, "max_running"?}`: start the session in
+/// `<root>/<id>` or confirm it runs.
 async fn put_session(
     State(sup): State<Arc<Supervisor>>,
     Path(id): Path<String>,

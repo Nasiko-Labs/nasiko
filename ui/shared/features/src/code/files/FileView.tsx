@@ -19,6 +19,7 @@ import { useEffect, useState, type ReactNode, type RefObject } from 'react'
 import { Button, asButton } from '@nasiko/ui/primitives/button'
 import { announce } from '@nasiko/features/chat/announce'
 import type { FileDiff } from '@nasiko/features/chat/coding/changes'
+import { noteAsked, typingDue } from './asked'
 import { downloadHref, filesKeys, readFileNow, useFileContent, useSaveFile } from './api'
 import { copy } from './copy'
 import { DiffView, TextEditor } from './editor'
@@ -94,6 +95,20 @@ export function FileView({
   useEffect(() => {
     if (data?.kind === 'text') actions.loaded(path, data.content, data.version)
   }, [actions, path, data])
+
+  /**
+   * A keystroke. Typing is use, and nothing else tells the server until Save: now and then the top listing is read
+   * again as the person's. Never the open file, whose version must not move under the edit.
+   */
+  const edit = (draft: string) => {
+    // The diff editor also reports text the panel put there itself: no change to the draft, nothing typed.
+    if (draft === buffer?.draft) return
+    actions.edit(draft)
+    if (!typingDue(sessionId)) return
+    const queryKey = filesKeys.dir(sessionId, '')
+    noteAsked(queryKey)
+    void client.refetchQueries({ queryKey, exact: true })
+  }
 
   const write = (version: string) => {
     if (!buffer || save.isPending) return
@@ -280,7 +295,14 @@ export function FileView({
         }
       >
         {issue === 'failed' ? (
-          <Button size="sm" variant="outline" onClick={() => void content.refetch()}>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              noteAsked(filesKeys.content(sessionId, path))
+              void content.refetch()
+            }}
+          >
             {copy.workspace.tryAgain}
           </Button>
         ) : (
@@ -315,7 +337,7 @@ export function FileView({
           original={conflict.theirs.content}
           modified={buffer.draft}
           label={copy.conflict.compareLabel(name)}
-          onChange={actions.edit}
+          onChange={edit}
         />
       </div>
     )
@@ -343,7 +365,7 @@ export function FileView({
         <TextEditor
           path={path}
           value={buffer.draft}
-          onChange={actions.edit}
+          onChange={edit}
           onSave={onSave}
           label={copy.file.editorLabel(name)}
         />

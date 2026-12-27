@@ -282,6 +282,31 @@ describe('the workspace', () => {
     expect(screen.queryByRole('menuitem', { name: words.suspend })).toBeNull()
   })
 
+  it("the header's Suspend button shows only while the session runs, and suspends it", async () => {
+    await seeded('running')
+    renderApp(`/code/${SEEDED_CODING_SESSION}`)
+    const button = await screen.findByRole('button', { name: words.suspend })
+    await userEvent.click(button)
+    await waitFor(() =>
+      expect(screen.getByTestId('session-state')).toHaveTextContent(chatCopy.sessionState.parked),
+    )
+    expect(screen.queryByRole('button', { name: words.suspend })).toBeNull()
+  })
+
+  it("the header's menu leaves Suspend to the bar's button when that shows, and draws no empty row", async () => {
+    await seeded('running')
+    renderApp(`/code/${SEEDED_CODING_SESSION}`)
+    await screen.findByText(/three cases: UTC/)
+    // jsdom lays nothing out: a box is what a bar wide enough for the button gives it.
+    const button = await screen.findByRole('button', { name: words.suspend })
+    button.getClientRects = () => [new DOMRect()] as unknown as DOMRectList
+    await userEvent.click(screen.getByRole('button', { name: chatCopy.moreChatActions }))
+    const menu = await screen.findByRole('menu')
+    expect(within(menu).queryByRole('menuitem', { name: words.suspend })).toBeNull()
+    // These replies report no usage, so there is no totals row to lead the menu.
+    expect(menu.querySelector('[data-slot=dropdown-menu-label]')).toBeNull()
+  })
+
   it("the header's Delete is the session's: refused while a turn runs, then done, landing on /code", async () => {
     await seeded()
     codingSessionsMockState().setRunningTurn(SEEDED_CODING_SESSION, 'task-1')

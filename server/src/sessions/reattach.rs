@@ -408,6 +408,7 @@ impl Held<'_> {
             &target,
             &self.lease.session_id,
             &files,
+            &mode,
             &parts.approvals,
         );
         let out_tx = BackgroundOutlet::live(stream).open(&self.task_id, seed);

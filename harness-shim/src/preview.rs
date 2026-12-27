@@ -5,10 +5,15 @@
 //! would: it sends `Host: localhost:{port}` (and an `Origin` rewritten to match), so a dev
 //! server's host and origin checks pass, and it relays an HTTP upgrade (a dev server's hot-reload
 //! WebSocket) byte for byte. The shim's bearer never reaches the app. Ports below 1024, the
-//! shim's own and the reserved ones (the supervisor's) are never listed nor proxied to.
+//! shim's own, the reserved ones (the supervisor's) and any the harness's own process listens on
+//! (OpenCode's internal server) are never listed nor proxied to. A supervised shim shares its
+//! sandbox with other sessions, so it lists and proxies to only the ports its own process tree
+//! listens on, another session listening on the same number or not.
 
+use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::Body;
@@ -21,11 +26,14 @@ use hyper_util::rt::TokioIo;
 use serde_json::json;
 use tokio::net::TcpStream;
 
-use crate::ports;
+use crate::ports::{ListeningPort, SocketOwners, SocketTables};
 use crate::server::{Relay, authorized};
 
 /// The lowest port a preview may reach: below it are system services, never a dev server.
 const MIN_PREVIEW_PORT: u16 = 1024;
+/// How long a port found to be the session's own is taken to stay so: a page's burst of requests
+/// then reads `/proc` once, not once each.
+const OPEN_VERDICT_TTL: Duration = Duration::from_secs(2);
 /// Where the proxy routes start; the port follows.
 const PREVIEW_PREFIX: &str = "/preview/";
 
@@ -48,16 +56,86 @@ struct Preview {
     relay: Arc<Relay>,
     /// The shim's own port and the reserved ones.
     closed_ports: Arc<[u16]>,
+    /// Other sessions listen in this sandbox too, and their ports are not this one's to reach.
+    own_ports_only: bool,
+    verdicts: Arc<OpenVerdicts>,
+}
+
+/// The ports lately found open and the session's own, each with when `/proc` was read for it.
+/// Only that verdict is kept: a refused or silent port is looked at again on every request.
+#[derive(Default)]
+struct OpenVerdicts(Mutex<HashMap<u16, Instant>>);
+
+impl OpenVerdicts {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u16, Instant>> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn holds(&self, port: u16, now: Instant) -> bool {
+        self.lock()
+            .get(&port)
+            .is_some_and(|read_at| now.saturating_duration_since(*read_at) < OPEN_VERDICT_TTL)
+    }
+
+    fn record(&self, port: u16, read_at: Instant) {
+        self.lock().insert(port, read_at);
+    }
+}
+
+/// Whether a preview may be sent to a port.
+enum Reach {
+    Open,
+    /// Nothing listens there: answered as an app that is down, without connecting.
+    Silent,
+    /// A system or closed port, the harness's own, or another session's.
+    Refused,
 }
 
 impl Preview {
     fn is_open(&self, port: u16) -> bool {
         port >= MIN_PREVIEW_PORT && !self.closed_ports.contains(&port)
     }
+
+    fn owners(&self) -> SocketOwners {
+        SocketOwners::read(self.own_ports_only, self.relay.harness_pid())
+    }
+
+    /// The listening ports a preview may reach. Reads `/proc`: blocking.
+    fn listening(&self) -> Vec<ListeningPort> {
+        let tables = SocketTables::read();
+        tables.listening(|port| self.is_open(port), &self.owners())
+    }
+
+    /// Reads `/proc` when no recent verdict stands: blocking.
+    fn reach(&self, port: u16) -> Reach {
+        if !self.is_open(port) {
+            return Reach::Refused;
+        }
+        let now = Instant::now();
+        if self.verdicts.holds(port, now) {
+            return Reach::Open;
+        }
+        let tables = SocketTables::read();
+        let owners = self.owners();
+        if !tables.listening(|found| found == port, &owners).is_empty() {
+            self.verdicts.record(port, now);
+            Reach::Open
+        } else if tables.anyone_listens(port) {
+            Reach::Refused
+        } else if owners.knows_tree() {
+            Reach::Silent
+        } else {
+            // The tables may be unreadable here: connecting tells.
+            Reach::Open
+        }
+    }
 }
 
 /// The preview routes. `closed_ports`: the shim's own listen port and the reserved ones.
-pub(crate) fn routes(relay: Arc<Relay>, closed_ports: Vec<u16>) -> Router {
+/// `own_ports_only`: the sandbox is shared with other sessions.
+pub(crate) fn routes(relay: Arc<Relay>, closed_ports: Vec<u16>, own_ports_only: bool) -> Router {
     Router::new()
         .route("/control/ports", get(list_ports))
         .route("/preview/{port}", any(preview))
@@ -66,6 +144,8 @@ pub(crate) fn routes(relay: Arc<Relay>, closed_ports: Vec<u16>) -> Router {
         .with_state(Preview {
             relay,
             closed_ports: closed_ports.into(),
+            own_ports_only,
+            verdicts: Arc::default(),
         })
 }
 
@@ -75,8 +155,7 @@ async fn list_ports(State(preview): State<Preview>, headers: HeaderMap) -> Respo
     if !authorized(&preview.relay, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let open = preview.clone();
-    match tokio::task::spawn_blocking(move || ports::listening(|port| open.is_open(port))).await {
+    match tokio::task::spawn_blocking(move || preview.listening()).await {
         Ok(found) => axum::Json(json!({ "ports": found })).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -91,14 +170,20 @@ async fn preview(State(preview): State<Preview>, request: Request) -> Response {
     let Some(target) = Target::of(request.uri()) else {
         return (StatusCode::BAD_REQUEST, "not a preview path").into_response();
     };
-    if !preview.is_open(target.port) {
-        return (
+    let port = target.port;
+    match tokio::task::spawn_blocking(move || preview.reach(port)).await {
+        Ok(Reach::Open) => forward(target, request).await,
+        Ok(Reach::Silent) => unreachable_app(
+            &target,
+            &std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+        ),
+        Ok(Reach::Refused) => (
             StatusCode::FORBIDDEN,
-            format!("port {} cannot be previewed", target.port),
+            format!("port {port} cannot be previewed"),
         )
-            .into_response();
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
-    forward(target, request).await
 }
 
 /// Where a preview request goes: a port, and the path and query on it.
@@ -312,6 +397,16 @@ mod tests {
         assert_eq!(target("/preview/nope/x"), None);
         assert_eq!(target("/preview/70000/x"), None);
         assert_eq!(target("/control/ports"), None);
+    }
+
+    #[test]
+    fn an_open_verdict_stands_for_its_port_only_and_only_briefly() {
+        let verdicts = OpenVerdicts::default();
+        let read_at = Instant::now();
+        verdicts.record(5173, read_at);
+        assert!(verdicts.holds(5173, read_at + OPEN_VERDICT_TTL / 2));
+        assert!(!verdicts.holds(3000, read_at));
+        assert!(!verdicts.holds(5173, read_at + OPEN_VERDICT_TTL));
     }
 
     #[test]

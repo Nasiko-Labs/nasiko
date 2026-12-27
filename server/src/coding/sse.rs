@@ -32,6 +32,7 @@ use super::facts_pool::{FactsPool, Looked};
 use super::files::SessionFiles;
 use super::mcp_facts::McpCatalog;
 use super::modes::event::{ModeActor, ModeEvent};
+use super::modes::scope::WorkspaceRoots;
 use super::turn::{BackgroundEnd, CodingTurnEvent};
 use super::workspace_pool::{Finished, WorkspacePool};
 
@@ -48,6 +49,9 @@ pub struct StreamIds {
     /// The session's workspace, read to make diffs exact and to diff an edit that came without
     /// one. `None` keeps diffs as the agent sent them.
     pub files: Option<std::sync::Arc<dyn SessionFiles>>,
+    /// The session's own directories, which a call's risk is judged against. Unset, the places any
+    /// session's sandbox has (`args::risk`).
+    pub roots: WorkspaceRoots,
     /// What each approval card was shown with, which the permission delegate holds the person's
     /// answer to. `None` for a turn nobody asks.
     pub approvals: Option<std::sync::Arc<ApprovalGuard>>,
@@ -101,12 +105,14 @@ pub fn frames_seeded(
         context_id,
         agent,
         files,
+        roots,
         approvals,
         mcp,
     } = ids;
     async_stream::stream! {
-        let mut stream =
-            EventStream::new(context_id.clone(), task_id.clone(), agent).seeded(seed);
+        let mut stream = EventStream::new(context_id.clone(), task_id.clone(), agent)
+            .judged_within(roots)
+            .seeded(seed);
         // Reads of the workspace run beside this loop, never in it: a slow sandbox delays what
         // they decorate, not the turn's text, its tool events or its approval cards. So do the
         // lookups of an MCP call's tool, which are bounded in number and in time.
@@ -784,6 +790,7 @@ mod tests {
                 context_id: "c1".into(),
                 agent: "opencode".into(),
                 files,
+                roots: WorkspaceRoots::default(),
                 // A harness turn always has one: it is what remembers what a diff was made from.
                 approvals: Some(ApprovalGuard::new()),
                 mcp: None,

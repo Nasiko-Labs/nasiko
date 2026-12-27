@@ -1,7 +1,8 @@
 //! One file's bytes as they are, for the Files panel's download: `POST /control/file-raw {path}`.
 //!
 //! The path is confined as `/control/file` confines it ([`confine_any`]): relative is the
-//! workspace's, `..` is refused, and so is a symlink that leads out. The bytes are streamed, never
+//! workspace's, `..` is refused, and so is a symlink that leads out. `home/...` is the harness's
+//! `HOME`, wherever that is ([`read_scope`](crate::handshake::Handshake::read_scope)). The bytes are streamed, never
 //! held whole, up to [`RAW_CAP`]. The size is read from the opened file and the answer stops there,
 //! so a file that grows while it is sent is cut at the length the answer announced.
 
@@ -56,7 +57,8 @@ async fn read_raw(
     if !authorized(&relay, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(path) = confine_any(&relay.handshake().roots(), &req.path) else {
+    let (roots, path) = relay.handshake().read_scope(&req.path);
+    let Some(path) = confine_any(&roots, path) else {
         return (StatusCode::BAD_REQUEST, "path is outside the workspace").into_response();
     };
     match open(&path).await {

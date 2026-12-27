@@ -173,7 +173,9 @@ describe('a coding turn that failed', () => {
     await show(failedTurn(error), h, 'Codex')
     expect(screen.getByText('All your running Codex sessions are busy.')).toBeInTheDocument()
     expect(
-      screen.getByText(/Wait for a turn to finish or stop one, then send again\./),
+      screen.getByText(
+        /Stop a running turn, or suspend a session from its header, then try again\./,
+      ),
     ).toBeInTheDocument()
     await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
     expect(h.runAgain).toHaveBeenCalledOnce()

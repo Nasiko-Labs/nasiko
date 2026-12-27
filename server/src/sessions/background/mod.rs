@@ -104,7 +104,8 @@ pub(crate) use carried::CarriedSubagents;
 pub(crate) use control::{Asked, SteerWait, TurnRequests, answer_steer};
 pub use control::{
     Delivery, EndRequest, PhaseRequest, STEER_ANSWER_WAIT, Steer, SteerAnswer, ask, ask_to_end,
-    held_here, publish, request, request_end, requests_channel,
+    held_here, publish, record_steer_refusal, request, request_end, requests_channel,
+    steer_refusal,
 };
 pub(crate) use handover::{ask_to_preempt_all, preempt, take_over};
 pub(crate) use mode::LiveMode;

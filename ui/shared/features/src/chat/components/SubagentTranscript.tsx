@@ -23,7 +23,8 @@ import {
 } from '@nasiko/ui/primitives/collapsible'
 import { cn } from '@nasiko/ui/lib/utils'
 import { announce } from '../announce'
-import { useSubagentTranscript, useWakeSession } from '../coding/api'
+import { useCodingSession, useSubagentTranscript, useWakeSession } from '../coding/api'
+import { sessionLimitWords } from '../coding/session'
 import type { TranscriptEntry } from '../coding/types'
 import { agentCopy, transcriptIssue, type TranscriptIssue } from '../coding/agentCopy'
 import { keyed } from '../keyed'
@@ -74,7 +75,20 @@ export function SubagentTranscript({
     waiting && !gaveUp ? agentTuning.TRANSCRIPT_WAKE_POLL_MS : false,
   )
   const issue = read.isError ? transcriptIssue(read.error) : null
-  if (!waiting && issue === 'starting') setWaiting('starting')
+  // A wake is answered before the start runs: the session says when that start failed, and why.
+  const [wokeAt, setWokeAt] = useState(0)
+  const [startError, setStartError] = useState<string | null>(null)
+  const session = useCodingSession(
+    sessionId,
+    waiting === 'woke' && !gaveUp,
+    agentTuning.TRANSCRIPT_WAKE_POLL_MS,
+  )
+  if (waiting === 'woke' && session.dataUpdatedAt > wokeAt && session.data?.last_start_error) {
+    setWaiting(null)
+    setStartError(session.data.last_start_error)
+  }
+  // A failed start can leave the row `starting`: that one isn't waited for.
+  if (!waiting && !startError && issue === 'starting') setWaiting('starting')
   // It runs (or refused for another reason, or went back to sleep before it started): the wait is over.
   const stillWaiting = issue === 'starting' || (waiting === 'woke' && issue === 'asleep')
   if (waiting && !stillWaiting && !read.isPending) {
@@ -87,15 +101,18 @@ export function SubagentTranscript({
     return () => clearTimeout(timer)
   }, [waiting, gaveUp])
   const wake = useWakeSession(sessionId)
-  const onWake = () =>
+  const onWake = () => {
+    setStartError(null)
     wake.mutate(undefined, {
       onSuccess: () => {
+        setWokeAt(Date.now())
         setWaiting('woke')
         setGaveUp(false)
         void read.refetch()
       },
       onError: () => announce(agentCopy.agentMap.wakeFailed),
     })
+  }
   const tryAgain = () => {
     setGaveUp(false)
     void read.refetch()
@@ -154,7 +171,7 @@ export function SubagentTranscript({
                 ? agentCopy.agentMap.transcriptStarting
                 : agentCopy.agentMap.transcriptLoading}
           </p>
-        ) : issue === 'asleep' ? (
+        ) : issue === 'asleep' || (startError && issue === 'starting') ? (
           <div className="space-y-2" data-testid="transcript-asleep">
             <p className="text-xs text-muted-foreground">{agentCopy.agentMap.transcriptAsleep}</p>
             <Button
@@ -169,6 +186,11 @@ export function SubagentTranscript({
             </Button>
             {wake.isError ? (
               <p className="text-xs text-muted-foreground">{agentCopy.agentMap.wakeFailed}</p>
+            ) : null}
+            {startError ? (
+              <p className="text-xs text-destructive">
+                {startError === 'session_limit' ? sessionLimitWords : agentCopy.agentMap.wakeFailed}
+              </p>
             ) : null}
           </div>
         ) : issue ? (

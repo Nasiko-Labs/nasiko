@@ -8,14 +8,18 @@
 //! and `POST /sessions/{id}/wake` starts it again.
 //!
 //! What a user may name is decided here, before the shim is asked ([`workspace_path`]): a path
-//! relative to the workspace or under `/workspace/`, never with `..`, and never into the harness's
-//! own `home` (its settings and credentials), which a listing of the workspace leaves out too. The
-//! check is on the path as named: a symlink the agent made into `home` is followed by the shim like
+//! relative to the workspace or under `/workspace/` (as the agent writes it where sessions share a
+//! sandbox too: under the session's own folder there), never with `..`, and never into the harness's
+//! own `home` (its settings and credentials) or the folder the shim stages a clone in, which a
+//! listing of the workspace leaves out too ([`HIDDEN`]). The check is on the path as named: a symlink the agent made into `home` is followed by the shim like
 //! any other link that stays in the workspace.
 //!
-//! Using the workspace is activity, though not a turn: each route (and a wake) records it on the
-//! session ([`record_file_activity`]), and the idle reaper suspends no session used within its idle
-//! TTL (`SessionStore::list_idle`).
+//! A person using the workspace is activity, though not a turn: each route (and a wake) records it on
+//! the session ([`record_file_activity`]), and the idle reaper suspends no session used within its
+//! idle TTL (`SessionStore::list_idle`). A listing or a read the page makes by itself says so with
+//! `auto=1` and is not recorded ([`Asker`]), so a page merely left open does not count as use.
+
+use std::time::Duration;
 
 use axum::{
     Json, Router,
@@ -28,9 +32,13 @@ use axum::{
 use serde::Deserialize;
 use serde_json::json;
 
+use nasiko_config::Config;
+use nasiko_runtime::SandboxKey;
+
 use super::{ApiError, owned_session, workspace_error};
 use crate::auth::Claims;
 use crate::sessions::files::{self, BrowseError, FileEdit, ShimFiles, Unreachable};
+use crate::sessions::model::sandbox_uuid_of;
 use crate::sessions::{SessionRow, SessionStore};
 use crate::state::AppState;
 
@@ -43,10 +51,24 @@ const MAX_SAVE_BODY_BYTES: usize = 2 * MAX_SAVE_BYTES + 64 * 1024;
 const MAX_PATH_BYTES: usize = 4096;
 /// Where the workspace is in the sandbox, which a path may start with.
 const WORKSPACE_ROOT: &str = "/workspace";
-/// The harness's `HOME` in the workspace: its settings and credentials, never browsed.
+/// The harness's `HOME`, as the shim names it: its settings and credentials, never browsed.
 const HARNESS_HOME: &str = "home";
-/// How often at most a session's file activity is written, when the idle TTL allows it: the
-/// reaper needs a stamp younger than its TTL, not a write per request.
+/// Where the shim stages the clone of the session's repository until it is whole. Must equal
+/// `STAGING_DIR` in the harness shim's `workspace.rs`; the server does not depend on that crate.
+const CLONE_STAGING: &str = ".nasiko-clone";
+/// The folders at the top of the workspace that are not the user's to browse, each with why.
+const HIDDEN: [(&str, &str); 2] = [
+    (
+        HARNESS_HOME,
+        "the harness's home folder holds its settings and credentials and is not shown",
+    ),
+    (
+        CLONE_STAGING,
+        "the session's repository is still being cloned there; its files appear in the workspace once it is done",
+    ),
+];
+/// How often at most a session's file activity is written, when the idle TTL allows it: its
+/// readers need a recent stamp, not a write per request.
 const MAX_ACTIVITY_THROTTLE_SECS: i64 = 60;
 
 pub(super) fn router() -> Router<AppState> {
@@ -63,25 +85,52 @@ pub(super) fn router() -> Router<AppState> {
 
 #[derive(Deserialize)]
 struct PathParam {
-    /// Absent or empty: the workspace itself.
     #[serde(default)]
     path: String,
 }
 
-/// `GET /sessions/{id}/files?path=`: the directory's entries, directories first, at most the
+/// Who asked for a workspace route's answer: only a person's request is activity on the session.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Asker {
+    Person,
+    /// The page by itself, to keep what it shows current.
+    Page,
+}
+
+#[derive(Deserialize)]
+struct ReadParams {
+    /// Absent or empty: the workspace itself.
+    #[serde(default)]
+    path: String,
+    /// `1` or `true` for a read the page makes by itself; anything else is a person's.
+    auto: Option<String>,
+}
+
+impl ReadParams {
+    fn asker(&self) -> Asker {
+        match self.auto.as_deref() {
+            Some("1" | "true") => Asker::Page,
+            _ => Asker::Person,
+        }
+    }
+}
+
+/// `GET /sessions/{id}/files?path=&auto=`: the directory's entries, directories first, at most the
 /// shim's 2000 (`truncated` past that). `{"data": {"path", "entries", "truncated"}}`, `path` as
 /// normalized (`""` is the workspace).
 async fn list_files(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<String>,
-    Query(param): Query<PathParam>,
+    Query(params): Query<ReadParams>,
 ) -> Result<Response, FilesError> {
-    let path = workspace_path(&param.path)?;
-    let shim = running_workspace(&state, &claims, &id).await?;
+    let path = workspace_path(&params.path, &own_folder(&id))?;
+    let shim = running_workspace(&state, &claims, &id, params.asker()).await?;
     let mut listing = shim.list(&path).await.map_err(|e| browse_error(e, &id))?;
     if path.is_empty() {
-        listing.entries.retain(|entry| entry.name != HARNESS_HOME);
+        listing
+            .entries
+            .retain(|entry| hidden_reason(&entry.name).is_none());
     }
     Ok(Json(json!({ "data": {
         "path": path,
@@ -91,17 +140,17 @@ async fn list_files(
     .into_response())
 }
 
-/// `GET /sessions/{id}/files/content?path=`: `{"data": {"kind": "text", "content", "version"}}`,
+/// `GET /sessions/{id}/files/content?path=&auto=`: `{"data": {"kind": "text", "content", "version"}}`,
 /// or `{"kind": "binary" | "too_large", "size"}` for a file whose text is not shown (over the
 /// shim's 1 MiB, or not UTF-8). `404 not_found` when there is no file.
 async fn read_file(
     State(state): State<AppState>,
     claims: Claims,
     Path(id): Path<String>,
-    Query(param): Query<PathParam>,
+    Query(params): Query<ReadParams>,
 ) -> Result<Response, FilesError> {
-    let path = file_path(&param.path)?;
-    let shim = running_workspace(&state, &claims, &id).await?;
+    let path = file_path(&params.path, &own_folder(&id))?;
+    let shim = running_workspace(&state, &claims, &id, params.asker()).await?;
     let content = shim
         .content(&path)
         .await
@@ -129,11 +178,11 @@ async fn save_file(
     body: Result<Json<SaveFile>, JsonRejection>,
 ) -> Result<Response, FilesError> {
     let Json(body) = body.map_err(save_rejection)?;
-    let path = file_path(&body.path)?;
+    let path = file_path(&body.path, &own_folder(&id))?;
     if body.content.len() > MAX_SAVE_BYTES {
         return Err(too_large());
     }
-    let shim = running_workspace(&state, &claims, &id).await?;
+    let shim = running_workspace(&state, &claims, &id, Asker::Person).await?;
     let edit = FileEdit {
         path: &path,
         content: &body.content,
@@ -152,8 +201,8 @@ async fn download_file(
     Path(id): Path<String>,
     Query(param): Query<PathParam>,
 ) -> Result<Response, FilesError> {
-    let path = file_path(&param.path)?;
-    let shim = running_workspace(&state, &claims, &id).await?;
+    let path = file_path(&param.path, &own_folder(&id))?;
+    let shim = running_workspace(&state, &claims, &id, Asker::Person).await?;
     let bytes = shim
         .download(&path)
         .await
@@ -166,19 +215,23 @@ async fn running_workspace(
     state: &AppState,
     claims: &Claims,
     id: &str,
+    asker: Asker,
 ) -> Result<ShimFiles, FilesError> {
     let row = owned_session(state, claims, id).await?.row;
-    attach_workspace(state, &row).await
+    attach_workspace(state, &row, asker).await
 }
 
-/// The workspace of `row`'s sandbox, when it is running, for a request of the session's owner,
-/// which is activity on the session ([`record_file_activity`]).
+/// The workspace of `row`'s sandbox, when it is running, for a request of the session's owner:
+/// activity on the session ([`record_file_activity`]) when a person made it.
 pub(super) async fn attach_workspace(
     state: &AppState,
     row: &SessionRow,
+    asker: Asker,
 ) -> Result<ShimFiles, FilesError> {
     let id = row.session_id.as_str();
-    record_file_activity(state, id).await;
+    if asker == Asker::Person {
+        record_file_activity(state, id).await;
+    }
     files::attach_running(state, row)
         .await
         .map_err(|e| match e {
@@ -189,14 +242,12 @@ pub(super) async fn attach_workspace(
         })
 }
 
-/// Restart the session's idle clock for the reaper: its owner is using the workspace. Written at
-/// most once per [`activity_throttle_secs`], not at all while idle suspension is off; a failure is
-/// logged and the request goes on, since this is the reaper's bookkeeping, not part of serving it.
+/// Record that the session's owner is using the workspace, which restarts its idle clock for the
+/// reaper and keeps it from being suspended to make room (`sessions::room`), whether or not idle
+/// suspension is on. Written at most once per [`activity_throttle_secs`]; a failure is logged and
+/// the request goes on, since this is bookkeeping, not part of serving it.
 pub(crate) async fn record_file_activity(state: &AppState, session_id: &str) {
-    let Some(throttle_secs) = activity_throttle_secs(state.config.coding_agent_idle_ttl_secs)
-    else {
-        return;
-    };
+    let throttle_secs = activity_throttle_secs(state.config.coding_agent_idle_ttl_secs);
     let stamped = SessionStore::new(state.db.clone())
         .stamp_file_activity(session_id, throttle_secs)
         .await;
@@ -205,11 +256,22 @@ pub(crate) async fn record_file_activity(state: &AppState, session_id: &str) {
     }
 }
 
+/// How often use that goes on without requests (an open preview connection) records itself again:
+/// as often as [`record_file_activity`] writes.
+pub(crate) fn file_activity_period(config: &Config) -> Duration {
+    let secs = activity_throttle_secs(config.coding_agent_idle_ttl_secs);
+    Duration::from_secs(secs.unsigned_abs().max(1))
+}
+
 /// How long one file activity stamp stands for: [`MAX_ACTIVITY_THROTTLE_SECS`], or half the idle
 /// TTL when that is shorter, so someone using the workspace without a pause always has a stamp
-/// younger than the TTL. `None` while idle suspension is off (a TTL of `0`).
-fn activity_throttle_secs(idle_ttl_secs: i64) -> Option<i64> {
-    (idle_ttl_secs > 0).then(|| (idle_ttl_secs / 2).min(MAX_ACTIVITY_THROTTLE_SECS))
+/// younger than the TTL. A TTL of `0` (idle suspension off) shortens nothing.
+fn activity_throttle_secs(idle_ttl_secs: i64) -> i64 {
+    if idle_ttl_secs > 0 {
+        (idle_ttl_secs / 2).min(MAX_ACTIVITY_THROTTLE_SECS)
+    } else {
+        MAX_ACTIVITY_THROTTLE_SECS
+    }
 }
 
 /// The shim's answer as an attachment: an opaque type, never sniffed, never cached.
@@ -241,10 +303,28 @@ fn disposition(path: &str) -> HeaderValue {
         .unwrap_or_else(|_| HeaderValue::from_static("attachment"))
 }
 
+/// The folder in [`WORKSPACE_ROOT`] a session has where several share one sandbox: its sandbox key's
+/// name, as the supervisor names it.
+pub(super) fn own_folder(session_id: &str) -> String {
+    SandboxKey::Session {
+        session_id: sandbox_uuid_of(session_id),
+    }
+    .name()
+}
+
+/// Why the workspace's top-level entry `name` is not the user's to browse; `None` when it is.
+fn hidden_reason(name: &str) -> Option<&'static str> {
+    HIDDEN
+        .iter()
+        .find(|(hidden, _)| *hidden == name)
+        .map(|(_, reason)| *reason)
+}
+
 /// `raw` as a path relative to the workspace (`""`: the workspace itself), with no empty or `.`
-/// parts: relative, or under `/workspace/`. `400 bad_path` for one with `..`, one elsewhere, or
-/// one too long; `403 path_forbidden` for the harness's `home` or anything in it.
-fn workspace_path(raw: &str) -> Result<String, ApiError> {
+/// parts: relative, or under `/workspace/`, where a leading `own_folder` ([`own_folder`]) is the
+/// workspace itself. `400 bad_path` for one with `..`, one elsewhere, or
+/// one too long; `403 path_forbidden` for a [`HIDDEN`] folder or anything in it.
+fn workspace_path(raw: &str, own_folder: &str) -> Result<String, ApiError> {
     if raw.len() > MAX_PATH_BYTES || raw.contains('\0') {
         return Err(bad_path("that is not a path"));
     }
@@ -263,19 +343,18 @@ fn workspace_path(raw: &str) -> Result<String, ApiError> {
             name => parts.push(name),
         }
     }
-    if parts.first() == Some(&HARNESS_HOME) {
-        return Err(ApiError(
-            StatusCode::FORBIDDEN,
-            "path_forbidden",
-            "the harness's home folder holds its settings and credentials and is not shown",
-        ));
+    if raw.starts_with('/') && parts.first() == Some(&own_folder) {
+        parts.remove(0);
+    }
+    if let Some(reason) = parts.first().and_then(|name| hidden_reason(name)) {
+        return Err(ApiError(StatusCode::FORBIDDEN, "path_forbidden", reason));
     }
     Ok(parts.join("/"))
 }
 
 /// A [`workspace_path`] that names a file, not the workspace itself.
-fn file_path(raw: &str) -> Result<String, ApiError> {
-    let path = workspace_path(raw)?;
+fn file_path(raw: &str, own_folder: &str) -> Result<String, ApiError> {
+    let path = workspace_path(raw, own_folder)?;
     if path.is_empty() {
         return Err(bad_path("name a file in the workspace"));
     }
@@ -391,8 +470,10 @@ pub(super) fn browse_error(error: BrowseError, session_id: &str) -> FilesError {
 mod tests {
     use super::*;
 
+    const OWN: &str = "s-a";
+
     fn refused(raw: &str) -> Option<(StatusCode, &'static str)> {
-        workspace_path(raw).err().map(|e| (e.0, e.1))
+        workspace_path(raw, OWN).err().map(|e| (e.0, e.1))
     }
 
     #[test]
@@ -410,7 +491,7 @@ mod tests {
             ("homework/a", "homework/a"),
         ] {
             assert_eq!(
-                workspace_path(raw).ok().as_deref(),
+                workspace_path(raw, OWN).ok().as_deref(),
                 Some(normalized),
                 "{raw}"
             );
@@ -418,13 +499,33 @@ mod tests {
     }
 
     #[test]
-    fn the_harness_home_and_anything_in_it_is_forbidden() {
+    fn an_absolute_path_in_the_sessions_own_folder_is_the_workspaces() {
+        let id = "0d9f2c1e-7a35-4b0e-9a8e-2f6f1f0c9b11";
+        let own = own_folder(id);
+        assert_eq!(own, format!("s-{id}"));
+        for (raw, normalized) in [
+            (format!("/workspace/{own}"), String::new()),
+            (format!("/workspace/{own}/src/a.rs"), "src/a.rs".to_owned()),
+            // Only the session's own folder, and only where a full path names it.
+            ("/workspace/s-b/a.rs".to_owned(), "s-b/a.rs".to_owned()),
+            (format!("{own}/a.rs"), format!("{own}/a.rs")),
+        ] {
+            assert_eq!(workspace_path(&raw, &own).ok(), Some(normalized), "{raw}");
+        }
+        let home = workspace_path(&format!("/workspace/{own}/home/x"), &own);
+        assert_eq!(home.err().map(|e| e.1), Some("path_forbidden"));
+    }
+
+    #[test]
+    fn the_harness_home_the_clones_staging_and_anything_in_them_are_forbidden() {
         for raw in [
             "home",
             "home/",
             "./home/.config/opencode/auth.json",
             "/workspace/home",
             "/workspace//home/.codex/auth.json",
+            ".nasiko-clone",
+            "/workspace/.nasiko-clone/tree/a.rs",
         ] {
             assert_eq!(
                 refused(raw),
@@ -458,21 +559,24 @@ mod tests {
 
     #[test]
     fn file_activity_is_stamped_at_most_once_a_minute_and_always_well_inside_the_ttl() {
-        assert_eq!(activity_throttle_secs(900), Some(60));
-        assert_eq!(activity_throttle_secs(120), Some(60));
-        assert_eq!(activity_throttle_secs(60), Some(30), "half a short TTL");
+        assert_eq!(activity_throttle_secs(900), 60);
+        assert_eq!(activity_throttle_secs(120), 60);
+        assert_eq!(activity_throttle_secs(60), 30, "half a short TTL");
         assert_eq!(
             activity_throttle_secs(0),
-            None,
-            "suspension off: nothing to stamp"
+            60,
+            "suspension off: still stamped, for making room"
         );
     }
 
     #[test]
     fn a_file_route_needs_a_file_not_the_workspace() {
-        assert!(file_path("").is_err());
-        assert!(file_path("/workspace/").is_err());
-        assert_eq!(file_path("/workspace/a.rs").ok().as_deref(), Some("a.rs"));
+        assert!(file_path("", OWN).is_err());
+        assert!(file_path("/workspace/", OWN).is_err());
+        assert_eq!(
+            file_path("/workspace/a.rs", OWN).ok().as_deref(),
+            Some("a.rs")
+        );
     }
 
     #[test]

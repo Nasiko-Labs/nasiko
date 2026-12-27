@@ -1,6 +1,7 @@
 //! One session's shim: start it on the port the platform chose, wait until it answers, stop it,
 //! purge its directories, and sample its process tree. A session's directory is `<root>/<id>`,
-//! and its scratch directory, when the pod has a scratch area, `<scratch root>/<id>`.
+//! and its scratch directory, when the pod has a scratch area, `<scratch root>/<id>`. The `HOME`
+//! its harness runs with, `<root>/home`, is every session's, so a purge leaves it.
 //!
 //! Every lifecycle operation on one session (ensure, stop, purge) runs under that session's own
 //! lock, so a `PUT` racing a `DELETE` for the same session waits for it instead of spawning into
@@ -24,11 +25,12 @@ use tokio::sync::watch;
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
-use super::{Entry, SESSION_HOME, Supervisor, TOKEN_ENV};
+use super::{Entry, Supervisor, TOKEN_ENV};
 use crate::child::TERMINATE_GRACE;
 use crate::procstats::{self, Sampler};
 use crate::reaper::TREE_STOP_GRACE;
 use crate::server::SHIM_TOKEN_ENV;
+use crate::workspace::HOME_DIR;
 
 /// How often a fresh shim's `/healthz` is polled, and for how long before the start has failed.
 const READY_POLL: Duration = Duration::from_millis(100);
@@ -67,6 +69,18 @@ pub(super) struct EnsureRequest {
     /// shim keeps the bearer it was started with.
     #[serde(default)]
     shim_token: Option<String>,
+    /// The caller's own limit on the sessions running at once, this one included. It can only
+    /// lower the supervisor's cap for this request, never raise it.
+    #[serde(default)]
+    max_running: Option<usize>,
+}
+
+impl EnsureRequest {
+    /// The most sessions that may run once this request's has started.
+    fn running_cap(&self, supervisor_cap: usize) -> usize {
+        self.max_running
+            .map_or(supervisor_cap, |limit| limit.min(supervisor_cap))
+    }
 }
 
 /// Where a session's shim answers.
@@ -167,7 +181,8 @@ pub(super) struct SessionView {
     generation: u64,
     started_at: DateTime<Utc>,
     state: State,
-    /// `None` once the shim has exited, or when sampling its process tree failed.
+    /// `None` once the shim has exited, when sampling its process tree failed, or while there is
+    /// no CPU rate yet.
     stats: Option<Stats>,
 }
 
@@ -232,13 +247,14 @@ impl Unsampled {
     }
 }
 
-/// Samples the descendants of the shim `pid` off the async workers; `None` if sampling failed.
+/// Samples the descendants of the shim `pid` off the async workers; `None` if sampling failed or
+/// there is no CPU rate yet, so that the reader takes neither for an idle session.
 async fn sample_tree(pid: u32, sampler: &Sampler) -> Option<Stats> {
     let sample = tokio::task::spawn_blocking(move || procstats::sample(pid))
         .await
         .ok()?;
     Some(Stats {
-        cpu_millicores: sampler.record(sample),
+        cpu_millicores: sampler.record(sample)?,
         memory_bytes: sample.memory_bytes,
         processes: sample.processes,
         sampled_at: Utc::now(),
@@ -343,7 +359,7 @@ fn claim(sup: &Supervisor, id: &str, request: &EnsureRequest) -> Result<Claim, S
             request.port
         )));
     }
-    if running.len() >= sup.config.max_sessions {
+    if running.len() >= request.running_cap(sup.config.max_sessions) {
         return Err(SessionError::Conflict(format!(
             "this pod is full: {} sessions running",
             running.len()
@@ -355,18 +371,22 @@ fn claim(sup: &Supervisor, id: &str, request: &EnsureRequest) -> Result<Claim, S
     Ok(claim)
 }
 
-/// Creates the session's directory with `home/` and its scratch directory, and spawns its shim.
+/// Creates the session's directory, its scratch directory and the shared home, each if missing, and
+/// spawns the session's shim.
 /// A session with a scratch directory takes its `TMPDIR` there (`<scratch>/tmp`, created here):
 /// node-local, and writable on a pod whose root filesystem is read-only.
 fn start_shim(sup: &Supervisor, id: &str, request: &EnsureRequest) -> Result<Entry, SessionError> {
     let dir = sup.session_dir(id);
-    create_dir(&dir.join(SESSION_HOME))?;
+    create_dir(&dir)?;
+    let home = sup.shared_home();
+    create_dir(&home)?;
     let scratch = sup.scratch_dir(id);
     if let Some(scratch) = &scratch {
         create_dir(&scratch.join(SCRATCH_TMP))?;
     }
     let binary = &sup.config.shim_binary;
     let mut command = shim_command(binary, &dir, request);
+    command.env("HOME", &home);
     if let Some(scratch) = &scratch {
         command.env("TMPDIR", scratch.join(SCRATCH_TMP));
     }
@@ -387,8 +407,7 @@ fn start_shim(sup: &Supervisor, id: &str, request: &EnsureRequest) -> Result<Ent
     })
 }
 
-/// The shim for one session: handshake mode on the requested port, working in `dir` with
-/// `dir/home` as `HOME`.
+/// The shim for one session: handshake mode on the requested port, working in `dir`.
 fn shim_command(binary: &Path, dir: &Path, request: &EnsureRequest) -> Command {
     let mut command = Command::new(binary);
     command
@@ -400,7 +419,6 @@ fn shim_command(binary: &Path, dir: &Path, request: &EnsureRequest) -> Command {
         .process_group(0)
         .env("HARNESS_SHIM_MODE", "handshake")
         .env("HARNESS_SHIM_LISTEN", format!("0.0.0.0:{}", request.port))
-        .env("HOME", dir.join(SESSION_HOME))
         // The supervisor's bearer is not the session's. Hygiene, not isolation: a session runs as
         // the supervisor's uid and could still read `/proc/<supervisor pid>/environ`.
         .env_remove(TOKEN_ENV)
@@ -599,14 +617,20 @@ fn validate_request(id: &str, request: &EnsureRequest, own_port: u16) -> Result<
     Ok(())
 }
 
-/// The id names the session's directory, so it is checked before any path is built from it.
+/// The id names the session's directory, so it is checked before any path is built from it. The
+/// shared home's name is refused: purging a session of that name would delete it.
 fn validate_id(id: &str) -> Result<(), SessionError> {
-    if is_segment(id) {
-        return Ok(());
+    if !is_segment(id) {
+        return Err(SessionError::Invalid(format!(
+            "session id `{id}` must be one path segment of [A-Za-z0-9._-]"
+        )));
     }
-    Err(SessionError::Invalid(format!(
-        "session id `{id}` must be one path segment of [A-Za-z0-9._-]"
-    )))
+    if id == HOME_DIR {
+        return Err(SessionError::Invalid(format!(
+            "session id `{id}` is the name of the sessions' shared home"
+        )));
+    }
+    Ok(())
 }
 
 /// One directory entry under the workspace root: no separator and no `.`/`..`, so joining it
@@ -631,6 +655,7 @@ mod tests {
         EnsureRequest {
             port,
             shim_token: shim_token.map(str::to_owned),
+            max_running: None,
         }
     }
 
@@ -698,6 +723,7 @@ mod tests {
         assert!(validate_request("s-a", &request(MIN_PORT, None), OWN_PORT).is_ok());
         assert!(validate_request("s-a", &request(u16::MAX, Some("t")), OWN_PORT).is_ok());
         assert!(refused("../x", &request(MIN_PORT, None)));
+        assert!(refused(HOME_DIR, &request(MIN_PORT, None)));
         assert!(refused("s-a", &request(MIN_PORT - 1, None)));
         assert!(refused("s-a", &request(OWN_PORT, None)));
         assert!(refused("s-a", &request(MIN_PORT, Some(""))));

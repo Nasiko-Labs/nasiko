@@ -4,11 +4,15 @@
  */
 import type { VariantProps } from 'class-variance-authority'
 import type { badgeVariants } from '@nasiko/ui/primitives/badge'
-import { copy } from '../copy'
+import { copy, errorCopy } from '../copy'
 import { isLivePhase, type LiveTurn } from '../turnMachine'
 import { RUNTIME_STATES, type RuntimeState } from './types'
 
 export type { RuntimeState }
+
+const limit = errorCopy.codingSessionLimit
+/** A start refused because every running session is busy (`last_start_error` `session_limit`): the chat's own words. */
+export const sessionLimitWords = `${limit.problem} ${limit.cause} ${limit.action}`
 
 /** A state in words ("Sleeping"). */
 export const sessionStateLabel = (state: RuntimeState) => copy.sessionState[state]

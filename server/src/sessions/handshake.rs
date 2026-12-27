@@ -21,6 +21,7 @@ use nasiko_runtime::TransportTls;
 use super::background::SandboxRestarts;
 use super::process::Reached;
 use super::profile::{FILES_ENV, ProfileFile};
+use super::turn::TurnOutlet;
 
 use crate::coding::turn::CodingTurnError;
 
@@ -33,8 +34,9 @@ const CLONE_TIMEOUT_KEY: &str = "WORKSPACE_CLONE_TIMEOUT_SECS";
 const CONTROL_TIMEOUT: Duration = Duration::from_secs(10);
 /// A restart is synchronous: the shim's terminate grace plus the spawn.
 const RESTART_TIMEOUT: Duration = Duration::from_secs(25);
-/// How long a turn waits, beyond any clone, for the harness to run on the session's configuration.
-const START_WAIT: Duration = Duration::from_secs(15);
+/// How long a turn waits, beyond any clone, for the harness to run on the session's configuration;
+/// a session's start waits no longer than this, clone included.
+pub(super) const START_WAIT: Duration = Duration::from_secs(15);
 /// The shim's clone budget when the configure body names none (the shim's own default).
 const DEFAULT_CLONE_WAIT: Duration = Duration::from_secs(300);
 const RESTART_POLL: Duration = Duration::from_millis(250);
@@ -71,6 +73,10 @@ pub(crate) enum HandshakeError {
     /// The harness exited after the restart, or never came up on the new configuration in time.
     #[error("shim harness did not start after restart: {0}")]
     RestartFailed(String),
+    /// The shim holds the configuration but was still on its first start (cloning the repository)
+    /// when the wait for it ended. It goes on by itself.
+    #[error("no harness on the session's configuration after {0}s: the shim is still starting it")]
+    StillStarting(u64),
     /// The sandbox's TLS material (CA, client identity) could not be used for the control client.
     #[error("unusable sandbox TLS material: {0}")]
     BadTls(String),
@@ -492,6 +498,13 @@ pub(crate) struct Preparation<'a> {
     pub lease_lost: &'a AtomicBool,
     /// Whether the running harness may be restarted to take a changed configuration.
     pub restarts: SandboxRestarts,
+    /// How long to wait for the shim's first start of the harness, its clone included: a turn
+    /// needs the harness and waits it out ([`first_start_wait`]), a session's start does not
+    /// ([`START_WAIT`]).
+    pub first_start_wait: Duration,
+    /// Where a turn tells its request that it waits: told before a clone, a harness start or a
+    /// restart is waited for. `None` when no request waits (a session's start).
+    pub(super) outlet: Option<&'a TurnOutlet>,
 }
 
 /// What [`prepare`] learned about the shim.
@@ -519,6 +532,8 @@ pub(crate) async fn prepare(
         body,
         lease_lost,
         restarts,
+        first_start_wait,
+        outlet,
     } = *wanted;
     let status = match client.status().await {
         Ok(status) => status,
@@ -537,34 +552,31 @@ pub(crate) async fn prepare(
     let wanted_action = decide(&status, &body.env_hash);
     let action = deferring(wanted_action, &status, restarts);
     let restart_deferred = action != wanted_action;
-    if action != Action::Connect && lease_lost.load(Ordering::SeqCst) {
-        return Err(HandshakeError::Superseded);
+    if action != Action::Connect {
+        if lease_lost.load(Ordering::SeqCst) {
+            return Err(HandshakeError::Superseded);
+        }
+        if let Some(outlet) = outlet {
+            outlet.waking().await;
+        }
     }
     // A configure or restart spawns the next child; the poll expects the generation after this one.
     let expect = status.child_generation.map(|g| g + 1);
     let first_start = status.child == "waiting";
-    let first_start_budget = clone_wait(body) + START_WAIT;
     let settled = match action {
         Action::Connect => status,
         Action::Configure => {
             client.configure(body).await?;
             // The shim answers at once; its first start (clone, spawn) or respawn runs after.
             let budget = if first_start {
-                first_start_budget
+                first_start_wait
             } else {
                 START_WAIT
             };
             wait_for_child(client, &body.env_hash, expect, budget, lease_lost).await?
         }
         Action::Wait => {
-            wait_for_child(
-                client,
-                &body.env_hash,
-                expect,
-                first_start_budget,
-                lease_lost,
-            )
-            .await?
+            wait_for_child(client, &body.env_hash, expect, first_start_wait, lease_lost).await?
         }
         Action::ConfigureAndRestart => {
             client.configure(body).await?;
@@ -596,66 +608,112 @@ fn deferring(action: Action, status: &ShimStatus, restarts: SandboxRestarts) -> 
     action
 }
 
-/// How long the shim may spend cloning the session's repository before it starts the harness.
-fn clone_wait(body: &Configure) -> Duration {
-    match &body.workspace {
+/// How long the shim's first start of the harness may take: [`START_WAIT`], after what it may
+/// spend cloning the session's repository.
+pub(super) fn first_start_wait(body: &Configure) -> Duration {
+    let clone_wait = match &body.workspace {
         Some(w) => w
             .timeout_secs
             .map_or(DEFAULT_CLONE_WAIT, Duration::from_secs),
         None => Duration::ZERO,
-    }
+    };
+    clone_wait + START_WAIT
 }
 
 /// Restart, then wait for the child to run the wanted configuration; the status that showed it.
-/// A restart that times out is not a failure: the shim may still be replacing the child, so the
-/// status poll decides.
 async fn restart_and_wait(
     client: &ControlClient<'_>,
     want: &str,
     expect: Option<u64>,
     lease_lost: &AtomicBool,
 ) -> Result<ShimStatus, HandshakeError> {
-    // A restart that timed out may still complete: expect the generation after the one seen.
-    let generation = match client.restart().await {
-        Ok(generation) => generation.or(expect),
-        Err(e) if e.is_timeout() => expect,
-        Err(e) => return Err(e),
-    };
+    let generation = restart(client, expect).await?;
     wait_for_child(client, want, generation, START_WAIT, lease_lost).await
+}
+
+/// Restart the harness; the child generation to wait for, `expect` when the shim names none. A
+/// restart that times out is not a failure: the shim may still be replacing the child, so the
+/// status poll decides.
+async fn restart(
+    client: &ControlClient<'_>,
+    expect: Option<u64>,
+) -> Result<Option<u64>, HandshakeError> {
+    match client.restart().await {
+        Ok(generation) => Ok(generation.or(expect)),
+        Err(e) if e.is_timeout() => Ok(expect),
+        Err(e) => Err(e),
+    }
+}
+
+/// What a status says of the child being waited for.
+#[derive(Debug, PartialEq, Eq)]
+enum Awaited {
+    /// It runs, on the wanted configuration as far as the shim can tell.
+    Ready,
+    /// It runs on another configuration: it was started just before the wanted one was stored.
+    Outdated,
+    Exited,
+    /// It has not started yet.
+    Pending,
+}
+
+/// What `status` says of the child of `generation` (when known) that is to run on `want`.
+fn awaited(status: &ShimStatus, want: &str, generation: Option<u64>) -> Awaited {
+    let advanced =
+        matches!((generation, status.child_generation), (Some(g), Some(now)) if now >= g);
+    match (status.child.as_str(), status.running_env_hash.as_deref()) {
+        // `exited` is the old child until the generation advances (the shim clears it when it
+        // spawns the next); a shim reporting no generation cannot tell, so it is a failure.
+        ("exited", _) if advanced || status.child_generation.is_none() => Awaited::Exited,
+        ("running", Some(running)) if running == want => Awaited::Ready,
+        ("running", Some(_)) if advanced => Awaited::Outdated,
+        // An older shim does not say what its child runs on: the generation is all there is to
+        // see, or, when it reports neither, a running child.
+        ("running", None) if advanced || status.child_generation.is_none() => Awaited::Ready,
+        _ => Awaited::Pending,
+    }
 }
 
 /// Poll status until the harness is running on `want`, or fail if it exited or `budget` passes;
 /// the status that showed it running. `generation` is the child generation the awaited child will
-/// have, when known.
+/// have, when known. A child found on another configuration is restarted, once, and waited for
+/// [`START_WAIT`] more.
 async fn wait_for_child(
     client: &ControlClient<'_>,
     want: &str,
-    generation: Option<u64>,
-    budget: Duration,
+    mut generation: Option<u64>,
+    mut budget: Duration,
     lease_lost: &AtomicBool,
 ) -> Result<ShimStatus, HandshakeError> {
-    let deadline = Instant::now() + budget;
+    let mut deadline = Instant::now() + budget;
+    let mut restarted = false;
     loop {
         if lease_lost.load(Ordering::SeqCst) {
             return Err(HandshakeError::Superseded);
         }
         let status = client.status().await?;
-        let advanced =
-            matches!((generation, status.child_generation), (Some(g), Some(now)) if now >= g);
-        // `exited` is the old child until the generation advances (the shim clears it when it
-        // spawns the next); a shim reporting no generation cannot tell, so it is a failure.
-        if status.child == "exited" && (advanced || status.child_generation.is_none()) {
-            return Err(HandshakeError::RestartFailed("the harness exited".into()));
-        }
-        if status.child == "running" {
-            let on_new_config = status.running_env_hash.as_deref() == Some(want);
-            // An older shim reports neither field: a running child is all there is to see.
-            let unreported = status.running_env_hash.is_none() && status.child_generation.is_none();
-            if on_new_config || advanced || unreported {
-                return Ok(status);
+        match awaited(&status, want, generation) {
+            Awaited::Ready => return Ok(status),
+            Awaited::Exited => {
+                return Err(HandshakeError::RestartFailed("the harness exited".into()));
             }
+            Awaited::Outdated if !restarted => {
+                if lease_lost.load(Ordering::SeqCst) {
+                    return Err(HandshakeError::Superseded);
+                }
+                tracing::info!("the harness started on an older configuration; restarting it");
+                restarted = true;
+                generation = restart(client, status.child_generation.map(|g| g + 1)).await?;
+                budget = START_WAIT;
+                deadline = Instant::now() + budget;
+                continue;
+            }
+            Awaited::Outdated | Awaited::Pending => {}
         }
         if Instant::now() >= deadline {
+            if status.child == "waiting" {
+                return Err(HandshakeError::StillStarting(budget.as_secs()));
+            }
             return Err(HandshakeError::RestartFailed(format!(
                 "no harness on the session's configuration after {}s",
                 budget.as_secs()
@@ -1165,6 +1223,8 @@ mod tests {
                 body,
                 lease_lost: &AtomicBool::new(false),
                 restarts,
+                first_start_wait: first_start_wait(body),
+                outlet: None,
             },
         )
         .await;
@@ -1232,6 +1292,48 @@ mod tests {
         assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
     }
 
+    /// What a session's start relies on: a wait shorter than the clone ends, says the shim is still
+    /// at it, and has left it configured.
+    #[tokio::test]
+    async fn a_first_start_that_outlasts_the_wait_is_reported_as_still_starting() {
+        let seen: Seen = Seen::default();
+        let ws = serve(axum::Router::new().fallback(any(fake)).with_state(Fake {
+            seen: seen.clone(),
+            status: Arc::new(Mutex::new(shim_status(
+                "handshake",
+                false,
+                "",
+                "",
+                "waiting",
+            ))),
+            after_configure: "running",
+        }))
+        .await;
+        let http = http();
+        let client = ControlClient {
+            http: &http,
+            base_ws_url: &ws,
+            routing: &[],
+            bearer: "tok",
+        };
+        let body = body();
+        let err = prepare(
+            &client,
+            &Preparation {
+                body: &body,
+                lease_lost: &AtomicBool::new(false),
+                restarts: SandboxRestarts::Allowed,
+                first_start_wait: Duration::ZERO,
+                outlet: None,
+            },
+        )
+        .await
+        .err();
+        assert!(matches!(err, Some(HandshakeError::StillStarting(0))));
+        let status = client.status().await.unwrap();
+        assert_eq!(decide(&status, &body.env_hash), Action::Wait);
+    }
+
     #[tokio::test]
     async fn a_configure_on_an_exited_child_waits_for_the_respawn() {
         let (calls, elapsed) =
@@ -1245,6 +1347,61 @@ mod tests {
             ]
         );
         assert!(elapsed >= Duration::from_millis(400), "{elapsed:?}");
+    }
+
+    /// The clone ends and the harness starts just before the configure lands: the shim stores the
+    /// new configuration without restarting, so the child it started has to be replaced.
+    #[tokio::test]
+    async fn a_first_start_on_the_configuration_before_is_restarted_onto_the_wanted_one() {
+        let mut status = shim_status("handshake", true, "old", "", "waiting");
+        status["child_generation"] = 0.into();
+        let shim = Fake {
+            seen: Seen::default(),
+            status: Arc::new(Mutex::new(status)),
+            after_configure: "running",
+        };
+        let app = axum::Router::new()
+            .route(
+                "/control/configure",
+                axum::routing::post(
+                    |State(f): State<Fake>, axum::Json(sent): axum::Json<serde_json::Value>| async move {
+                        let mut st = f.status.lock().unwrap();
+                        st["env_hash"] = sent["env_hash"].clone();
+                        st["child"] = "running".into();
+                        st["running_env_hash"] = "old".into();
+                        st["child_generation"] = 1.into();
+                        StatusCode::NO_CONTENT
+                    },
+                ),
+            )
+            .fallback(any(fake))
+            .with_state(shim.clone());
+        let ws = serve(app).await;
+        let http = http();
+        let client = ControlClient {
+            http: &http,
+            base_ws_url: &ws,
+            routing: &[],
+            bearer: "tok",
+        };
+        let body = body();
+        prepare(
+            &client,
+            &Preparation {
+                body: &body,
+                lease_lost: &AtomicBool::new(false),
+                restarts: SandboxRestarts::Allowed,
+                first_start_wait: START_WAIT,
+                outlet: None,
+            },
+        )
+        .await
+        .unwrap();
+        let settled = client.status().await.unwrap();
+        assert_eq!(settled.running_env_hash, Some(body.env_hash));
+        let restarts = shim.seen.lock().unwrap();
+        let restarts = restarts.iter().filter(|c| c.1 == "/control/restart");
+        assert_eq!(restarts.count(), 1);
     }
 
     #[test]
@@ -1408,6 +1565,8 @@ mod tests {
                 body: &body(),
                 lease_lost: &AtomicBool::new(false),
                 restarts: SandboxRestarts::Allowed,
+                first_start_wait: START_WAIT,
+                outlet: None,
             },
         )
         .await
@@ -1443,6 +1602,8 @@ mod tests {
                 body: &body(),
                 lease_lost: &AtomicBool::new(true),
                 restarts: SandboxRestarts::Allowed,
+                first_start_wait: START_WAIT,
+                outlet: None,
             },
         )
         .await

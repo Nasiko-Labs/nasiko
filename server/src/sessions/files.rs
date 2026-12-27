@@ -413,7 +413,7 @@ pub(crate) async fn running_shim(
     state: &AppState,
     row: &SessionRow,
 ) -> Result<ShimAddress, Unreachable> {
-    if row.sandbox_ref.is_none() {
+    if row.sandbox_ref.is_none() || suspended_by_row(row) {
         return Err(Unreachable::NotRunning);
     }
     let failed = |e: &dyn std::fmt::Display| Unreachable::Failed(e.to_string());
@@ -439,6 +439,13 @@ pub(crate) async fn running_shim(
         tls,
         bearer,
     })
+}
+
+/// Whether the session's own row says its sandbox is suspended or being suspended. The row is
+/// asked before the provider: one just told to stop a sandbox may not answer for it at all (a pod
+/// on its way out), and that is "not running", never a failure.
+fn suspended_by_row(row: &SessionRow) -> bool {
+    matches!(row.runtime_state.as_str(), "parked" | "stopping")
 }
 
 /// `/control/file`'s answer.

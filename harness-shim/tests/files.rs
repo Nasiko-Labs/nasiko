@@ -24,6 +24,7 @@ async fn shim() -> (SocketAddr, tempfile::TempDir, PathBuf) {
         workspace: None,
         workspace_mount: mount.clone(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
         mode: Mode::Handshake,
     };

@@ -3,6 +3,7 @@
  * table): a directory's entries, a file's text and version, saving an edit against that version, a download link, and
  * waking the session's sandbox. Keys sit under the session's own (`['coding-sessions', 'files', id, …]`), so one
  * invalidation refreshes the panel. None of them wakes a sleeping sandbox: that is `POST …/wake`, the person's choice.
+ * A listing or content read carries `auto=1` unless the person asked for it (`asked.ts`).
  */
 import {
   queryOptions,
@@ -10,9 +11,11 @@ import {
   useQueries,
   useQuery,
   type QueryClient,
+  type QueryKey,
 } from '@tanstack/react-query'
 import { apiData, apiUrl, withQuery } from '@nasiko/data-access/client'
 import { codingSessionKeys, readCodingSession } from '@nasiko/features/chat/coding/api'
+import { noteAsked, takeAsked } from './asked'
 import { tuning } from './tuning'
 import {
   fileContentSchema,
@@ -36,6 +39,18 @@ export const filesKeys = {
     ['coding-sessions', 'files', sessionId, 'content', path] as const,
 }
 
+/** A read's query: `auto=1` unless a click noted this key (`asked.ts`). */
+const readParams = (key: QueryKey, path: string) => ({ path, auto: takeAsked(key) ? null : 1 })
+
+const readContent = (sessionId: string, path: string, signal: AbortSignal) =>
+  apiData<FileContent>(
+    withQuery(
+      `${base(sessionId)}/files/content`,
+      readParams(filesKeys.content(sessionId, path), path),
+    ),
+    { signal, schema: fileContentSchema },
+  )
+
 /**
  * Files queries are never retried by the client's default (a 5xx is `sandbox_error`, which a retry rarely fixes and
  * which the panel offers to try again itself); a 4xx never is anyway.
@@ -44,10 +59,10 @@ const dirQuery = (sessionId: string, path: string) =>
   queryOptions({
     queryKey: filesKeys.dir(sessionId, path),
     queryFn: ({ signal }) =>
-      apiData<Listing>(withQuery(`${base(sessionId)}/files`, { path }), {
-        signal,
-        schema: listingSchema,
-      }),
+      apiData<Listing>(
+        withQuery(`${base(sessionId)}/files`, readParams(filesKeys.dir(sessionId, path), path)),
+        { signal, schema: listingSchema },
+      ),
     staleTime: tuning.LISTING_STALE_MS,
     retry: false,
     meta: { path: '/api/sessions/:id/files' },
@@ -61,11 +76,7 @@ export const useDirectories = (sessionId: string, paths: readonly string[]) =>
 export const useFileContent = (sessionId: string, path: string | null) =>
   useQuery({
     queryKey: filesKeys.content(sessionId, path ?? ''),
-    queryFn: ({ signal }) =>
-      apiData<FileContent>(withQuery(`${base(sessionId)}/files/content`, { path: path ?? '' }), {
-        signal,
-        schema: fileContentSchema,
-      }),
+    queryFn: ({ signal }) => readContent(sessionId, path ?? '', signal),
     enabled: path !== null,
     // The file is read again only when the panel asks (a turn ended, Refresh, a conflict): a refetch while the person
     // types must never move the version under their edit.
@@ -76,17 +87,17 @@ export const useFileContent = (sessionId: string, path: string | null) =>
   })
 
 /** Read a file now, for a conflict's compare (the cache keeps it, so the editor sees the same answer). */
-export const readFileNow = (client: QueryClient, sessionId: string, path: string) =>
-  client.fetchQuery({
-    queryKey: filesKeys.content(sessionId, path),
-    queryFn: ({ signal }) =>
-      apiData<FileContent>(withQuery(`${base(sessionId)}/files/content`, { path }), {
-        signal,
-        schema: fileContentSchema,
-      }),
+export const readFileNow = (client: QueryClient, sessionId: string, path: string) => {
+  const queryKey = filesKeys.content(sessionId, path)
+  noteAsked(queryKey)
+  // The same read as `useFileContent`'s: the cache keeps this function for later invalidations, which are automatic.
+  return client.fetchQuery({
+    queryKey,
+    queryFn: ({ signal }) => readContent(sessionId, path, signal),
     staleTime: 0,
     retry: false,
   })
+}
 
 /** `PUT …/files/content`: a mutation, so a 401 takes the app's sign-in path. Never retried (it writes). */
 export const useSaveFile = (sessionId: string) =>

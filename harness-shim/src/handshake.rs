@@ -9,13 +9,13 @@ use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use tokio::sync::Notify;
 
 use crate::files::{FileSpec, expand_home};
-use crate::workspace::{CloneSpec, DEFAULT_TIMEOUT};
+use crate::workspace::{CloneSpec, DEFAULT_TIMEOUT, HOME_DIR};
 
 /// The key (process env in env mode, configure `env` in handshake mode) naming the harness command.
 pub const HARNESS_CMD: &str = "HARNESS_CMD";
@@ -262,7 +262,7 @@ impl Handshake {
     }
 
     /// The directory the session works in; reported so the server can use it as the ACP cwd.
-    pub(crate) fn mount(&self) -> &std::path::Path {
+    pub(crate) fn mount(&self) -> &Path {
         &self.mount
     }
 
@@ -290,13 +290,50 @@ impl Handshake {
             .collect()
     }
 
-    /// The child's `HOME`: the configuration's, else the shim's own, else `home` under the
-    /// session's workspace, so sessions sharing a pod never share a fallback home.
+    /// Where a read of `path` for the platform is confined: the roots, and the path in them.
+    /// `home/...` is the harness's `HOME` wherever that is, since the server names a subagent's
+    /// transcript that way under every provider and sessions sharing a pod keep their `HOME` outside
+    /// their workspaces. Everything else is [`Self::roots`]'. For reads only: nothing is written to
+    /// a `HOME` outside the workspace on the platform's behalf.
+    pub(crate) fn read_scope<'a>(&self, path: &'a str) -> (Vec<PathBuf>, &'a str) {
+        let home = self.home();
+        let in_home = Path::new(path)
+            .strip_prefix(HOME_DIR)
+            .ok()
+            .and_then(Path::to_str);
+        match in_home {
+            Some(rest) if home != self.mount.join(HOME_DIR) => (vec![home], rest),
+            _ => (self.roots(), path),
+        }
+    }
+
+    /// Where `/control/file` may read a file's text: [`Self::roots`], and the harness's `HOME` when
+    /// sessions sharing a pod keep it outside their workspaces, so an edit the agent asks to make
+    /// there still gets its diff and its changed-since-shown check. For reads only, as
+    /// [`Self::read_scope`].
+    pub(crate) fn readable_roots(&self) -> Vec<PathBuf> {
+        let mut roots = self.roots();
+        let home = self.home();
+        if home.is_absolute() && !home.starts_with(&self.mount) {
+            roots.push(home);
+        }
+        roots
+    }
+
+    /// The `HOME` a child started now would get.
+    fn home(&self) -> PathBuf {
+        let state = self.lock();
+        let configured = state.config.as_ref().map(|c| &c.env);
+        PathBuf::from(self.child_home(configured.unwrap_or(&HashMap::new())))
+    }
+
+    /// The child's `HOME`: the configuration's, else the shim's own (which a supervisor sets to the
+    /// home its sessions share), else `home` under the session's workspace.
     fn child_home(&self, env: &HashMap<String, String>) -> String {
         env.get("HOME")
             .cloned()
             .or_else(|| std::env::var("HOME").ok())
-            .unwrap_or_else(|| self.mount.join("home").display().to_string())
+            .unwrap_or_else(|| self.mount.join(HOME_DIR).display().to_string())
     }
 
     /// The repository to clone before the first spawn.
@@ -418,6 +455,55 @@ mod tests {
     #[test]
     fn an_unconfigured_handshake_shim_has_nothing_to_launch() {
         assert!(handshake().launch().is_none());
+    }
+
+    #[test]
+    fn a_read_under_home_follows_a_home_outside_the_workspace_and_stays_in_it() {
+        let pod = tempfile::tempdir().unwrap();
+        let root = pod.path().canonicalize().unwrap();
+        let (mount, home) = (root.join("s-a"), root.join("home"));
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(mount.join("home")).unwrap();
+        std::os::unix::fs::symlink(&mount, home.join("out")).unwrap();
+        let reads = |harness_home: &Path, path: &str| {
+            let h = Handshake::new(Mode::Handshake, None, None, Vec::new(), mount.clone());
+            let mut c = configure("h1");
+            c.env
+                .insert("HOME".into(), harness_home.display().to_string());
+            h.apply(c);
+            let (roots, path) = h.read_scope(path);
+            crate::inspect::confine_any(&roots, path)
+        };
+        assert_eq!(reads(&home, "home/.codex/a"), Some(home.join(".codex/a")));
+        assert_eq!(reads(&home, "homework/a"), Some(mount.join("homework/a")));
+        for escape in ["home/../s-a/x", "home/out/x", "home//etc/../.."] {
+            assert_eq!(reads(&home, escape), None, "{escape}");
+        }
+        let inside = mount.join("home");
+        assert_eq!(reads(&inside, "home/a"), Some(inside.join("a")));
+    }
+
+    #[test]
+    fn a_file_in_a_home_outside_the_workspace_is_readable_by_its_full_path() {
+        let pod = tempfile::tempdir().unwrap();
+        let root = pod.path().canonicalize().unwrap();
+        let (mount, home) = (root.join("s-a"), root.join("home"));
+        std::fs::create_dir_all(home.join(".codex")).unwrap();
+        std::fs::create_dir_all(root.join("s-b")).unwrap();
+        std::fs::create_dir_all(&mount).unwrap();
+        let h = Handshake::new(Mode::Handshake, None, None, Vec::new(), mount.clone());
+        let mut c = configure("h1");
+        c.env.insert("HOME".into(), home.display().to_string());
+        h.apply(c);
+        let reads =
+            |path: &Path| crate::inspect::confine_any(&h.readable_roots(), path.to_str().unwrap());
+        let setting = home.join(".codex/config.toml");
+        assert_eq!(reads(&setting), Some(setting.clone()));
+        assert_eq!(reads(&root.join("s-b/a.rs")), None);
+        assert_eq!(
+            crate::inspect::confine_any(&h.roots(), setting.to_str().unwrap()),
+            None
+        );
     }
 
     #[test]

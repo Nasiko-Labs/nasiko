@@ -6,6 +6,8 @@
 //! preview's pass cookie. Back: the app's answer, less its connection headers and any cookie it
 //! scopes wider than the preview's own host, marked `noindex`.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use axum::body::Body;
@@ -14,6 +16,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use http_body::Body as _;
 use hyper_util::rt::TokioIo;
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::site::Site;
 use crate::sessions::files::ShimAddress;
@@ -22,6 +25,10 @@ use crate::sessions::handshake::with_transport_tls;
 /// How long reaching the sandbox's shim may take. There is no deadline on the answer: an event
 /// stream or a long poll is a normal one.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long closing both sides of an ended relay may take: a peer that stopped reading could hold
+/// a TLS close back.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Headers that describe one connection, not the message (RFC 9110 section 7.6.1), dropped on
 /// each hop; an upgrade's `Connection` and `Upgrade` are put back where they belong.
@@ -48,6 +55,10 @@ pub(super) fn client_builder() -> reqwest::ClientBuilder {
         .no_zstd()
 }
 
+/// What runs beside an upgraded connection while it is open; the connection outlives it when it
+/// ends first.
+pub(super) type WhileOpen = Pin<Box<dyn Future<Output = ()> + Send>>;
+
 /// One preview request's way to its shim.
 pub(super) struct Forward<'a> {
     /// The shared preview client ([`client_builder`]).
@@ -58,12 +69,14 @@ pub(super) struct Forward<'a> {
     pub(super) host: &'a str,
     /// The pass cookie's name, which is never sent on.
     pub(super) pass_cookie: &'a str,
+    /// Never polled for a plain request.
+    pub(super) while_open: WhileOpen,
 }
 
 impl Forward<'_> {
     /// Sends `request` to the shim and answers with what came back. An upgrade the app accepts
     /// is spliced through once both sides have switched.
-    pub(super) async fn send(&self, mut request: Request) -> Response {
+    pub(super) async fn send(self, mut request: Request) -> Response {
         let Some(url) = self.shim_url(&request) else {
             return (StatusCode::BAD_REQUEST, "not a path the preview serves").into_response();
         };
@@ -111,7 +124,7 @@ impl Forward<'_> {
 
     /// The shim's answer as the browser gets it.
     fn answer(
-        &self,
+        self,
         answer: reqwest::Response,
         browser_side: Option<hyper::upgrade::OnUpgrade>,
     ) -> Response {
@@ -122,7 +135,7 @@ impl Forward<'_> {
         let headers = inbound_headers(answer.headers(), self.host, self.pass_cookie);
         let body = match (switched_to.is_some(), browser_side) {
             (true, Some(browser_side)) => {
-                splice(browser_side, answer);
+                splice(browser_side, answer, self.while_open);
                 Body::empty()
             }
             _ => Body::from_stream(answer.bytes_stream()),
@@ -257,20 +270,46 @@ fn mark_upgrade(headers: &mut HeaderMap, protocol: HeaderValue) {
     headers.insert(header::UPGRADE, protocol);
 }
 
-/// Copies bytes both ways between the browser's and the shim's upgraded connections until
-/// either closes. Spawned: the browser's side switches only once the `101` has been answered.
-fn splice(browser: hyper::upgrade::OnUpgrade, shim: reqwest::Response) {
+/// Relays the browser's and the shim's upgraded connections ([`relay`]). Spawned: the browser's
+/// side switches only once the `101` has been answered.
+fn splice(browser: hyper::upgrade::OnUpgrade, shim: reqwest::Response, while_open: WhileOpen) {
     tokio::spawn(async move {
         let (browser, shim) = tokio::join!(browser, shim.upgrade());
-        let (Ok(browser), Ok(mut shim)) = (browser, shim) else {
+        let (Ok(browser), Ok(shim)) = (browser, shim) else {
             tracing::debug!("a preview upgrade did not complete on both sides");
             return;
         };
-        let mut browser = TokioIo::new(browser);
-        if let Err(e) = tokio::io::copy_bidirectional(&mut browser, &mut shim).await {
-            tracing::debug!(error = %e, "preview upgrade closed");
-        }
+        relay(TokioIo::new(browser), shim, while_open).await;
     });
+}
+
+/// Copies bytes both ways until either side ends, then closes both: one side left open by its peer
+/// would keep the session in use. `while_open` runs meanwhile; its end leaves the relay running.
+async fn relay(
+    browser: impl AsyncRead + AsyncWrite,
+    shim: impl AsyncRead + AsyncWrite,
+    while_open: WhileOpen,
+) {
+    let (mut from_browser, mut to_browser) = tokio::io::split(browser);
+    let (mut from_shim, mut to_shim) = tokio::io::split(shim);
+    let ended = {
+        let copy = async {
+            tokio::select! {
+                ended = tokio::io::copy(&mut from_browser, &mut to_shim) => ended,
+                ended = tokio::io::copy(&mut from_shim, &mut to_browser) => ended,
+            }
+        };
+        tokio::pin!(copy);
+        tokio::select! {
+            ended = &mut copy => ended,
+            () = while_open => copy.await,
+        }
+    };
+    if let Err(e) = ended {
+        tracing::debug!(error = %e, "preview upgrade closed");
+    }
+    let close = async { tokio::join!(to_browser.shutdown(), to_shim.shutdown()) };
+    let _ = tokio::time::timeout(CLOSE_TIMEOUT, close).await;
 }
 
 #[cfg(test)]
@@ -286,6 +325,36 @@ mod tests {
             map.append(*name, value.parse().unwrap());
         }
         map
+    }
+
+    /// The browser goes away while the app keeps its side open: the relay ends at once, the app
+    /// sees the close, and what kept the session in use is dropped.
+    #[tokio::test]
+    async fn a_relay_ends_when_the_browsers_side_closes() {
+        use tokio::io::AsyncReadExt;
+        let (mut browser, browser_side) = tokio::io::duplex(64);
+        let (mut app, app_side) = tokio::io::duplex(64);
+        let (in_use, dropped) = tokio::sync::oneshot::channel::<()>();
+        let while_open: WhileOpen = Box::pin(async move {
+            let _in_use = in_use;
+            std::future::pending().await
+        });
+        let relay = tokio::spawn(relay(browser_side, app_side, while_open));
+
+        browser.write_all(b"ping").await.unwrap();
+        let mut heard = [0u8; 4];
+        app.read_exact(&mut heard).await.unwrap();
+        assert_eq!(&heard, b"ping");
+
+        drop(browser);
+        let ended = async {
+            assert_eq!(app.read(&mut heard).await.unwrap(), 0, "the app sees it");
+            relay.await.unwrap();
+            assert!(dropped.await.is_err(), "nothing keeps the session in use");
+        };
+        tokio::time::timeout(Duration::from_secs(2), ended)
+            .await
+            .expect("the relay ends promptly");
     }
 
     #[test]

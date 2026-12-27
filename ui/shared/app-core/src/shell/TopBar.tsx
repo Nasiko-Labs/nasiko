@@ -92,23 +92,32 @@ export function ShellTopBar({
  * link (pass a router `Link`); the last is the current page, plain text (or, when it isn't text, drawn as given:
  * Chat's title with its rename button).
  */
-function Crumbs({ group, items }: { group?: string | null; items: ReactNode[] }) {
+function Crumbs({
+  group,
+  items,
+  collapseRoot = false,
+}: {
+  group?: string | null
+  items: ReactNode[]
+  collapseRoot?: boolean
+}) {
   const last = items.length - 1
+  const above = collapseRoot ? '@max-[479px]:hidden' : undefined
   return (
     <Breadcrumb aria-label="Breadcrumb" className="min-w-0">
       <BreadcrumbList className="flex-nowrap gap-1.5 sm:gap-1.5">
         {group ? (
           <>
-            <BreadcrumbItem className="shrink-0">{group}</BreadcrumbItem>
-            <BreadcrumbSeparator />
+            <BreadcrumbItem className={cn('shrink-0', above)}>{group}</BreadcrumbItem>
+            <BreadcrumbSeparator className={above} />
           </>
         ) : null}
         {items.map((it, i) => (
           // eslint-disable-next-line @eslint-react/no-array-index-key -- a breadcrumb's levels are positional, never reordered
           <Fragment key={i}>
-            {i > 0 ? <BreadcrumbSeparator /> : null}
+            {i > 0 ? <BreadcrumbSeparator className={above} /> : null}
             {i < last ? (
-              <BreadcrumbItem className="shrink-0">
+              <BreadcrumbItem className={cn('shrink-0', above)}>
                 {/* A non-last level is a link element (its page's Link): BreadcrumbLink renders as it. */}
                 <BreadcrumbLink
                   render={it as ReactElement}
@@ -140,7 +149,8 @@ function Crumbs({ group, items }: { group?: string | null; items: ReactNode[] })
  * Without `root` or `trail` the shell's own breadcrumb stays. `actions` sit at the right, `stepper` (a `PrevNext`)
  * rightmost. Render one per page, in every state the page has (loading, error), so the arrows never move. Below
  * 640 px the actions render here, in the page, so the bar keeps room for the breadcrumb and the arrows;
- * `pinActions` keeps a page's few small ones (Chat's) in the bar.
+ * `pinActions` keeps a page's few small ones (Chat's) in the bar. `collapseRoot` drops every level but the last below
+ * 480 px of bar, for a page whose last level needs the room (a coding session's title).
  */
 export function TopBar({
   root,
@@ -148,12 +158,14 @@ export function TopBar({
   actions,
   stepper,
   pinActions = false,
+  collapseRoot = false,
 }: {
   root?: ReactNode
   trail?: ReactNode[]
   actions?: ReactNode
   stepper?: ReactNode
   pinActions?: boolean
+  collapseRoot?: boolean
 }) {
   const slot = use(TopBarContext)
   const { setClaims, item } = slot
@@ -167,7 +179,13 @@ export function TopBar({
     return () => setClaims((n) => n - 1)
   }, [claims, setClaims])
   // The group follows the page's nav item (Account settings has none, so no group either).
-  const own = claims ? <Crumbs group={item?.group} items={head ? [head, ...trail] : trail} /> : null
+  const own = claims ? (
+    <Crumbs
+      group={item?.group}
+      items={head ? [head, ...trail] : trail}
+      collapseRoot={collapseRoot}
+    />
+  ) : null
   return (
     <>
       {own && slot.crumbs ? createPortal(own, slot.crumbs) : null}

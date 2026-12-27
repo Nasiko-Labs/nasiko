@@ -109,6 +109,7 @@ pub async fn run_coding_turn_sse(
             // A deployed coding agent has no shim to read its workspace through: its diffs stay
             // as the agent sends them.
             files: None,
+            roots: super::modes::scope::WorkspaceRoots::default(),
             approvals: None,
             // The gateway is the same one a harness session reaches, with the same catalog.
             mcp: Some(std::sync::Arc::new(

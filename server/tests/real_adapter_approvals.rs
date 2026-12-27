@@ -12,7 +12,7 @@
 //!   cargo test -p nasiko-server --test real_adapter_approvals -- --ignored --test-threads=1
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1081,7 +1081,7 @@ async fn claude_code_in_auto_edit_still_asks_before_a_command_and_in_auto_does_n
 // sandbox off and ask before every patch and every command the image's rules
 // (`agents/harnesses/codex/read-only.rules`) do not allow, while Full access asks for nothing. Each
 // turn is put in its mode the way a session turn puts it (`set_mode`), Codex reads the
-// `config.toml` the harness profile renders (`sessions::profile`), and Nasiko's gate answers what
+// config object the harness profile renders (`sessions::profile`), and Nasiko's gate answers what
 // it asks. Its model is a scripted Responses-API server. The session works in a directory of this
 // host mounted at `/work`, so what a call wrote is read here. Needs `NASIKO_CODEX_IMAGE` (default
 // `nasiko/harness-codex:0.1.0`).
@@ -1299,9 +1299,9 @@ async fn start_codex_model(calls: Vec<&'static str>) -> (Model, u16) {
     (model, port)
 }
 
-/// The `config.toml` the harness profile renders for Codex, its router the scripted model on
-/// `port`.
-fn codex_profile_config(port: u16, asks: bool) -> String {
+/// The env the harness profile renders for Codex, its router the scripted model on `port`, written
+/// to a file in `dir` for `docker run --env-file`.
+fn codex_env_file(dir: &Path, port: u16, asks: bool) -> PathBuf {
     use nasiko_server::sessions::profile::{ModelChoice, ModelSource, ProfileInputs, render};
     let choice = ModelChoice {
         provider: "openai".into(),
@@ -1315,7 +1315,14 @@ fn codex_profile_config(port: u16, asks: bool) -> String {
         llm_base_url: &format!("http://host.docker.internal:{port}"),
         hitl: asks,
     });
-    profile.files[0].content.clone()
+    let lines: String = profile
+        .env
+        .iter()
+        .map(|(key, value)| format!("{key}={value}\n"))
+        .collect();
+    let file = dir.join("codex.env");
+    std::fs::write(&file, lines).unwrap();
+    file
 }
 
 fn codex_image() -> String {
@@ -1329,11 +1336,7 @@ async fn run_codex(turn: CodexTurn) -> CodexRun {
     let (home, workspace) = (run_dir.join("home"), run_dir.join("work"));
     std::fs::create_dir_all(&home).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
-    std::fs::write(
-        home.join("config.toml"),
-        codex_profile_config(port, turn.asks()),
-    )
-    .unwrap();
+    let env_file = codex_env_file(&run_dir, port, turn.asks());
     for (name, content) in turn.files {
         std::fs::write(workspace.join(name), content).unwrap();
     }
@@ -1354,8 +1357,9 @@ async fn run_codex(turn: CodexTurn) -> CodexRun {
     drive_one_turn_in(
         CODEX_WORKSPACE,
         &format!(
-            "-e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex -v {}:{CODEX_WORKSPACE} \
-             --entrypoint codex-acp {}",
+            "--env-file {} -e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex \
+             -v {}:{CODEX_WORKSPACE} --entrypoint codex-acp {}",
+            env_file.display(),
             home.display(),
             workspace.display(),
             codex_image()
@@ -1687,10 +1691,12 @@ async fn codex_takes_the_native_mode_of_each_of_its_modes() {
     let port = start_blank_model().await;
     let home = std::env::temp_dir().join(format!("codex-home-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();
-    std::fs::write(home.join("config.toml"), codex_profile_config(port, true)).unwrap();
+    let env_file = codex_env_file(&home, port, true);
     let (advertised, outcomes) = apply_every_mode(
         &format!(
-            "-e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex --entrypoint codex-acp {}",
+            "--env-file {} -e OPENAI_API_KEY=x -e CODEX_HOME=/codex -v {}:/codex \
+             --entrypoint codex-acp {}",
+            env_file.display(),
             home.display(),
             codex_image()
         ),

@@ -1671,7 +1671,7 @@ export const CODING_PARTIAL_REPLY = codingChunks[0]
 
 /** The server's words (coding/turn.rs `CodingTurnError::SessionLimit`, sessions/turn.rs `not_started_reason`). */
 export const CODING_SESSION_LIMIT_TEXT =
-  'all your running sessions of this harness are in use; wait for one to finish or suspend one, then try again'
+  'all your running sessions of this harness are in use (working, starting, or their files or app preview were just used); stop a running turn or suspend a session, then try again'
 export const CODING_START_FAILED_TEXT = "the session's sandbox could not be started"
 
 export const CHAT_SCENARIOS: Record<ChatScenario, MockFrame[]> = {

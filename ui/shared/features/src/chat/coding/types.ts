@@ -147,6 +147,11 @@ export const codingSessionSchema = z.looseObject({
    */
   last_turn_state: z.string().nullish(),
   /**
+   * Why the last background start (an open or a wake) failed: `session_limit`, `session_busy`, `not_configured` or
+   * `start_failed`; null once the next start or turn begins. A string, not the enum; an older server sends none.
+   */
+  last_start_error: z.string().nullish(),
+  /**
    * The background phase running now: a turn's subagents still at work after its answer (`bg:` lease), null while
    * none runs. An older server sends none; an unreadable one reads as none rather than failing the session's read.
    */

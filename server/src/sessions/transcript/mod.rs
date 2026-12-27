@@ -66,9 +66,7 @@ impl SubagentRef {
             CodingAgentKind::Codex => codex::thread(subagent_id)
                 .map(|thread| Self::Codex { thread })
                 .ok_or(TranscriptError::BadId),
-            CodingAgentKind::OpenCode | CodingAgentKind::Nasiko => {
-                Err(TranscriptError::Unavailable)
-            }
+            CodingAgentKind::OpenCode => Err(TranscriptError::Unavailable),
         }
     }
 }
@@ -96,14 +94,23 @@ pub(crate) enum TranscriptError {
     Sandbox(BrowseError),
 }
 
-/// The transcript of `subagent`, read from `shim`'s workspace within [`READ_TIMEOUT`]. `root` is
-/// the session's ACP session id, which Claude Code files its subagents under.
+/// What Claude Code files a session's subagents under.
+#[derive(Clone, Copy)]
+pub(crate) struct SessionNames<'a> {
+    /// The session's ACP session id, once a turn has opened one.
+    pub(crate) root: Option<&'a str>,
+    /// The session's folder where several share a sandbox, which its working directory ends in.
+    pub(crate) own_folder: &'a str,
+}
+
+/// The transcript of `subagent`, one of the session `session` names, read through `shim` within
+/// [`READ_TIMEOUT`].
 pub(crate) async fn read(
     shim: &ShimFiles,
-    root: Option<&str>,
+    session: SessionNames<'_>,
     subagent: &SubagentRef,
 ) -> Result<Transcript, TranscriptError> {
-    tokio::time::timeout(READ_TIMEOUT, read_untimed(shim, root, subagent))
+    tokio::time::timeout(READ_TIMEOUT, read_untimed(shim, session, subagent))
         .await
         .unwrap_or_else(|_| {
             Err(TranscriptError::Sandbox(BrowseError::Failed(
@@ -114,15 +121,16 @@ pub(crate) async fn read(
 
 async fn read_untimed(
     shim: &ShimFiles,
-    root: Option<&str>,
+    session: SessionNames<'_>,
     subagent: &SubagentRef,
 ) -> Result<Transcript, TranscriptError> {
     let file = match subagent {
         SubagentRef::ClaudeCode { agent_id } => {
-            let root = root
+            let root = session
+                .root
                 .filter(|root| is_id(root))
                 .ok_or(TranscriptError::NotFound)?;
-            claude_code::open(shim, root, agent_id).await?
+            claude_code::open(shim, session.own_folder, root, agent_id).await?
         }
         SubagentRef::Codex { thread } => codex::open(shim, *thread).await?,
     };

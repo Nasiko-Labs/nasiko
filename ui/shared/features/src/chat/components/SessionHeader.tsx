@@ -1,10 +1,11 @@
 /**
  * An open chat's header (§7.3, §6.10): identity, title (inline rename), totals, View session and the ⋯ menu; a coding
- * session's state and repository, and Suspend in its menu while it runs. In Code's workspace the breadcrumb starts at Code (the page's nav item) and the
+ * session's state and repository, and Suspend while it runs. View session is in the ⋯ menu, and also in the bar from
+ * 560 px of it; Suspend is in the bar on a wide one and in the menu otherwise. In Code's workspace the breadcrumb starts at Code (the page's nav item) and the
  * workspace brings its own Previous/Next.
  */
 import { Link, useNavigate } from '@tanstack/react-router'
-import { Activity, FolderGit2, Loader2, MoreHorizontal } from 'lucide-react'
+import { Activity, FolderGit2, Loader2, Moon, MoreHorizontal } from 'lucide-react'
 import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
 import { PrevNext, type StepVia } from '@nasiko/ui/composites/prev-next'
@@ -92,10 +93,17 @@ export function SessionHeader({
   const [editing, setEditing] = useState(false)
   /** Set while Rename is chosen from the menu, so the closing menu doesn't pull focus off the input. */
   const renaming = useRef(false)
+  const suspendButton = useRef<HTMLButtonElement>(null)
+  /** Whether the bar showed its Suspend button when the menu opened: the menu offers it otherwise, so it is there once. */
+  const [suspendInBar, setSuspendInBar] = useState(false)
+  // The menu's totals row is drawn only when there is something to total.
+  const totals = replies.length ? chatTotals(replies) : null
+  const hasTotals = !!totals && (!!totals.tokens || totals.cost !== null)
   return (
     // The app's top bar holds the chat's header: identity and title on the left, its actions, then Previous/Next.
     <TopBar
       pinActions
+      collapseRoot={!!coding}
       // In Code's workspace the page's own nav item (Code) starts the breadcrumb.
       root={
         code ? undefined : (
@@ -107,14 +115,19 @@ export function SessionHeader({
       trail={[
         <div key="chat" className="flex min-w-0 items-center gap-2">
           {railButton}
-          {identity ? <IdentityIcon kind={identity.kind} name={identity.name} size={20} /> : null}
+          {identity ? (
+            // A narrow bar keeps a coding session's room for its title and state.
+            <span className={coding ? 'hidden @min-[480px]:contents' : 'contents'}>
+              <IdentityIcon kind={identity.kind} name={identity.name} size={20} />
+            </span>
+          ) : null}
           {editing && row ? (
             <RenameTitle sessionId={sessionId} title={row.title} onDone={() => setEditing(false)} />
           ) : (
             <Button
               type="button"
               variant="ghost"
-              className="h-auto min-w-0 shrink justify-start px-0 py-0 text-left text-sm font-medium hover:bg-transparent hover:underline dark:hover:bg-transparent pointer-coarse:min-h-11"
+              className="h-auto min-w-16 shrink-[999] justify-start px-0 py-0 text-left text-sm font-medium hover:bg-transparent hover:underline dark:hover:bg-transparent pointer-coarse:min-h-11"
               title={copy.rename}
               onClick={() => row && !readOnly && setEditing(true)}
             >
@@ -138,6 +151,22 @@ export function SessionHeader({
       ]}
       actions={
         <>
+          {/* A coding session's sandbox can be put to sleep while it runs (HARNESS_SESSIONS.md §4). The button shows only
+              where the bar has room for it beside the title, state and repository. */}
+          {coding?.onSuspend && coding.state === 'running' ? (
+            <Button
+              ref={suspendButton}
+              type="button"
+              size="sm"
+              variant="ghost"
+              className="hidden @min-[1100px]:inline-flex pointer-coarse:min-h-11"
+              disabled={coding.suspending}
+              onClick={coding.onSuspend}
+            >
+              <Moon aria-hidden />
+              {copy.sessionActions.suspend}
+            </Button>
+          ) : null}
           <Link
             to="/sessions/$sessionId"
             params={{ sessionId }}
@@ -151,7 +180,12 @@ export function SessionHeader({
             <Activity aria-hidden />
             {copy.viewSession}
           </Link>
-          <DropdownMenu>
+          <DropdownMenu
+            onOpenChange={(open) => {
+              // The menu is a portal, outside the bar's container query: ask the button itself.
+              if (open) setSuspendInBar(!!suspendButton.current?.getClientRects().length)
+            }}
+          >
             <DropdownMenuTrigger
               render={
                 <Button
@@ -176,7 +210,7 @@ export function SessionHeader({
               }}
             >
               {/* The totals live here, not in the bar: each reply shows its own (one cost readout per place). */}
-              {replies.length ? (
+              {hasTotals ? (
                 <>
                   <DropdownMenuLabel className="font-normal">
                     <HeaderTotals replies={replies} partial={partial} stacked />
@@ -185,13 +219,12 @@ export function SessionHeader({
                 </>
               ) : null}
               <DropdownMenuItem
-                className="@min-[560px]:hidden pointer-coarse:min-h-11"
+                className="pointer-coarse:min-h-11"
                 render={<Link to="/sessions/$sessionId" params={{ sessionId }} search={{}} />}
               >
                 {copy.viewSession}
               </DropdownMenuItem>
-              {/* A coding session's sandbox can be put to sleep while it runs (HARNESS_SESSIONS.md §4). */}
-              {coding?.onSuspend && coding.state === 'running' ? (
+              {coding?.onSuspend && coding.state === 'running' && !suspendInBar ? (
                 <DropdownMenuItem
                   className="pointer-coarse:min-h-11"
                   disabled={coding.suspending}
@@ -256,7 +289,7 @@ function CodingFacts({
 }) {
   const link = repo ? repoLink(repo) : null
   const repoClass =
-    'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 font-mono text-xs @min-[640px]:inline-flex'
+    'hidden min-w-0 max-w-[28ch] shrink items-center gap-1 font-mono text-xs @min-[960px]:inline-flex'
   const repoBody = link ? (
     <>
       <FolderGit2 aria-hidden className="size-3.5 shrink-0" />
@@ -267,14 +300,19 @@ function CodingFacts({
   return (
     <>
       {state ? (
-        <Badge variant={SESSION_STATE_BADGE[state]} data-testid="session-state">
+        // Shrinks only when the title is at its minimum and the longest state still doesn't fit.
+        <Badge
+          variant={SESSION_STATE_BADGE[state]}
+          className="min-w-0 shrink justify-start"
+          data-testid="session-state"
+        >
           {sessionStateLabel(state)}
         </Badge>
       ) : null}
       {agentsWorking ? (
         <Badge variant="info" data-testid="agents-working">
           <Loader2 aria-hidden className="animate-spin motion-reduce:animate-none" />
-          {agentCopy.agentMap.working}
+          <span className="sr-only @min-[480px]:not-sr-only">{agentCopy.agentMap.working}</span>
         </Badge>
       ) : null}
       {link?.href ? (

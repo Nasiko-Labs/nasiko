@@ -1,7 +1,8 @@
 //! Steering a harness turn with a message a person sent while it runs
 //! (`POST /api/sessions/{id}/steer`): the turn's agent takes it in (`AcpConnection::steer`), then
 //! the message is saved as the person's, marked `metadata.coding_agent.steered = {turn_task_id}`,
-//! and the turn's stream says `steered`. Whoever asked in this process hears the answer.
+//! and the turn's stream says `steered`. Whoever asked in this process hears the answer; an asker on
+//! another replica finds the saved message, or the refusal recorded for it.
 
 use std::time::Duration;
 
@@ -9,7 +10,9 @@ use nasiko_acp_client::{AcpConnection, SessionId, SteerOutcome};
 use tokio::sync::mpsc;
 
 use super::turn::CodingTurnEvent;
-use crate::sessions::background::{STEER_ANSWER_WAIT, Steer, SteerAnswer, answer_steer};
+use crate::sessions::background::{
+    STEER_ANSWER_WAIT, Steer, SteerAnswer, answer_steer, record_steer_refusal,
+};
 
 /// How long a turn waits for its agent to answer a steer, which it does at once. The turn reads
 /// none of its agent's events meanwhile; they wait for it.
@@ -29,6 +32,8 @@ pub(super) struct SteerSite<'a> {
     /// The turn's own agent session.
     pub root: &'a SessionId,
     pub db: &'a sqlx::PgPool,
+    /// Where a refusal is recorded for an asker on another replica.
+    pub redis: Option<&'a nasiko_redis::SharedRedis>,
     /// The chat session.
     pub session_id: &'a str,
     pub turn_id: &'a str,
@@ -50,7 +55,14 @@ pub(super) async fn steer_turn(at: &SteerSite<'_>, steer: Steer) {
             text: steer.text,
         });
     }
-    answer_steer(steer.message_id, answer);
+    let heard_here = answer_steer(steer.message_id, answer);
+    if let Some(redis) = at.redis.filter(|_| !heard_here).cloned() {
+        let session_id = at.session_id.to_owned();
+        // Spawned: the turn does not wait on Redis.
+        tokio::spawn(async move {
+            record_steer_refusal(&redis, &session_id, steer.message_id, answer).await;
+        });
+    }
 }
 
 async fn ask_agent(conn: &AcpConnection, root: &SessionId, text: &str) -> SteerAnswer {

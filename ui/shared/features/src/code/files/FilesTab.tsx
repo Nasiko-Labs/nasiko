@@ -31,7 +31,9 @@ import { Button } from '@nasiko/ui/primitives/button'
 import { cn } from '@nasiko/ui/lib/utils'
 import { announce } from '@nasiko/features/chat/announce'
 import { useSessionChanges, type FileDiff } from '@nasiko/features/chat/coding/changes'
+import { sessionLimitWords } from '@nasiko/features/chat/coding/session'
 import { filesKeys, useDirectories, useFileContent, useSessionPoll, useWakeSession } from './api'
+import { noteAsked } from './asked'
 import { copy } from './copy'
 import { preloadEditor } from './editorChunk'
 import { pathIssue, wakeProblem, workspaceIssue, type WorkspaceIssue } from './errors'
@@ -88,6 +90,14 @@ export function FilesTab({
   const [creating, setCreating] = useState(false)
   const root = dirs[0]
 
+  // The page's own read of the session: once it says the sandbox stopped running (the person's Suspend, or it went
+  // idle), ask for the files again, so the refusal shows (asleep, with Wake) without waiting for a click.
+  const runtimeState = useSessionPoll(sessionId, false).data?.runtime_state
+  useEffect(() => {
+    if (runtimeState === 'parked' || runtimeState === 'stopping')
+      void client.invalidateQueries({ queryKey: filesKeys.all(sessionId) })
+  }, [client, sessionId, runtimeState])
+
   // What keeps the whole workspace from being read, if anything: any read's refusal can say (asleep, gone, …).
   const refused = [...dirs.map((d) => d.error), content.error]
     .map(workspaceIssue)
@@ -101,6 +111,14 @@ export function FilesTab({
   if (issue !== held) setHeld(issue)
 
   const refreshAll = () => client.invalidateQueries({ queryKey: filesKeys.all(sessionId) })
+  // The person's own reads (`asked.ts`): noted before the click that causes them takes effect.
+  const askDir = (dir: string) => noteAsked(filesKeys.dir(sessionId, dir))
+  const askFile = (path: string) => noteAsked(filesKeys.content(sessionId, path))
+  const refreshAsked = () => {
+    paths.forEach(askDir)
+    if (openPath) askFile(openPath)
+    void refreshAll()
+  }
 
   // The tree and the open file follow the agent: again as it changes files, and once its turn ends.
   const changed = changesKey(changes)
@@ -127,6 +145,7 @@ export function FilesTab({
 
   const openFile = (path: string) => {
     setCreating(false)
+    askFile(path)
     actions.open(path)
   }
   /** Show `path` in the tree: open its folders (each open folder is then read). */
@@ -155,6 +174,7 @@ export function FilesTab({
           issue={issue}
           checking={checking}
           onRunning={() => void refreshAll()}
+          onTryAgain={refreshAsked}
         />
       ) : (
         <div className="flex min-h-0 flex-1">
@@ -180,7 +200,7 @@ export function FilesTab({
                 label={copy.workspace.refresh}
                 icon={RotateCw}
                 spin={dirs.some((d) => d.isFetching)}
-                onClick={() => void refreshAll()}
+                onClick={refreshAsked}
               />
             </div>
             {creating ? (
@@ -209,7 +229,14 @@ export function FilesTab({
               </div>
             ) : root.isError && !root.data ? (
               <Centered icon={ServerOff} title={copy.workspace.unreachable}>
-                <Button size="sm" variant="outline" onClick={() => void root.refetch()}>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    askDir('')
+                    void root.refetch()
+                  }}
+                >
                   {copy.workspace.tryAgain}
                 </Button>
               </Centered>
@@ -233,14 +260,18 @@ export function FilesTab({
                 selected={openPath}
                 changes={marks}
                 treeRef={treeRef}
-                onToggle={actions.setExpanded}
+                onToggle={(dir, open) => {
+                  if (open) askDir(dir)
+                  actions.setExpanded(dir, open)
+                }}
                 onOpen={(item) => openFile(item.path)}
-                onRetry={(dir) =>
+                onRetry={(dir) => {
+                  askDir(dir)
                   void client.refetchQueries({
                     queryKey: filesKeys.dir(sessionId, dir),
                     exact: true,
                   })
-                }
+                }}
               />
             )}
           </div>
@@ -272,7 +303,13 @@ export function FilesTab({
             <AlertDialogCancel onClick={() => actions.answerPending(false)}>
               {copy.discard.keep}
             </AlertDialogCancel>
-            <AlertDialogAction variant="destructive" onClick={() => actions.answerPending(true)}>
+            <AlertDialogAction
+              variant="destructive"
+              onClick={() => {
+                if (pending?.kind === 'open') askFile(pending.path)
+                actions.answerPending(true)
+              }}
+            >
               {copy.discard.discard}
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -301,6 +338,7 @@ function WorkspaceState({
   issue,
   checking,
   onRunning,
+  onTryAgain,
 }: {
   sessionId: string
   issue: WorkspaceIssue
@@ -308,6 +346,8 @@ function WorkspaceState({
   checking: boolean
   /** The sandbox runs (or has settled asleep): read the workspace again. */
   onRunning(): void
+  /** The person's Try again on an unreachable sandbox: the same read, as theirs. */
+  onTryAgain(): void
 }) {
   const wake = useWakeSession(sessionId)
   /** When the person's Wake was answered `starting`: the session is watched from then. */
@@ -315,12 +355,14 @@ function WorkspaceState({
   const [problem, setProblem] = useState<string | null>(null)
   const session = useSessionPoll(sessionId, false)
   // The session as read after the Wake (an older read says nothing about it).
-  const fresh =
-    wokeAt !== null && session.dataUpdatedAt > wokeAt ? session.data?.runtime_state : undefined
-  // A start that went back to sleep failed; a start that runs is the workspace's to show.
-  const startFailed = wokeAt !== null && fresh === 'parked'
+  const fresh = wokeAt !== null && session.dataUpdatedAt > wokeAt ? session.data : undefined
+  // A start that says why it failed (whatever state it left), or went back to sleep, failed; a start that runs is the
+  // workspace's to show.
+  const startFailed = !!fresh && (!!fresh.last_start_error || fresh.runtime_state === 'parked')
   const waking = wokeAt !== null && !startFailed
-  const polling = waking || issue === 'starting' || issue === 'stopping'
+  // A failed start can leave the row `starting`: offer Wake again instead of waiting on it.
+  const shownIssue = startFailed && issue === 'starting' ? 'asleep' : issue
+  const polling = waking || shownIssue === 'starting' || shownIssue === 'stopping'
   useSessionPoll(sessionId, polling)
   const state = session.data?.runtime_state
   // A read of the session made since this view was shown: running (after a Wake, a start elsewhere, or a message to the
@@ -362,44 +404,46 @@ function WorkspaceState({
     })
   }
 
-  const starting = issue === 'starting' || (waking && issue === 'asleep')
-  const Icon = starting ? Loader2 : ISSUE_ICON[issue]
+  const starting = shownIssue === 'starting' || (waking && shownIssue === 'asleep')
+  const Icon = starting ? Loader2 : ISSUE_ICON[shownIssue]
   const title = starting
     ? copy.workspace.starting
-    : issue === 'asleep'
+    : shownIssue === 'asleep'
       ? copy.workspace.asleep
-      : issue === 'stopping'
+      : shownIssue === 'stopping'
         ? copy.workspace.stopping
-        : issue === 'gone'
+        : shownIssue === 'gone'
           ? copy.workspace.gone
-          : issue === 'outdated'
+          : shownIssue === 'outdated'
             ? copy.workspace.outdated
             : copy.workspace.unreachable
   const body = starting
     ? copy.workspace.startingBody
-    : issue === 'asleep'
+    : shownIssue === 'asleep'
       ? copy.workspace.asleepBody
-      : issue === 'stopping'
+      : shownIssue === 'stopping'
         ? copy.workspace.stoppingBody
-        : issue === 'unreachable'
+        : shownIssue === 'unreachable'
           ? copy.workspace.unreachableBody
-          : issue === 'outdated'
+          : shownIssue === 'outdated'
             ? copy.workspace.outdatedBody
             : undefined
-  const shown = problem ?? (startFailed ? copy.wakeProblem.failed : null)
+  const startFailure =
+    session.data?.last_start_error === 'session_limit' ? sessionLimitWords : copy.wakeProblem.failed
+  const shown = problem ?? (startFailed ? startFailure : null)
   return (
     <div
       className="flex min-h-0 flex-1 flex-col"
       data-testid="files-workspace-state"
-      data-issue={starting ? 'starting' : issue}
+      data-issue={starting ? 'starting' : shownIssue}
     >
       <Centered icon={Icon} spin={starting} title={title} body={body}>
-        {starting ? null : issue === 'asleep' ? (
+        {starting ? null : shownIssue === 'asleep' ? (
           <Button size="sm" disabled={wake.isPending} onClick={onWake}>
             {wake.isPending ? copy.workspace.waking : copy.workspace.wake}
           </Button>
-        ) : issue === 'unreachable' ? (
-          <Button size="sm" variant="outline" disabled={checking} onClick={onRunning}>
+        ) : shownIssue === 'unreachable' ? (
+          <Button size="sm" variant="outline" disabled={checking} onClick={onTryAgain}>
             {checking ? copy.workspace.checking : copy.workspace.tryAgain}
           </Button>
         ) : null}

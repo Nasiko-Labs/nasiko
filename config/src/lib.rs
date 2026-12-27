@@ -3,16 +3,14 @@ use std::collections::BTreeMap;
 use nasiko_utils::{env_bool, env_or, env_parse, require_all, required_env};
 
 mod coding_agent_ingest;
-mod embedding_fallback;
 mod evals;
-pub mod private_networks;
+mod harness_runs;
+mod preview;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
-pub use embedding_fallback::{
-    EmbeddingFallbackConfig, STORAGE_TIME_PER_TEXT, embedding_storage_timeout,
-};
 pub use evals::EvalsConfig;
-pub use private_networks::{PrivateNetwork, parse_private_networks};
+pub use harness_runs::{HARNESS_RUN_MAX_SECS, HarnessRunLimits};
+pub use preview::PreviewDomain;
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -61,14 +59,10 @@ mod task_model_tests {
 pub const DEFAULT_DELEGATION_AUDIENCE: &str = "nasiko-cp";
 
 fn nonempty_env(key: &str) -> Option<String> {
-    trimmed_nonempty(std::env::var(key).ok())
-}
-
-/// A value with surrounding whitespace removed, or `None` when nothing is left. A
-/// secret written with `echo` keeps a trailing newline, and an API key sent as a header
-/// with one fails every request before it leaves the process.
-fn trimmed_nonempty(raw: Option<String>) -> Option<String> {
-    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
+    std::env::var(key)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
 }
 
 /// `scheme://host[:port]` of a URL, or `None` when it has no scheme.
@@ -244,9 +238,6 @@ pub struct Config {
     pub coding_agent_ingest: CodingAgentIngestConfig,
     /// Replay evals run by this server (`EVAL_*`).
     pub evals: EvalsConfig,
-    /// 384-wide search and the local-model fallback while the embedding provider is down
-    /// (`EMBEDDING_FALLBACK`, `EMBEDDING_PROVIDER_TIMEOUT_SECS`, `EMBEDDING_BREAKER_OPEN_SECS`).
-    pub embedding_fallback: EmbeddingFallbackConfig,
     pub tempo_url: String,
     pub loki_url: String,
     /// Whether the Tempo/Loki observability backend is enabled — the SINGLE
@@ -298,12 +289,6 @@ pub struct Config {
     /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
     /// signed decision or refresh proof.
     pub device_signature_skew_secs: i64,
-    /// What a push notification to a paired phone says about a new request (`PUSH_CONTENT`):
-    /// `full` (default: the agent's name and what it asks), `agent` (the agent's name only) or
-    /// `none` ("A request needs you"). The text passes through Apple's or Google's push service
-    /// and shows on a locked phone, so an install that must keep request text off them sets
-    /// `agent` or `none`. An unknown value is `full`, with a warning.
-    pub push_content: PushContent,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -331,10 +316,9 @@ pub struct Config {
     /// think resumes into a warm sandbox, short enough that an abandoned session
     /// does not hold a sandbox for hours. **`0` disables suspension entirely**, so a
     /// sandbox lives until its session is closed. A non-zero value must be at least
-    /// `session_idle_grace_secs`: the grace window is measured *inside* the idle
-    /// TTL (a session already idle for the whole TTL and found quiet is suspended at
-    /// once; a busy sample restarts the window), so a smaller TTL could never be
-    /// satisfied (see [`Config::validate_session_lifecycle`]).
+    /// `session_idle_grace_secs`, so the wait for idleness is never the shorter of
+    /// the two (see [`Config::validate_session_lifecycle`]). The grace comes on top:
+    /// a session is suspended no sooner than the TTL plus the grace.
     pub coding_agent_idle_ttl_secs: i64,
     /// Where coding-agent sandboxes run, from `SANDBOX_PROVIDER`: `docker`
     /// (default), `pod` or `harness-agent`. Docker is the OSS default and
@@ -355,11 +339,12 @@ pub struct Config {
     /// from `BUILD_SANDBOX_SMOKE`: `off` (default) or `runsc`. The outcome sets
     /// `agents.sandbox_compatible`; it never fails the build. Docker runtime only.
     pub build_sandbox_smoke: BuildSandboxSmoke,
-    /// How long a session must stay CPU-quiescent after its last turn before the
-    /// reaper suspends it, from `SESSION_IDLE_GRACE_SECS`, default `120`. It
-    /// guards against suspending a sandbox that is still finishing background work
-    /// (a build, a test run) the moment a turn ends. Lives inside
-    /// `coding_agent_idle_ttl_secs`, which must be at least this when non-zero.
+    /// How long a session's CPU must be seen quiescent, once it has been idle for
+    /// `coding_agent_idle_ttl_secs`, before the reaper suspends it, from
+    /// `SESSION_IDLE_GRACE_SECS`, default `120`. A busy sample starts it over. It
+    /// guards against suspending a sandbox that is still doing background work (a
+    /// build, a test run) on one low reading. The TTL must be at least this when
+    /// non-zero.
     pub session_idle_grace_secs: u64,
     /// CPU usage, in millicores, at or below which a sandbox counts as idle, from
     /// `SESSION_CPU_QUIESCENT_MILLICORES`, default `20` (2% of one core): above
@@ -397,6 +382,10 @@ pub struct Config {
     /// `coding_agent_turn_lease_secs` so a live turn never lets its own lock
     /// lapse mid-turn.
     pub coding_agent_lease_heartbeat_secs: u64,
+    /// How long a harness turn, and the background phase its subagents keep going after it, may
+    /// run (`HARNESS_TURN_TIMEOUT_SECS`, `HARNESS_BACKGROUND_MAX_SECS`,
+    /// `HARNESS_BACKGROUND_IDLE_SECS`). Checked at startup with the rest of the session lifecycle.
+    pub harness_runs: HarnessRunLimits,
     /// How many times the `direct_chat`/`agent_proxy`/`orchestrator` resume dispatcher re-sends a
     /// resume the agent answered with "task not found" before it concludes the agent lost the
     /// paused task (`agent_lost_task`). A round-robin Service can send the first attempt to a
@@ -547,6 +536,11 @@ pub struct Config {
     /// own static handler in normal deployments, so cross-origin access is
     /// opt-in only for split dev servers or external integrations.
     pub cors_allowed_origins: Vec<String>,
+    /// Where coding-session app previews are served, from `PREVIEW_BASE_DOMAIN`: each preview
+    /// is its own origin, `<session>-<port>.<domain>`, never the dashboard's. Unset (the
+    /// default), previews are off. Startup fails on a value that is not a host name, or when a
+    /// `CORS_ALLOWED_ORIGINS` origin is under it.
+    pub preview_base_domain: Option<PreviewDomain>,
     /// Lets an agent registered by URL (one this platform does not deploy) point
     /// at a loopback, private or link-local address (`AGENT_ALLOW_PRIVATE_URLS`,
     /// default off). The agent proxy forwards to that address on the caller's
@@ -555,25 +549,10 @@ pub struct Config {
     /// Turn it on only where every such user is trusted, e.g. an on-prem
     /// install whose external agents live on internal hosts.
     pub agent_allow_private_urls: bool,
-    /// Private address ranges, each with one port, that the MCP gateway may reach
-    /// (`MCP_PRIVATE_NETWORKS`, e.g. `10.20.0.0/16:8000,10.30.1.5:443`; default empty, which
-    /// keeps the gateway public-only). For MCP servers on the operator's own network. A bad
-    /// entry, or one overlapping loopback, link-local or cloud metadata space, fails startup
-    /// (`private_networks.rs`).
-    pub mcp_private_networks: Vec<PrivateNetwork>,
-    /// Path to a PEM bundle of extra CA certificates the MCP gateway trusts for connectors on
-    /// those private networks, alongside the public roots (`MCP_EXTRA_CA_BUNDLE`, default unset):
-    /// for internal MCP servers whose certificate a corporate CA issued. Public connectors never
-    /// use it. A file that is unreadable or holds no certificate fails startup.
-    pub mcp_extra_ca_bundle: Option<String>,
     /// Whether every new message the platform hands an agent carries the current date and time
     /// as its own text part (`AGENT_CONTEXT_CURRENT_TIME`, default on;
     /// `nasiko_types::agent_clock`). Off sends agent messages exactly as before.
     pub agent_current_time: bool,
-    /// Whether Agent X-ray checks agents' source and confirms them live after deploy
-    /// (`XRAY_ENABLED`, default on). Off, no report is made and every way in behaves as before:
-    /// an operator's switch, without a release.
-    pub xray_enabled: bool,
     // ─── OIDC SSO ───────────────────────────────────────────────────────────
     pub oidc_issuer_url: Option<String>,
     pub oidc_client_id: Option<String>,
@@ -586,9 +565,6 @@ pub struct Config {
 
     pub admin_username: String,
     pub admin_password: String,
-    /// Optional bootstrap token required by `POST /api/auth/initialize-admin` when set.
-    /// Maps to env var `NASIKO_BOOTSTRAP_TOKEN`.
-    pub bootstrap_token: Option<String>,
     /// Docker network to attach agent containers to.
     /// Set to the compose network name (e.g. `nasiko-cloud-rs_default`) when the
     /// server itself runs inside Docker so agents are reachable via container IP.
@@ -766,9 +742,6 @@ pub struct Config {
     /// (both per-user; the Helm chart's default seeds these plus Tavily, also
     /// `oauth2`).
     pub seed_connectors: String,
-    /// Whether the built-in catalog of well-known remote MCP servers is registered and shared at
-    /// boot (`BUILTIN_MCP_CATALOG`, default on). Off for an install with no outbound access.
-    pub builtin_mcp_catalog: bool,
     /// MCP tool search mode: `semantic` (embedding cosine, default), `keyword`
     /// (BM25 fallback), or `none` (eager fan-out, no search — rollback).
     pub mcp_tool_search_mode: String,
@@ -1005,7 +978,6 @@ impl Config {
                 .filter(|value| !value.is_empty()),
             coding_agent_ingest: CodingAgentIngestConfig::from_env(),
             evals: EvalsConfig::from_env(),
-            embedding_fallback: EmbeddingFallbackConfig::from_env()?,
             tempo_url: env_or("TEMPO_URL", ""),
             loki_url: env_or("LOKI_URL", ""),
             // Enabled only when BOTH backends are explicitly configured; a
@@ -1032,7 +1004,6 @@ impl Config {
                 600,
             ),
             device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
-            push_content: PushContent::from_env(std::env::var("PUSH_CONTENT").ok().as_deref()),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),
@@ -1063,6 +1034,7 @@ impl Config {
             harness_image_prefix: env_or("HARNESS_IMAGE_PREFIX", "nasiko/harness-"),
             coding_agent_turn_lease_secs: env_parse("CODING_AGENT_TURN_LEASE_SECS", 60),
             coding_agent_lease_heartbeat_secs: env_parse("CODING_AGENT_LEASE_HEARTBEAT_SECS", 20),
+            harness_runs: HarnessRunLimits::from_env(),
             hitl_lost_task_retries: env_parse("HITL_LOST_TASK_RETRIES", 3),
             agent_state_ttl_days: env_parse("AGENT_STATE_TTL_DAYS", 7).clamp(1, 365),
             agent_state_max_body_bytes: env_parse("AGENT_STATE_MAX_BODY_BYTES", 1_048_576).max(1),
@@ -1148,14 +1120,12 @@ impl Config {
                 .map(|s| s.trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .collect(),
+            preview_base_domain: nonempty_env("PREVIEW_BASE_DOMAIN")
+                .map(|raw| PreviewDomain::parse(&raw))
+                .transpose()
+                .map_err(anyhow::Error::msg)?,
             agent_allow_private_urls: env_bool("AGENT_ALLOW_PRIVATE_URLS", false),
-            mcp_private_networks: parse_private_networks(
-                std::env::var("MCP_PRIVATE_NETWORKS").ok().as_deref(),
-            )
-            .map_err(anyhow::Error::msg)?,
-            mcp_extra_ca_bundle: nonempty_env("MCP_EXTRA_CA_BUNDLE"),
             agent_current_time: env_bool("AGENT_CONTEXT_CURRENT_TIME", true),
-            xray_enabled: env_bool("XRAY_ENABLED", true),
             oidc_issuer_url: std::env::var("OIDC_ISSUER_URL")
                 .ok()
                 .filter(|s| !s.is_empty()),
@@ -1182,11 +1152,10 @@ impl Config {
 
             admin_username: env_or("ADMIN_USERNAME", "admin"),
             admin_password: required_env("ADMIN_PASSWORD")?,
-            bootstrap_token: nonempty_env("NASIKO_BOOTSTRAP_TOKEN"),
 
-            // Trimmed: a key pasted into a Secret often carries a trailing newline, which
-            // makes every Composio request fail to build (`x-api-key` is not a valid header).
-            composio_api_key: nonempty_env("COMPOSIO_API_KEY"),
+            composio_api_key: std::env::var("COMPOSIO_API_KEY")
+                .ok()
+                .filter(|s| !s.is_empty()),
             composio_base_url: env_or("COMPOSIO_BASE_URL", "https://backend.composio.dev"),
             composio_webhook_secret: std::env::var("COMPOSIO_WEBHOOK_SECRET")
                 .ok()
@@ -1235,7 +1204,6 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             seed_connectors: env_or("SEED_CONNECTORS", ""),
-            builtin_mcp_catalog: env_bool("BUILTIN_MCP_CATALOG", true),
             mcp_tool_search_mode: env_or("MCP_TOOL_SEARCH_MODE", "semantic"),
             mcp_tool_search_tool_limit: env_parse("MCP_TOOL_SEARCH_TOOL_LIMIT", 15),
             mcp_tool_search_meta_limit: env_parse("MCP_TOOL_SEARCH_META_LIMIT", 10),
@@ -1250,15 +1218,21 @@ impl Config {
             config.trace_usage_max_window_secs,
         )
         .map_err(anyhow::Error::msg)?;
+        preview::validate_trusted_origins(
+            config.preview_base_domain.as_ref(),
+            &config.cors_allowed_origins,
+        )
+        .map_err(anyhow::Error::msg)?;
         Ok(config)
     }
 
-    /// Fail fast if the idle TTL cannot contain the idle grace window. The reaper
-    /// measures `session_idle_grace_secs` of CPU quiescence *inside*
-    /// `coding_agent_idle_ttl_secs`, so a non-zero TTL below the grace could never
-    /// be satisfied and would silently disable suspension. `0` (suspension off) is
-    /// always valid. Also checks the lease/heartbeat pair, the call timeout against the session
-    /// token, and the agent park window against the call timeout.
+    /// Fail fast if the idle TTL is shorter than the idle grace window. The reaper
+    /// watches the CPU for `session_idle_grace_secs` only once
+    /// `coding_agent_idle_ttl_secs` has passed, so with a non-zero TTL below the grace
+    /// the grace, not the TTL, would decide most of the wait: taken for a mistake.
+    /// `0` (suspension off) is always valid. Also checks the lease/heartbeat pair, the call timeout against the session
+    /// token, a harness turn and its background phase against the sandbox token, and the agent
+    /// park window against the call timeout.
     pub fn validate_session_lifecycle(&self) -> Result<(), String> {
         validate_idle_ttl_covers_grace(
             self.coding_agent_idle_ttl_secs,
@@ -1269,6 +1243,7 @@ impl Config {
             self.coding_agent_lease_heartbeat_secs,
         )?;
         validate_call_timeout_within_session_token(self.agent_call_timeout_secs)?;
+        self.harness_runs.validate(self.agent_call_timeout_secs)?;
         validate_park_idle_covers_a_call(
             self.agent_park_idle_secs,
             park_idle_floor_secs(
@@ -1476,7 +1451,7 @@ fn validate_idle_ttl_covers_grace(idle_ttl_secs: i64, grace_secs: u64) -> Result
     if idle_ttl_secs != 0 && idle_ttl_secs < i64::try_from(grace_secs).unwrap_or(i64::MAX) {
         return Err(format!(
             "CODING_AGENT_IDLE_TTL_SECS ({idle_ttl_secs}) must be 0 (suspension off) or at least \
-             SESSION_IDLE_GRACE_SECS ({grace_secs}): the grace window is measured inside the idle TTL"
+             SESSION_IDLE_GRACE_SECS ({grace_secs}), the CPU quiet time watched for after it"
         ));
     }
     Ok(())
@@ -1657,16 +1632,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_secret_from_env_loses_its_trailing_newline() {
-        assert_eq!(
-            trimmed_nonempty(Some("ak_example\n".to_string())),
-            Some("ak_example".to_string())
-        );
-        assert_eq!(trimmed_nonempty(Some(" \r\n".to_string())), None);
-        assert_eq!(trimmed_nonempty(None), None);
-    }
-
-    #[test]
     fn an_unset_startup_budget_is_the_default_silently() {
         assert_eq!(parse_agent_startup_budget(None), (120, None));
         assert_eq!(parse_agent_startup_budget(Some(" 300 ")), (300, None));
@@ -1744,7 +1709,7 @@ mod tests {
     #[test]
     fn idle_ttl_below_grace_fails_with_explanation() {
         let err = validate_idle_ttl_covers_grace(60, 120).unwrap_err();
-        assert!(err.contains("inside the idle TTL"), "{err}");
+        assert!(err.contains("SESSION_IDLE_GRACE_SECS (120)"), "{err}");
     }
 
     #[test]
@@ -1914,34 +1879,5 @@ mod storage_provider_tests {
         // A typo must not silently waive the S3 requirement — the provider
         // parser is what reports it.
         assert!(uses_s3_storage("azureblob"));
-    }
-}
-
-/// `PUSH_CONTENT`: how much of a request a push notification carries. See `Config::push_content`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum PushContent {
-    /// The agent's name and the request's own one-line summary.
-    #[default]
-    Full,
-    /// The agent's name, and a fixed line for what kind of request it is.
-    Agent,
-    /// A fixed line only.
-    None,
-}
-
-impl PushContent {
-    pub fn from_env(value: Option<&str>) -> Self {
-        match value.map(str::trim) {
-            None | Some("") | Some("full") => Self::Full,
-            Some("agent") => Self::Agent,
-            Some("none") => Self::None,
-            Some(other) => {
-                tracing::warn!(
-                    value = other,
-                    "PUSH_CONTENT is not full, agent or none; using full"
-                );
-                Self::Full
-            }
-        }
     }
 }

@@ -3,8 +3,9 @@
 //! A session is a candidate once its last turn ended, and its workspace was last used from the
 //! Files panel (`last_activity_at`), more than `coding_agent_idle_ttl_secs` ago, with no live turn
 //! (none, or one whose lease lapsed: a crashed turn). A candidate is
-//! suspended only when the sandbox is also quiet by its own account: CPU at or below the
-//! quiescent threshold for a full grace window, and no outbound model call since the last
+//! suspended only when the sandbox is also quiet by its own account: CPU seen at or below the
+//! quiescent threshold for a full grace window, counted from the first quiet sample taken of the
+//! candidate (so no sooner than the TTL plus the grace), and no outbound model call since the last
 //! turn. (A sandbox its backend is evicting is suspended on any sample, quiet or not, but only
 //! when it is a candidate at all; see the TODO on [`should_suspend`].) A harness mid-way through
 //! a long tool run or a background model call looks idle to
@@ -55,7 +56,7 @@ const UNSUPPORTED_BACKOFF_INTERVALS: u32 = 10;
 pub struct ReaperPolicy {
     /// CPU at or below this many millicores counts as quiet.
     pub cpu_quiescent_millicores: u32,
-    /// How long CPU must stay quiet before the sandbox is suspended.
+    /// How long CPU must be seen quiet before the sandbox is suspended.
     pub idle_grace: Duration,
 }
 
@@ -112,21 +113,12 @@ fn is_stale(stats: &SandboxStats, interval: Duration) -> bool {
         .is_ok_and(|age| age > interval)
 }
 
-/// Where a session is in its current run of CPU samples.
-#[derive(Clone, Copy)]
-enum QuietRun {
-    /// Quiet since this instant.
-    Quiet(Instant),
-    /// The last sample was busy; the run restarts at the next quiet one.
-    Busy,
-}
-
 /// What the reaper remembers between sweeps.
 #[derive(Default)]
 pub struct ReaperMemory {
-    /// Each `(session, turn fence)`'s current CPU run. The fence in the key means a session that
-    /// took a turn in between starts over.
-    runs: HashMap<(String, i64), QuietRun>,
+    /// When each `(session, turn fence)`'s current run of quiet CPU samples began. The fence in the
+    /// key means a session that took a turn in between starts over.
+    runs: HashMap<(String, i64), Instant>,
     /// Sessions whose unusable `sandbox_ref` has already been warned about.
     warned: HashSet<String>,
 }
@@ -134,23 +126,16 @@ pub struct ReaperMemory {
 impl ReaperMemory {
     /// Record this sample and return when the session's quiet run began (`None` if busy).
     ///
-    /// A session seen quiet for the first time is taken to have been quiet since it went idle
-    /// (`idle_since`): the grace window is measured inside the idle TTL, so a session idle for
-    /// the whole TTL needs no further wait. After a busy sample the run restarts at the next
-    /// quiet one, so a sandbox that just worked is not suspended on that evidence.
+    /// A run is measured only from samples taken: it begins at the first quiet one, or the first
+    /// after a busy one, however long the session has been idle. So one quiet reading of a sandbox
+    /// at work (a job starved of CPU) never suspends it.
     fn note(&mut self, session: &SessionRow, quiet: bool, now: Instant) -> Option<Instant> {
         let key = (session.session_id.clone(), session.turn_fence);
         if !quiet {
-            self.runs.insert(key, QuietRun::Busy);
+            self.runs.remove(&key);
             return None;
         }
-        let since = match self.runs.get(&key) {
-            Some(QuietRun::Quiet(since)) => *since,
-            Some(QuietRun::Busy) => now,
-            None => seeded_from_idle(session, now),
-        };
-        self.runs.insert(key, QuietRun::Quiet(since));
-        Some(since)
+        Some(*self.runs.entry(key).or_insert(now))
     }
 
     /// Forget sessions that are no longer candidates, so each starts over next time.
@@ -169,19 +154,6 @@ impl ReaperMemory {
     fn first_warning(&mut self, session_id: &str) -> bool {
         self.warned.insert(session_id.to_owned())
     }
-}
-
-/// The instant a session's idle time began, as an `Instant` (`now` when unknown or in the future).
-fn seeded_from_idle(session: &SessionRow, now: Instant) -> Instant {
-    let age = session
-        .idle_since()
-        .and_then(|since| (Utc::now() - since).to_std().ok());
-    seeded_from_age(age, now)
-}
-
-/// `now` minus `age` (`now` when the age is unknown or would underflow the clock).
-fn seeded_from_age(age: Option<Duration>, now: Instant) -> Instant {
-    age.and_then(|age| now.checked_sub(age)).unwrap_or(now)
 }
 
 /// The result of one sweep.
@@ -912,6 +884,38 @@ mod tests {
             ..Default::default()
         };
         assert!(!is_stale(&evicting, interval));
+    }
+
+    /// Whether a sweep that reads `cpu` for `session` at `at` would suspend it.
+    fn swept(memory: &mut ReaperMemory, session: &SessionRow, cpu: u32, at: Instant) -> bool {
+        let stats = stats(cpu);
+        let quiet_since = memory.note(session, POLICY.is_quiet(&stats), at);
+        should_suspend(&stats, quiet_since, at, POLICY, false)
+    }
+
+    /// However long a session has been idle, used or never used, only quiet samples that span the
+    /// grace suspend it, and a busy one starts the span over.
+    #[test]
+    fn only_quiet_samples_spanning_the_grace_suspend() {
+        let never_used = crate::sessions::start::tests::row(None, None);
+        let used = SessionRow {
+            last_turn_at: Some(Utc::now() - chrono::Duration::hours(1)),
+            ..never_used.clone()
+        };
+        for session in [never_used, used] {
+            let mut memory = ReaperMemory::default();
+            let start = Instant::now();
+            let mut at = |secs, cpu| {
+                let now = start + Duration::from_secs(secs);
+                swept(&mut memory, &session, cpu, now)
+            };
+            assert!(!at(0, 18), "one quiet sample is not a quiet grace");
+            assert!(!at(90, 0));
+            assert!(!at(119, 36), "busy: the run starts over");
+            assert!(!at(150, 0));
+            assert!(!at(269, 0));
+            assert!(at(270, 0));
+        }
     }
 
     #[test]

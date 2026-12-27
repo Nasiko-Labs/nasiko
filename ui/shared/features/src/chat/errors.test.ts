@@ -266,7 +266,7 @@ describe('a coding session’s refusals (a2a_dispatch.rs `answer`, sessions/admi
     expect(e).toMatchObject({ key: 'codingSessionLimit', retryable: true })
     expect(errorWords(e, 'Codex')).toMatchObject({
       problem: 'All your running Codex sessions are busy.',
-      action: 'Wait for a turn to finish or stop one, then send again.',
+      action: 'Stop a running turn, or suspend a session from its header, then try again.',
     })
     expect(errorWords(e).problem).toBe('All your running coding sessions are busy.')
   })

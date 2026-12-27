@@ -132,6 +132,8 @@ async fn main() -> Result<()> {
     if let Err(err) = std::env::set_current_dir(&mount) {
         tracing::warn!(%err, ?mount, "could not enter the workspace directory");
     }
+    // A harness agent's pod sets it for its supervisor, whose shims inherit it.
+    let supervisor_listen = std::env::var(harness_shim::supervisor::LISTEN_ENV).ok();
     let config = Config {
         listen: resolve_listen(cli.listen, std::env::var(LISTEN_ENV).ok().as_deref())?,
         buffer_lines: cli.buffer_lines,
@@ -141,13 +143,10 @@ async fn main() -> Result<()> {
         workspace: harness_shim::workspace::CloneSpec::from_env(mount.clone()),
         workspace_mount: mount,
         files: harness_shim::files::from_env()?,
-        reserved_ports: supervisor_port(
-            std::env::var(harness_shim::supervisor::LISTEN_ENV)
-                .ok()
-                .as_deref(),
-        )
-        .into_iter()
-        .collect(),
+        reserved_ports: supervisor_port(supervisor_listen.as_deref())
+            .into_iter()
+            .collect(),
+        own_ports_only: supervisor_listen.is_some_and(|v| !v.is_empty()),
     };
     let exit_code = run(config, None).await?;
     std::process::exit(exit_code);

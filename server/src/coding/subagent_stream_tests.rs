@@ -24,6 +24,7 @@ fn ids() -> StreamIds {
         context_id: "c1".into(),
         agent: "claude-code".into(),
         files: None,
+        roots: Default::default(),
         approvals: Some(ApprovalGuard::new()),
         mcp: None,
     }

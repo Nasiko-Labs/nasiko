@@ -106,22 +106,35 @@ fn session<'a>(list: &'a Value, id: &str) -> &'a Value {
 
 fn assert_running_with_stats(entry: &Value) {
     assert_eq!(entry["state"], "running", "{entry}");
+    // `/proc` exists only on Linux; elsewhere there is never a sample, never a zero one.
+    if cfg!(not(target_os = "linux")) {
+        assert!(entry["stats"].is_null(), "{entry}");
+        return;
+    }
     assert!(entry["stats"]["cpu_millicores"].is_u64(), "{entry}");
     assert!(entry["stats"]["memory_bytes"].is_u64(), "{entry}");
     assert!(entry["stats"]["sampled_at"].is_string(), "{entry}");
-    // `/proc` exists only on Linux; elsewhere the process count is unknown, never 0.
-    #[cfg(target_os = "linux")]
     assert!(
         entry["stats"]["processes"].as_u64().unwrap() >= 1,
         "{entry}"
     );
-    #[cfg(not(target_os = "linux"))]
-    assert!(entry["stats"]["processes"].is_null(), "{entry}");
 }
 
 fn ends_with_segment(path: &Value, segment: &str) -> bool {
     path.as_str()
         .is_some_and(|p| Path::new(p).file_name() == Some(segment.as_ref()))
+}
+
+/// Waits for `path`, which a harness writes once it has started.
+async fn wait_for_file(path: &Path) {
+    let written = async {
+        while !path.is_file() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(common::DEADLINE, written)
+        .await
+        .unwrap_or_else(|_| panic!("{} was never written", path.display()));
 }
 
 /// Points `link` at `target`, replacing what it pointed at.
@@ -149,7 +162,31 @@ async fn put_spawns_a_shim_and_is_idempotent() {
     let (code, again) = put(pod.addr, "s-a", 23301).await;
     assert_eq!(code, 200);
     assert_eq!(again, placed);
-    assert!(pod.root.join("s-a/home").is_dir());
+    // Nothing of the supervisor's in it, or the shim would take it for a workspace in use.
+    assert_eq!(std::fs::read_dir(pod.root.join("s-a")).unwrap().count(), 0);
+}
+
+#[tokio::test]
+async fn sessions_share_one_home_that_a_purge_leaves() {
+    let pod = start(8).await;
+    let home = pod.root.join("home");
+    for (id, port) in [("s-a", 23411), ("s-b", 23412)] {
+        assert_eq!(put(pod.addr, id, port).await.0, 200);
+        let script = pod.outer.path().join(id);
+        std::fs::write(&script, format!("touch \"$HOME/{id}\"\ncat\n")).unwrap();
+        let env = json!({"HARNESS_CMD": format!("sh {}", script.display())});
+        let body = configure_body("shim-token", env, "h1");
+        let (code, _) = http(shim(port), "POST", "/control/configure", None, &body).await;
+        assert_eq!(code, 204);
+        wait_for_file(&home.join(id)).await;
+    }
+
+    assert_eq!(delete(pod.addr, "/sessions/s-a?purge=true").await, 204);
+    assert!(!pod.root.join("s-a").exists());
+    assert!(home.join("s-a").is_file() && home.join("s-b").is_file());
+    // A session of the home's name would take the home with it.
+    assert_eq!(delete(pod.addr, "/sessions/home?purge=true").await, 400);
+    assert!(home.is_dir());
 }
 
 #[tokio::test]
@@ -163,6 +200,11 @@ async fn two_sessions_run_on_their_told_ports() {
         assert_eq!(code, 204);
         wait_for_child(shim(port), "shim-token", "running").await;
     }
+
+    // A CPU rate needs two samples a window apart, so the first read carries no stats.
+    let (_, first) = get(pod.addr, "/sessions").await;
+    assert!(session(&first, "s-a")["stats"].is_null(), "{first}");
+    tokio::time::sleep(Duration::from_millis(2100)).await;
 
     let (code, list) = get(pod.addr, "/sessions").await;
     assert_eq!(code, 200, "{list}");
@@ -289,6 +331,19 @@ async fn conflicts_answer_409() {
     let pod = start(2).await;
     assert_eq!(put(pod.addr, "s-b", 23334).await.0, 200);
     assert_eq!(put(pod.addr, "s-c", 23334).await.0, 409);
+}
+
+/// A caller's `max_running` lowers the supervisor's cap for its request and never raises it, and a
+/// session already running is confirmed whatever it says.
+#[tokio::test]
+async fn max_running_only_lowers_the_cap_and_only_for_a_new_start() {
+    let limited = |port: u16, max: usize| json!({"port": port, "max_running": max});
+    let pod = start(2).await;
+    assert_eq!(put_body(pod.addr, "s-a", limited(23335, 1)).await.0, 200);
+    assert_eq!(put_body(pod.addr, "s-b", limited(23336, 1)).await.0, 409);
+    assert_eq!(put_body(pod.addr, "s-b", limited(23336, 5)).await.0, 200);
+    assert_eq!(put_body(pod.addr, "s-c", limited(23337, 5)).await.0, 409);
+    assert_eq!(put_body(pod.addr, "s-a", limited(23335, 1)).await.0, 200);
 }
 
 #[tokio::test]

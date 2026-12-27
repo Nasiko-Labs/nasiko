@@ -28,8 +28,9 @@ use crate::state::AppState;
 
 /// The longest message taken, in characters: the chat composer's own limit.
 const MAX_TEXT_CHARS: usize = 100_000;
-/// How often it looks for the message a turn on another replica saved, which is its only answer.
-const SAVED_POLL: Duration = Duration::from_millis(250);
+/// How often it looks for the answer of a turn on another replica: the message it saved, or the
+/// refusal it recorded. Also how long one look for the refusal may take.
+const ANSWER_POLL: Duration = Duration::from_millis(250);
 
 pub(super) fn router(limiter: RateLimiter) -> Router<AppState> {
     Router::new()
@@ -67,7 +68,8 @@ async fn steer(
 }
 
 /// Hand `steer` to the turn of `session_id`, wherever it runs, and wait for its answer: a turn of
-/// this process answers at once; one on another replica, only by saving the message.
+/// this process answers at once; one on another replica by saving the message or recording its
+/// refusal.
 async fn ask_turn(state: &AppState, session_id: &str, steer: Steer) -> SteerAnswer {
     let message_id = steer.message_id;
     let mut wait = SteerWait::new(message_id);
@@ -79,10 +81,14 @@ async fn ask_turn(state: &AppState, session_id: &str, steer: Steer) -> SteerAnsw
     while tokio::time::Instant::now() < deadline {
         tokio::select! {
             answer = wait.answer() => return answer,
-            () = tokio::time::sleep(SAVED_POLL) => {}
+            () = tokio::time::sleep(ANSWER_POLL) => {}
         }
         if saved(&state.db, message_id).await {
             return SteerAnswer::Injected;
+        }
+        let refusal = background::steer_refusal(&state.redis, session_id, message_id);
+        if let Ok(Some(refused)) = tokio::time::timeout(ANSWER_POLL, refusal).await {
+            return refused;
         }
     }
     SteerAnswer::NotRunning

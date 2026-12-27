@@ -81,6 +81,7 @@ async fn shim() -> (SocketAddr, tempfile::TempDir) {
         files: vec![],
         mode: Mode::Handshake,
         reserved_ports: vec![RESERVED],
+        own_ports_only: false,
     };
     let (tx, rx) = oneshot::channel();
     tokio::spawn(run(config, Some(tx)));

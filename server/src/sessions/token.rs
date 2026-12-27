@@ -447,6 +447,7 @@ mod tests {
             sandbox_posture: None,
             available_commands: None,
             last_turn_state: None,
+            last_start_error: None,
             created_at: Utc::now(),
         }
     }

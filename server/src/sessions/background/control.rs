@@ -1,7 +1,8 @@
 //! Asking a background phase to end, or to stop one of its subagents: the background phases this
 //! process runs, by session, and the way a request reaches one another replica runs. A harness
 //! turn registers the same way to hear requests to stop one of its subagents or to steer it
-//! ([`TurnRequests`]); a steer's asker in this process hears the turn's answer ([`SteerWait`]).
+//! ([`TurnRequests`]); a steer's asker in this process hears the turn's answer ([`SteerWait`]), one
+//! on another replica reads a refusal from Redis ([`steer_refusal`]).
 //!
 //! Process-wide, like `sessions::live`: the handles mean nothing to another replica. Each replica
 //! listens on every session's Redis channel ([`requests_channel`]) through one pattern
@@ -330,16 +331,23 @@ impl Requests {
 pub(crate) struct TurnRequests {
     _registration: Registration,
     requests: Requests,
+    redis: Option<nasiko_redis::SharedRedis>,
 }
 
 impl TurnRequests {
     /// Register the turn of `session_id`, hearing other replicas through `redis` when given.
-    pub(crate) fn register(session_id: &str, redis: Option<&redis::Client>) -> Self {
-        let (registration, requests) = register(session_id, redis);
+    pub(crate) fn register(session_id: &str, redis: Option<&nasiko_redis::SharedRedis>) -> Self {
+        let (registration, requests) = register(session_id, redis.map(|redis| redis.client()));
         Self {
             _registration: registration,
             requests,
+            redis: redis.cloned(),
         }
+    }
+
+    /// Where the turn records the steers it refuses, for askers on other replicas.
+    pub(crate) fn redis(&self) -> Option<&nasiko_redis::SharedRedis> {
+        self.redis.as_ref()
     }
 
     /// The subagent stops and steers asked since the last call, once any is.
@@ -364,7 +372,8 @@ impl Drop for TurnRequests {
 }
 
 /// An asker's wait, in this process, for a turn's answer to its [`Steer`]: a turn on another
-/// replica cannot answer here (it saves the message instead). Dropping it stops waiting.
+/// replica cannot answer here (it saves the message, or records its refusal,
+/// [`record_steer_refusal`]). Dropping it stops waiting.
 pub(crate) struct SteerWait {
     message_id: uuid::Uuid,
     answer: tokio::sync::oneshot::Receiver<SteerAnswer>,
@@ -390,12 +399,69 @@ impl Drop for SteerWait {
     }
 }
 
-/// Answer the steer saved as `message_id` to whoever waits for it in this process.
-pub(crate) fn answer_steer(message_id: uuid::Uuid, answer: SteerAnswer) {
-    if let Some(waiting) = steer_waits().remove(&message_id) {
-        let _ = waiting.send(answer);
+/// Answer the steer saved as `message_id` to whoever waits for it in this process. `false` when
+/// nobody does: its asker is on another replica, or gone.
+pub(crate) fn answer_steer(message_id: uuid::Uuid, answer: SteerAnswer) -> bool {
+    steer_waits()
+        .remove(&message_id)
+        .is_some_and(|waiting| waiting.send(answer).is_ok())
+}
+
+/// How long a recorded refusal is kept: a little over what its asker waits.
+const REFUSAL_TTL: Duration = STEER_ANSWER_WAIT.saturating_add(Duration::from_secs(5));
+
+fn refusal_key(session_id: &str, message_id: uuid::Uuid) -> String {
+    format!("nasiko:session:{session_id}:steer:{message_id}")
+}
+
+/// Record, for an asker on another replica, that the turn of `session_id`, which runs here,
+/// refused the steer `message_id`. Only the turn's own replica may: every replica hears the
+/// request. An injected steer needs no record (its message is saved). Best effort.
+pub async fn record_steer_refusal(
+    redis: &nasiko_redis::SharedRedis,
+    session_id: &str,
+    message_id: uuid::Uuid,
+    answer: SteerAnswer,
+) {
+    use redis::AsyncCommands;
+    let refusal = match answer {
+        SteerAnswer::Injected => return,
+        SteerAnswer::NotRunning => REFUSED_NOT_RUNNING,
+        SteerAnswer::Unsupported => REFUSED_UNSUPPORTED,
+    };
+    let key = refusal_key(session_id, message_id);
+    let recorded: redis::RedisResult<()> = match redis.connection().await {
+        Ok(mut connection) => connection.set_ex(key, refusal, REFUSAL_TTL.as_secs()).await,
+        Err(e) => Err(e),
+    };
+    if let Err(e) = recorded {
+        tracing::debug!(%session_id, error = %e, "background: a steer's refusal was not recorded");
     }
 }
+
+/// The refusal another replica's turn recorded for the steer `message_id`; `None` when there is
+/// none (yet), or Redis cannot say.
+pub async fn steer_refusal(
+    redis: &nasiko_redis::SharedRedis,
+    session_id: &str,
+    message_id: uuid::Uuid,
+) -> Option<SteerAnswer> {
+    use redis::AsyncCommands;
+    let mut connection = redis.connection().await.ok()?;
+    let refusal: Option<String> = connection
+        .get(refusal_key(session_id, message_id))
+        .await
+        .ok()?;
+    match refusal?.as_str() {
+        REFUSED_NOT_RUNNING => Some(SteerAnswer::NotRunning),
+        REFUSED_UNSUPPORTED => Some(SteerAnswer::Unsupported),
+        _ => None,
+    }
+}
+
+/// The recorded forms of [`SteerAnswer::NotRunning`] and [`SteerAnswer::Unsupported`].
+const REFUSED_NOT_RUNNING: &str = "not_running";
+const REFUSED_UNSUPPORTED: &str = "unsupported";
 
 type SteerWaits = HashMap<uuid::Uuid, tokio::sync::oneshot::Sender<SteerAnswer>>;
 

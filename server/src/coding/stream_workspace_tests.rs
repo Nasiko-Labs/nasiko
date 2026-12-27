@@ -134,6 +134,7 @@ fn ids(files: Option<Arc<dyn SessionFiles>>) -> StreamIds {
         context_id: "c1".into(),
         agent: "claude-code".into(),
         files,
+        roots: Default::default(),
         approvals: None,
         mcp: None,
     }

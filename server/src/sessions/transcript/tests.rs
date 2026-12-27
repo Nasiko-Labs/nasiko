@@ -136,6 +136,24 @@ fn a_claude_code_transcript_is_beside_its_sessions_in_the_project_folder() {
 }
 
 #[test]
+fn the_sessions_own_project_folder_is_tried_before_the_users_others() {
+    let own = "s-ffffffff-0000-4000-8000-000000000000";
+    let mut entries: Vec<Value> = (0..40)
+        .map(|n| serde_json::json!({ "name": format!("-workspace-s-{n:02}"), "kind": "dir" }))
+        .collect();
+    entries.push(serde_json::json!({ "name": format!("-workspace-{own}"), "kind": "dir" }));
+    let listing: Listing =
+        serde_json::from_value(serde_json::json!({ "entries": entries, "truncated": false }))
+            .unwrap();
+    let folders = claude_code::project_folders(&listing, own);
+    assert_eq!(folders.len(), 32, "still capped");
+    assert_eq!(
+        folders[..2],
+        [format!("-workspace-{own}").as_str(), "-workspace-s-00"]
+    );
+}
+
+#[test]
 fn a_codex_rollout_is_in_the_day_folder_its_thread_id_dates() {
     let doc = fixture(CODEX_FIXTURE);
     let recorded = doc["path_in_home"].as_str().unwrap();

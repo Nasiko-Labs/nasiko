@@ -97,6 +97,9 @@ pub struct Config {
     /// Ports besides its own that the shim never lists nor proxies a preview to: the
     /// supervisor's, in a harness agent's pod.
     pub reserved_ports: Vec<u16>,
+    /// The shim runs under a supervisor, so other sessions listen in the same sandbox: a preview
+    /// lists and reaches only the ports of this shim's own process tree.
+    pub own_ports_only: bool,
 }
 
 #[derive(Clone)]
@@ -120,6 +123,8 @@ struct Inner {
     /// Requests the agent sent that a client was given and has not answered.
     unanswered: Unanswered,
     current: Option<u64>,
+    /// The harness's own process, while it runs.
+    harness_pid: Option<u32>,
     exit: Option<Exit>,
     initialize: InitializeCache,
 }
@@ -234,6 +239,7 @@ impl Relay {
                 evicted: 0,
                 unanswered: Unanswered::default(),
                 current: None,
+                harness_pid: None,
                 exit: None,
                 initialize: InitializeCache::default(),
             }),
@@ -315,7 +321,7 @@ impl Relay {
     /// Starts over with a new child: its stdin replaces the old one, and everything the old child
     /// left behind (buffered frames, its unanswered requests, the cached `initialize` answer, a
     /// client attached to it) is dropped, since none of it means anything to the new one.
-    fn reset_for_new_child(&self, stdin: mpsc::Sender<String>) {
+    fn reset_for_new_child(&self, stdin: mpsc::Sender<String>, pid: Option<u32>) {
         *self
             .stdin
             .lock()
@@ -325,6 +331,7 @@ impl Relay {
         inner.unanswered = Unanswered::default();
         inner.initialize = InitializeCache::default();
         inner.current = None;
+        inner.harness_pid = pid;
         inner.exit = None;
         drop(inner);
         self.wake.notify_waiters();
@@ -473,11 +480,17 @@ impl Relay {
             code,
             reason: reason.to_owned(),
         });
+        inner.harness_pid = None;
         inner.unanswered = Unanswered::default();
         let attached = inner.current.is_some();
         drop(inner);
         self.wake.notify_waiters();
         attached
+    }
+
+    /// The pid of the harness command the shim spawned; `None` while it does not run.
+    pub(crate) fn harness_pid(&self) -> Option<u32> {
+        self.lock().harness_pid
     }
 
     pub(crate) fn has_exited(&self) -> bool {
@@ -551,8 +564,8 @@ fn initialize_request(text: &str) -> Option<Value> {
 /// workspace reads (`/control/file`, `/control/git-diff`, `/control/list`, `/control/file-raw`),
 /// the writes and commands run for the agent (`/control/write-file`, `/control/terminal/*`) and
 /// the previews (`/control/ports`, `/preview/{port}/*`), which never reach `closed_ports`.
-fn router(relay: Arc<Relay>, closed_ports: Vec<u16>) -> Router {
-    let previews = crate::preview::routes(relay.clone(), closed_ports);
+fn router(relay: Arc<Relay>, closed_ports: Vec<u16>, own_ports_only: bool) -> Router {
+    let previews = crate::preview::routes(relay.clone(), closed_ports, own_ports_only);
     Router::new()
         .route("/healthz", get(healthz))
         .route("/acp", get(acp_upgrade))
@@ -860,7 +873,7 @@ fn start_child(relay: &Arc<Relay>, launch: &Launch) -> Result<Live> {
     } = child::spawn(&launch.argv, &launch.env)?;
     let (stdin_tx, stdin_rx) = mpsc::channel(STDIN_QUEUE_DEPTH);
     tokio::spawn(child::write_stdin(stdin, stdin_rx));
-    relay.reset_for_new_child(stdin_tx);
+    relay.reset_for_new_child(stdin_tx, process.id());
     let reader_relay = relay.clone();
     let reader = tokio::spawn(async move {
         child::read_stdout_lines(stdout, |line| reader_relay.on_child_line(line)).await
@@ -886,13 +899,15 @@ async fn start_from_config(relay: &Arc<Relay>) -> Result<Live> {
     start_from_stored(relay)
 }
 
-/// Writes the stored configuration's files, then spawns the harness on it.
+/// Writes the stored configuration's files, keeps the private folders out of the workspace's
+/// repository (which may have appeared since the last start), then spawns the harness.
 fn start_from_stored(relay: &Arc<Relay>) -> Result<Live> {
     let launch = relay
         .handshake()
         .launch()
         .ok_or_else(|| anyhow::anyhow!(NO_COMMAND_MESSAGE))?;
     crate::files::write_all(&relay.handshake().files(), &launch.home)?;
+    crate::workspace::exclude_private_dirs(relay.handshake().mount());
     start_child(relay, &launch)
 }
 
@@ -1009,7 +1024,13 @@ pub async fn run(config: Config, bound: Option<oneshot::Sender<SocketAddr>>) -> 
         .into_iter()
         .chain(config.reserved_ports)
         .collect();
-    tokio::spawn(axum::serve(listener, router(relay.clone(), closed_ports)).into_future());
+    tokio::spawn(
+        axum::serve(
+            listener,
+            router(relay.clone(), closed_ports, config.own_ports_only),
+        )
+        .into_future(),
+    );
 
     loop {
         let Some(mut running) = live.take() else {
@@ -1255,7 +1276,7 @@ mod tests {
         relay.on_child_line(request(r#""p1""#));
         next_text(&relay, first);
         relay.detach(first);
-        relay.reset_for_new_child(mpsc::channel(1).0);
+        relay.reset_for_new_child(mpsc::channel(1).0, None);
 
         let second = relay.attach();
         assert!(matches!(relay.next_for(second), Next::Idle));

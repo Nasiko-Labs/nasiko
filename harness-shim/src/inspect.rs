@@ -86,7 +86,7 @@ async fn read_file(
     if !authorized(&relay, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let Some(path) = confine_any(&relay.handshake().roots(), &req.path) else {
+    let Some(path) = confine_any(&relay.handshake().readable_roots(), &req.path) else {
         return (StatusCode::BAD_REQUEST, "path is outside the workspace").into_response();
     };
     match read_text(&path).await {

@@ -1,8 +1,8 @@
 //! Files a session's configuration asks the shim to put in place before the harness starts.
 //!
-//! A harness reads some of its settings only from disk (Codex's `config.toml`), and a sandbox
-//! image is shared by every session, so the per-session settings cannot be baked in. They arrive
-//! with the rest of the configuration — the `files` block of `POST /control/configure` in
+//! A harness may read some of its settings only from disk, and a sandbox image is shared by every
+//! session, so the per-session settings cannot be baked in. They arrive with the rest of the
+//! configuration — the `files` block of `POST /control/configure` in
 //! handshake mode, the `HARNESS_FILES` environment variable (the same JSON) in env mode — and
 //! are written before every spawn, so a reconfigure that changes them takes effect with the
 //! restart that applies it.

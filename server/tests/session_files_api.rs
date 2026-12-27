@@ -34,6 +34,7 @@ async fn start_shim(token: String, mount: PathBuf) -> SocketAddr {
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: mount,
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
     };
     let (tx, rx) = oneshot::channel();
@@ -41,10 +42,12 @@ async fn start_shim(token: String, mount: PathBuf) -> SocketAddr {
     rx.await.expect("shim bound")
 }
 
-/// A workspace as a harness image lays it out: the harness's `home` beside the user's files.
+/// A workspace as a harness image lays it out, its repository's clone under way: the harness's
+/// `home` and the clone's staging folder beside the user's files.
 fn workspace() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("session-files-{}", Uuid::new_v4()));
     std::fs::create_dir_all(dir.join("home/.config")).unwrap();
+    std::fs::create_dir_all(dir.join(".nasiko-clone/tree")).unwrap();
     std::fs::create_dir_all(dir.join("src")).unwrap();
     std::fs::write(dir.join("home/.config/auth.json"), r#"{"key":"secret"}"#).unwrap();
     std::fs::write(dir.join("src/main.rs"), "fn main() {}\n").unwrap();
@@ -224,7 +227,7 @@ fn names(listing: &Value) -> Vec<&str> {
 
 #[tokio::test]
 #[serial]
-async fn the_workspace_is_listed_without_the_harness_home() {
+async fn the_workspace_is_listed_without_the_harness_home_and_the_clones_staging() {
     let session = Session::open().await;
 
     let root = data_of(session.get("/files").await).await;
@@ -254,6 +257,7 @@ async fn the_harness_home_and_paths_out_of_the_workspace_are_refused() {
         "/files?path=/workspace/home/.config",
         "/files/content?path=home/.config/auth.json",
         "/files/download?path=./home/.config/auth.json",
+        "/files?path=.nasiko-clone/tree",
     ] {
         let refused = refusal(session.get(rest).await, 403).await;
         assert_eq!(refused["code"], "path_forbidden", "{rest}");
@@ -405,6 +409,20 @@ async fn a_download_is_the_files_bytes_as_an_attachment_never_rendered() {
     assert_eq!(root["code"], "bad_path");
 }
 
+/// The row decides, before the sandbox is asked: a provider told to stop a sandbox may still
+/// answer for it, or not answer at all, and neither is a reason to browse it or to fail.
+#[tokio::test]
+#[serial]
+async fn a_session_being_suspended_is_not_browsed_whatever_its_sandbox_answers() {
+    let session = Session::open().await;
+    for state in ["stopping", "parked"] {
+        session.set(&format!("runtime_state = '{state}'")).await;
+        let refused = refusal(session.get("/files").await, 409).await;
+        assert_eq!(refused["code"], "sandbox_not_running");
+        assert_eq!(refused["runtime_state"], state);
+    }
+}
+
 #[tokio::test]
 #[serial]
 async fn a_suspended_session_is_not_browsed_until_it_is_woken() {
@@ -549,10 +567,18 @@ async fn a_woken_sessions_idle_clock_starts_at_the_wake() {
 
 #[tokio::test]
 #[serial]
-async fn file_activity_is_written_at_most_once_per_throttle_window() {
+async fn a_persons_file_activity_is_written_once_per_window_and_the_pages_own_reads_never() {
     // A minute's TTL: the stamp stands for half of it, 30 s.
     let session = Session::open_with(idle_ttl_of_a_minute).await;
     assert_eq!(session.last_activity().await, None, "never browsed");
+
+    data_of(session.get("/files?auto=1").await).await;
+    data_of(session.get("/files/content?path=README.md&auto=1").await).await;
+    assert_eq!(
+        session.last_activity().await,
+        None,
+        "the page's own refreshes are not use"
+    );
 
     data_of(session.get("/files").await).await;
     let first = session.last_activity().await.expect("browsing is recorded");

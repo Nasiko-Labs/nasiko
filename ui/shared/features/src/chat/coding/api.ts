@@ -199,11 +199,16 @@ export const readCodingSession = (sessionId: string, signal?: AbortSignal) =>
  * client's default retry never repeats a 4xx. Read again when the window regains focus (the sandbox sleeps on its own
  * after its idle time) and after each turn (`invalidateChat` invalidates it with the chat).
  */
-export const useCodingSession = (sessionId: string, enabled = true) =>
+export const useCodingSession = (
+  sessionId: string,
+  enabled = true,
+  pollMs: number | false = false,
+) =>
   useQuery({
     queryKey: codingSessionKeys.session(sessionId),
     queryFn: ({ signal }) => readCodingSession(sessionId, signal),
     enabled,
+    refetchInterval: pollMs,
     refetchOnWindowFocus: true,
     meta: { path: `${SESSIONS}/:id` },
   })

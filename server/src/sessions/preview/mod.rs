@@ -15,13 +15,17 @@
 //! then redirects to `/`. Every other request needs that cookie; the user must still own the
 //! session and its sandbox must be running (a suspended one is not woken), and the request goes
 //! to the sandbox's shim, `/preview/{port}/...`, with the shim's bearer ([`proxy`]). A preview
-//! request counts as activity on the session, so a session being previewed is not suspended.
+//! request counts as activity on the session, and so does an upgraded connection (a dev server's hot
+//! reload) for as long as it is open, up to 8 h ([`repeat_for`]), so a session being previewed is
+//! not suspended.
 
 mod pass;
 mod proxy;
 mod site;
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::extract::Request;
@@ -47,6 +51,11 @@ const SECURE_PASS_COOKIE: &str = "__Host-nasiko_preview";
 const PLAIN_PASS_COOKIE: &str = "nasiko_preview";
 /// Where a spent ticket's one-time id is recorded.
 const SPENT_TICKET_KEY_PREFIX: &str = "nasiko:preview:ticket:";
+
+/// How long an open upgraded connection counts as use of the session: as long as a pass, so a
+/// forgotten tab does not keep a sandbox up forever.
+const OPEN_CONNECTION_COUNTS_FOR: Duration =
+    Duration::from_secs(pass::PASS_TTL_SECS.unsigned_abs());
 
 const OPEN_FROM_NASIKO: &str = "Open the preview from Nasiko.";
 const NO_SUCH_PREVIEW: &str = "There is no such preview.";
@@ -282,10 +291,38 @@ impl PreviewHosts {
             site,
             host,
             pass_cookie: self.cookie_name(),
+            while_open: Box::pin(self.clone().record_open_connection(row.session_id)),
         }
         .send(request)
         .await
     }
+
+    /// Keeps recording activity on the session, for an upgraded connection to run while it is open.
+    async fn record_open_connection(self, session_id: String) {
+        let state = &self.0.state;
+        let period = super::routes::file_activity_period(&state.config);
+        repeat_for(OPEN_CONNECTION_COUNTS_FOR, period, || {
+            super::routes::record_file_activity(state, &session_id)
+        })
+        .await;
+    }
+}
+
+/// Runs `action` once every `period`, first after one, until `limit` has passed. The wait starts
+/// when the last run is over, so a stamp throttled to one a period is due again at each.
+async fn repeat_for<F: Future<Output = ()>>(
+    limit: Duration,
+    period: Duration,
+    action: impl Fn() -> F,
+) {
+    let repeat = async {
+        loop {
+            tokio::time::sleep(period).await;
+            action().await;
+        }
+    };
+    // Running out of time is how this ends.
+    let _: Result<(), _> = tokio::time::timeout(limit, repeat).await;
 }
 
 /// The entry URL's ticket: base64url and a dot, so it needs no decoding.
@@ -311,4 +348,27 @@ fn page(status: StatusCode, message: &'static str) -> Response {
         body,
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn an_open_connection_is_recorded_every_period_until_the_limit() {
+        let recorded = Cell::new(0);
+        let started = tokio::time::Instant::now();
+        repeat_for(
+            Duration::from_secs(210),
+            Duration::from_secs(60),
+            || async {
+                recorded.set(recorded.get() + 1);
+            },
+        )
+        .await;
+        assert_eq!(recorded.get(), 3);
+        assert_eq!(started.elapsed().as_secs(), 210);
+    }
 }

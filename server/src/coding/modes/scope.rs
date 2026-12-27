@@ -52,6 +52,11 @@ impl WorkspaceRoots {
         });
     }
 
+    /// The roots, without what is kept from the agent inside them; empty while unknown.
+    pub fn directories(&self) -> &[PathBuf] {
+        self.get().map_or(&[], |roots| &roots.roots)
+    }
+
     fn get(&self) -> Option<&Roots> {
         self.0.get()
     }

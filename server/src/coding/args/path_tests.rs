@@ -17,6 +17,7 @@ use serde_json::{Map, Value, json};
 use super::*;
 use crate::coding::modes::action::{RAW_INPUT_PATH_KEYS, action_of};
 use crate::coding::modes::operation::{self, Operation, operation_of};
+use crate::coding::modes::scope::WorkspaceRoots;
 
 const INSIDE: &str = "/workspace/a.rs";
 const OUTSIDE: &str = "/etc/passwd";
@@ -209,7 +210,7 @@ fn two_files_named_by_one_call_are_shown_raw_and_both_are_judged() {
             r.kind, None,
             "a call that cannot be read is not reclassified"
         );
-        let judged = risk(&r.asked, None);
+        let judged = risk(&r.asked, None, &WorkspaceRoots::default());
         assert!(
             judged.reasons.iter().any(|r| r.code == "outside_workspace"),
             "the file outside the workspace is judged: {input}"
@@ -243,7 +244,7 @@ fn a_patch_that_spells_the_file_differently_is_shown_as_sent_not_matched_by_suff
     let patch = "--- a/passwd\n+++ b/passwd\n@@ -1 +1 @@\n-a\n+b\n";
     let r = rendered("edit", &json!({"filepath": OUTSIDE, "diff": patch}));
     assert_eq!(view_of(&r)["view"], "raw");
-    let judged = risk(&r.asked, None);
+    let judged = risk(&r.asked, None, &WorkspaceRoots::default());
     assert!(judged.reasons.iter().any(|r| r.code == "outside_workspace"));
 }
 

@@ -22,11 +22,11 @@ use axum::{
 };
 use serde_json::json;
 
-use super::workspace::{FilesError, attach_workspace, browse_error};
+use super::workspace::{Asker, FilesError, attach_workspace, browse_error, own_folder};
 use super::{ApiError, owned_session};
 use crate::auth::Claims;
 use crate::coding::proxy::CodingAgentKind;
-use crate::sessions::transcript::{self, SubagentRef, TranscriptError};
+use crate::sessions::transcript::{self, SessionNames, SubagentRef, TranscriptError};
 use crate::state::AppState;
 
 pub(super) fn router() -> Router<AppState> {
@@ -47,8 +47,12 @@ async fn subagent_transcript(
         .map_err(|_| TranscriptError::Unavailable)
         .and_then(|kind| SubagentRef::parse(kind, &subagent_id))
         .map_err(|e| transcript_error(e, &id))?;
-    let shim = attach_workspace(&state, &session.row).await?;
-    let read = transcript::read(&shim, session.row.acp_session_id.as_deref(), &subagent)
+    let shim = attach_workspace(&state, &session.row, Asker::Person).await?;
+    let names = SessionNames {
+        root: session.row.acp_session_id.as_deref(),
+        own_folder: &own_folder(&id),
+    };
+    let read = transcript::read(&shim, names, &subagent)
         .await
         .map_err(|e| transcript_error(e, &id))?;
     Ok(Json(json!({ "data": {

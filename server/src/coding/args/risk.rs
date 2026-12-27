@@ -59,9 +59,11 @@ pub enum Origin {
     Annotation,
 }
 
-/// Where a call may work without a warning: the session's workspace, its scratch space, tmp.
-/// A relative path is read from the first, as the mode gate reads one from its first root.
-const SAFE_ROOTS: &[&str] = &["/workspace", "/scratch", "/tmp"];
+/// Where a call may work without a warning when the session's own directories are not known: the
+/// workspace, the scratch space, tmp. A relative path is read from the first, as the mode gate reads
+/// one from its first root.
+const SAFE_ROOTS: &[&str] = &["/workspace", "/scratch", TMP];
+const TMP: &str = "/tmp";
 /// Longest path or word a reason shows, in bytes.
 const ECHO_CAP: usize = 256;
 /// [`SAFE_ROOTS`] as the mode gate holds a session's roots, so that `.` and `..` are resolved by
@@ -71,6 +73,19 @@ static SAFE: LazyLock<WorkspaceRoots> = LazyLock::new(|| {
     roots.set(SAFE_ROOTS.iter().map(PathBuf::from).collect());
     roots
 });
+
+/// Where a call of the session whose own directories are `session` may work without a warning:
+/// those and tmp, so another session's folder in a shared sandbox is outside; [`SAFE_ROOTS`] while
+/// they are not known.
+fn safe_places(session: &WorkspaceRoots) -> WorkspaceRoots {
+    let own = session.directories();
+    if own.is_empty() {
+        return SAFE.clone();
+    }
+    let safe = WorkspaceRoots::default();
+    safe.set(own.iter().cloned().chain([PathBuf::from(TMP)]).collect());
+    safe
+}
 
 /// What a call does to a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,8 +145,10 @@ impl Asked {
     }
 }
 
-pub fn risk(asked: &Asked, mcp: Option<&McpFacts>) -> Risk {
-    let mut found = Found::default();
+/// How risky a call is, its paths judged against `roots`, the session's own directories
+/// ([`safe_places`]).
+pub fn risk(asked: &Asked, mcp: Option<&McpFacts>, roots: &WorkspaceRoots) -> Risk {
+    let mut found = Found::within(safe_places(roots));
     match asked {
         Asked::Nothing => {}
         Asked::Paths(paths) => {
@@ -141,12 +158,12 @@ pub fn risk(asked: &Asked, mcp: Option<&McpFacts>) -> Risk {
         }
         Asked::Command { cmd, shown, cwd } => {
             if let Some(cwd) = cwd {
-                found.base = Some(base_of(cwd));
+                found.base = Some(found.base_of(cwd));
             }
             found.command(cmd, shown);
             if let Some(cwd) = cwd {
                 // The working directory is itself read from the workspace.
-                found.base = Some(PathBuf::from(SAFE_ROOTS[0]));
+                found.base = Some(found.workspace.clone());
                 found.outside(cwd, Severity::Medium, &echo(cwd));
             }
         }
@@ -183,22 +200,30 @@ pub(super) fn echo(text: &str) -> String {
 
 struct Found {
     items: Vec<(Severity, Reason)>,
+    /// Where the call may work without a warning ([`safe_places`]).
+    safe: WorkspaceRoots,
+    /// The first of them: the session's workspace.
+    workspace: PathBuf,
     /// Where a relative path is read from: the command's working directory moved by the `cd`s the
     /// line makes, else the workspace. `None` when a `cd` leaves it unknown, and a relative path is
     /// then read as outside, as every other doubt is.
     base: Option<PathBuf>,
 }
 
-impl Default for Found {
-    fn default() -> Self {
+impl Found {
+    fn within(safe: WorkspaceRoots) -> Self {
+        let workspace = safe
+            .directories()
+            .first()
+            .map_or_else(|| PathBuf::from(SAFE_ROOTS[0]), PathBuf::clone);
         Self {
             items: Vec::new(),
-            base: Some(PathBuf::from(SAFE_ROOTS[0])),
+            safe,
+            base: Some(workspace.clone()),
+            workspace,
         }
     }
-}
 
-impl Found {
     fn add(&mut self, severity: Severity, code: &'static str, message: String, origin: Origin) {
         if self
             .items
@@ -255,11 +280,11 @@ impl Found {
     }
 
     fn outside(&mut self, path: &str, severity: Severity, shown: &str) {
-        if outside_workspace(path, self.base.as_deref()) {
+        if outside_workspace(path, self.base.as_deref(), &self.safe) {
             self.add(
                 severity,
                 "outside_workspace",
-                format!("{shown} is outside /workspace"),
+                format!("{shown} is outside {}", self.workspace.display()),
                 Origin::PathCheck,
             );
         }
@@ -273,8 +298,21 @@ impl Found {
         }
         placed(path, self.base.as_deref()).map_or_else(
             || path.to_owned(),
-            |placed| resolve_path(&placed, &SAFE).to_string_lossy().into_owned(),
+            |placed| {
+                resolve_path(&placed, &self.safe)
+                    .to_string_lossy()
+                    .into_owned()
+            },
         )
+    }
+
+    /// Where a command's relative paths start: its working directory when that is a path, else the
+    /// workspace. A home directory counts as the workspace here; it is reported outside either way.
+    fn base_of(&self, cwd: &str) -> PathBuf {
+        if names_no_place(Path::new(cwd)) {
+            return self.workspace.clone();
+        }
+        resolve_path(&anchor(cwd, &self.workspace), &self.safe)
     }
 
     /// What the facts of an MCP tool's server make of a call. The class is the one the mode gate
@@ -362,23 +400,13 @@ fn placed(path: &str, base: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-/// Where a command's relative paths start: its working directory when that is a path, else the
-/// workspace. A home directory counts as the workspace here; it is reported outside either way.
-fn base_of(cwd: &str) -> PathBuf {
-    let workspace = Path::new(SAFE_ROOTS[0]);
-    if names_no_place(Path::new(cwd)) {
-        return workspace.to_path_buf();
-    }
-    resolve_path(&anchor(cwd, workspace), &SAFE)
-}
-
-/// Whether a path lies outside the places a session may work, once `.` and `..` are resolved:
+/// Whether a path lies outside `safe`, the places a session may work, once `.` and `..` are resolved:
 /// the mode gate's own reading ([`scope_of`]), a path that names no place included.
-fn outside_workspace(path: &str, base: Option<&Path>) -> bool {
+fn outside_workspace(path: &str, base: Option<&Path>, safe: &WorkspaceRoots) -> bool {
     if names_no_place(Path::new(path)) {
         return true;
     }
-    placed(path, base).is_none_or(|placed| scope_of(&[placed], &SAFE) == PathScope::Outside)
+    placed(path, base).is_none_or(|placed| scope_of(&[placed], safe) == PathScope::Outside)
 }
 
 /// Why a path is sensitive, as the end of a sentence about it; `None` when it isn't.
@@ -427,6 +455,7 @@ mod tests {
                 cwd: None,
             },
             None,
+            &WorkspaceRoots::default(),
         )
     }
 
@@ -492,8 +521,14 @@ mod tests {
     #[test]
     fn deleting_a_sensitive_file_is_high_reading_it_medium() {
         let paths = |op| Asked::paths(op, [".env"]);
-        assert_eq!(risk(&paths(PathsOp::Delete), None).severity, Severity::High);
-        assert_eq!(risk(&paths(PathsOp::Read), None).severity, Severity::Medium);
+        assert_eq!(
+            risk(&paths(PathsOp::Delete), None, &SAFE).severity,
+            Severity::High
+        );
+        assert_eq!(
+            risk(&paths(PathsOp::Read), None, &SAFE).severity,
+            Severity::Medium
+        );
     }
 
     #[test]
@@ -503,6 +538,7 @@ mod tests {
                 domain: Some("docs.rs".to_owned()),
             },
             None,
+            &SAFE,
         );
         assert_eq!(r.severity, Severity::Medium);
         assert_eq!(r.reasons[0].code, "external_network");
@@ -517,6 +553,34 @@ mod tests {
         let roots = WorkspaceRoots::default();
         roots.set(SAFE_ROOTS.iter().map(std::path::PathBuf::from).collect());
         scope_of(&[std::path::PathBuf::from(path)], &roots) == PathScope::Outside
+    }
+
+    #[test]
+    fn another_sessions_folder_in_a_shared_sandbox_is_outside() {
+        let roots = WorkspaceRoots::default();
+        roots.set(vec!["/workspace/s-a".into(), "/scratch/s-a".into()]);
+        let delete = |cmd: &str| {
+            let asked = Asked::Command {
+                cmd: cmd.to_owned(),
+                shown: cmd.to_owned(),
+                cwd: None,
+            };
+            risk(&asked, None, &roots)
+        };
+        for outside in ["/workspace/s-b/x", "../s-b/x", "/scratch/s-b/x"] {
+            let r = delete(&format!("rm {outside}"));
+            assert_eq!(codes(&r), ["outside_workspace"], "{outside}");
+            assert_eq!(
+                r.reasons[0].message,
+                format!("{outside} is outside /workspace/s-a")
+            );
+        }
+        for inside in ["/workspace/s-a/x", "x", "/scratch/s-a/x", "/tmp/x"] {
+            assert!(
+                codes(&delete(&format!("rm {inside}"))).is_empty(),
+                "{inside}"
+            );
+        }
     }
 
     #[test]
@@ -559,7 +623,7 @@ mod tests {
             ".",
         ] {
             assert_eq!(
-                outside_workspace(path, Some(Path::new(SAFE_ROOTS[0]))),
+                outside_workspace(path, Some(Path::new(SAFE_ROOTS[0])), &SAFE),
                 gate_says_outside(path),
                 "{path}"
             );
@@ -586,7 +650,7 @@ mod tests {
     }
 
     fn judged(facts: &McpFacts) -> Risk {
-        risk(&Asked::Nothing, Some(facts))
+        risk(&Asked::Nothing, Some(facts), &SAFE)
     }
 
     fn origins(r: &Risk) -> Vec<Origin> {
@@ -695,7 +759,7 @@ mod tests {
 
     #[test]
     fn a_tool_that_could_not_be_looked_up_is_a_medium_unknown_not_a_silent_pass() {
-        let r = risk(&Asked::McpToolUnknown, None);
+        let r = risk(&Asked::McpToolUnknown, None, &SAFE);
         assert_eq!(r.severity, Severity::Medium);
         assert_eq!(codes(&r), ["unknown_mcp_tool"]);
         assert_eq!(origins(&r), [Origin::McpClass]);

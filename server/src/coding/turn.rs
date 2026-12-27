@@ -258,11 +258,12 @@ pub enum CodingTurnError {
     /// answered as `503` with the message, never as an internal error.
     #[error("{0}")]
     NotConfigured(String),
-    /// The user's harness agent already runs as many sessions as it may, and a turn is using every
-    /// other one, so none could be suspended to make room (`sessions::room`). Safe to show the
-    /// caller, who can wait for a turn to end or suspend a session.
+    /// The user's harness agent already runs as many sessions as it may, and every other one is in
+    /// use, so none could be suspended to make room (`sessions::room`): a turn or a background
+    /// phase runs in it, it is starting, or its files or app preview were used in the last few
+    /// minutes. Safe to show the caller, who can stop a turn or suspend a session.
     #[error(
-        "all your running sessions of this harness are in use; wait for one to finish or suspend one, then try again"
+        "all your running sessions of this harness are in use (working, starting, or their files or app preview were just used); stop a running turn or suspend a session, then try again"
     )]
     SessionLimit,
     #[error(transparent)]
@@ -940,6 +941,7 @@ impl DriveTurn {
                         stopping: cancelling,
                         root: &cancel_session,
                         db: &db,
+                        redis: requests.as_ref().and_then(|requests| requests.redis()),
                         session_id: &lease.session_id,
                         turn_id: &turn_id,
                         out_tx: &out_tx,

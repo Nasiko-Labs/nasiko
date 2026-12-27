@@ -50,6 +50,7 @@ async fn start(script: &str, token: Option<&str>) -> Shim {
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: "/workspace".into(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
         token: token.map(str::to_owned),
         workspace: None,
@@ -278,6 +279,7 @@ async fn a_failed_workspace_clone_is_announced_in_the_first_turn_and_the_shim_st
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: "/workspace".into(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
         token: None,
         // `file` is not an allowed clone protocol outside the shim's own unit tests, so this

@@ -313,6 +313,18 @@ describe('a turn whose subagents work on after its answer', () => {
       expect(await view.findByTestId('transcript-asleep', {}, LONG)).toHaveTextContent(
         agentCopy.agentMap.transcriptAsleep,
       )
+      // A start that fails says why, even when it leaves the session `starting`.
+      codingSessionsMockState().setSlowWake(true)
+      await userEvent.click(view.getByRole('button', { name: agentCopy.agentMap.wake }))
+      expect(await view.findByTestId('transcript-waiting')).toBeInTheDocument()
+      // The clock is pinned: a read counts as made after the Wake only once time has moved.
+      vi.setSystemTime(FIXED.getTime() + 1_000)
+      codingSessionsMockState().failStart(SEEDED_CODING_SESSION, 'runtime_error')
+      codingSessionsMockState().setRuntimeState(SEEDED_CODING_SESSION, 'starting')
+      expect(await view.findByText(agentCopy.agentMap.wakeFailed, {}, LONG)).toBeInTheDocument()
+      vi.setSystemTime(FIXED)
+      codingSessionsMockState().setSlowWake(false)
+      codingSessionsMockState().setRuntimeState(SEEDED_CODING_SESSION, 'parked')
       await userEvent.click(view.getByRole('button', { name: agentCopy.agentMap.wake }))
       const entries = await view.findAllByTestId('transcript-entry', {}, LONG)
       expect(entries[0]).toHaveAttribute('data-role', 'user')
@@ -394,16 +406,17 @@ describe('a turn whose subagents work on after its answer', () => {
           await screen.findByText(CODING_BG_COMMANDS_REPLY, undefined, LONG)
         }
         // The turn is redrawn, its log folded, as it settles and again as its saved reply takes its place: open the
-        // log until its skill row is there, and check the row in the same pass, before a later redraw can fold it.
+        // log until its skill row is there.
         await waitFor(async () => {
           await openLaunchingLog()
-          const tag = screen.getByTestId('skill-tag')
-          expect(tag).toHaveTextContent(copy.coding.skillTag)
-          const row = tag.closest<HTMLElement>('[data-testid="tool-call"]')!
-          expect(within(row).getByText(CODING_SKILL)).toBeInTheDocument()
-          // Never folded into a group's sentence with the calls around it.
-          expect(row.closest('[data-testid="tool-group"]')).toBeNull()
+          expect(screen.getByTestId('skill-tag')).toBeInTheDocument()
         }, LONG)
+        const tag = screen.getByTestId('skill-tag')
+        expect(tag).toHaveTextContent(copy.coding.skillTag)
+        const row = tag.closest<HTMLElement>('[data-testid="tool-call"]')!
+        expect(within(row).getByText(CODING_SKILL)).toBeInTheDocument()
+        // Never folded into a group's sentence with the calls around it.
+        expect(row.closest('[data-testid="tool-group"]')).toBeNull()
       }
     },
   )

@@ -2,13 +2,12 @@
 //! and the settings each harness needs to actually go there.
 //!
 //! The harness images are generic. They carry no model, no provider and no endpoint, because
-//! those are the session user's: the model comes from the key grant that covers the session's
-//! agent, else from the LLM config the router resolves for it, the user's own harness agent (the
-//! config attached to it, else the user's default, else the platform default), and the router
-//! and MCP gateway are reached with the sandbox's own
+//! those are the session user's: the model comes from the LLM config the router resolves for
+//! the session's agent, the user's own harness agent (the config attached to it, else the user's
+//! default, else the platform default), and the router and MCP gateway are reached with the sandbox's own
 //! credentials ([`super::identity::session_env`]). What this module adds is the harness-specific
-//! shape of those settings — a config object for OpenCode, a `config.toml` for Codex, env for
-//! Claude Code — rendered per turn so a changed setting reaches a running sandbox on its next
+//! shape of those settings — a config object in the env for OpenCode and for Codex, plain env
+//! for Claude Code — rendered per turn so a changed setting reaches a running sandbox on its next
 //! turn (a handshake-mode shim restarts the harness on a changed configuration).
 //!
 //! Each harness talks one provider dialect to the router: OpenCode and Codex the OpenAI one,
@@ -19,12 +18,12 @@
 
 use std::collections::HashMap;
 
-use nasiko_llm_router::{GatewayConfig, GrantOutlook, KeyGrants};
+use nasiko_llm_router::GatewayConfig;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use uuid::Uuid;
 
-use crate::coding::proxy::CodingAgentKind;
+use crate::coding::proxy::{CodexPosture, CodingAgentKind};
 
 /// The env key that carries the profile's files to the shim (a JSON array of [`ProfileFile`]).
 /// The server's configure body moves it into the `files` block; an env-mode shim reads it from
@@ -32,7 +31,7 @@ use crate::coding::proxy::CodingAgentKind;
 pub const FILES_ENV: &str = "HARNESS_FILES";
 
 /// The OpenCode provider id the rendered config registers the router under.
-const OPENCODE_PROVIDER: &str = "openai-chat";
+const OPENCODE_PROVIDER: &str = "nasiko";
 /// The Codex provider id the rendered config registers the router under.
 const CODEX_PROVIDER: &str = "nasiko";
 const ROUTER_DISPLAY_NAME: &str = "Nasiko LLM router";
@@ -45,8 +44,6 @@ pub enum ModelSource {
     Configured,
     /// The deployment's `DEFAULT_PROVIDER`/`DEFAULT_MODEL`.
     PlatformDefault,
-    /// The key grant that covers the session's agent, which runs instead of any config.
-    Granted,
 }
 
 /// The provider and model a session should ask the router for.
@@ -67,39 +64,20 @@ impl ModelChoice {
     }
 }
 
-/// The provider and model of the key grant that covers `agent_id` for `owner`, which the router
-/// runs instead of any config (`model_pick`, the model its owner picked for the chat, is the
-/// grant's hint for which of its models to run); else of the LLM config the router resolves for `agent_id` (the
-/// config attached to the agent, else its owner's default: `nasiko_llm_router`'s registry); else
-/// the platform default. For a session bound to the user's own harness agent that is the user's
+/// The provider and model of the LLM config the router resolves for `agent_id` (the config
+/// attached to the agent, else its owner's default: `nasiko_llm_router`'s registry), else the
+/// platform default. For a session bound to the user's own harness agent that is the user's
 /// choice.
 ///
 /// The model is the config's `model`, else its tier models in the router's own fallback order.
 /// A read failure logs and falls back to the platform default: the choice is a preference, and a
-/// turn that cannot read it should still run. A grant that refuses the agent, or cannot be read,
-/// falls through to the LLM config: the router is the one that refuses the turn.
+/// turn that cannot read it should still run.
 pub async fn model_choice_for_agent(
     db: &PgPool,
-    grants: &dyn KeyGrants,
     agent_id: Uuid,
-    owner: Uuid,
-    model_pick: Option<&str>,
     gateway: &GatewayConfig,
 ) -> ModelChoice {
     let platform = ModelChoice::platform_default(gateway);
-    match grants.outlook_for(agent_id, owner, model_pick).await {
-        Ok(GrantOutlook::Granted(grant)) => {
-            return ModelChoice {
-                provider: grant.provider,
-                model: grant.model,
-                source: ModelSource::Granted,
-            };
-        }
-        Ok(GrantOutlook::NotGranted | GrantOutlook::Refused(_)) => {}
-        Err(e) => {
-            tracing::warn!(%agent_id, error = %e, "harness profile: could not read the agent's key grant; using its LLM config");
-        }
-    }
     let row: Result<Option<DefaultConfigRow>, sqlx::Error> = sqlx::query_as(
         "SELECT c.provider, c.model, c.tier1_model, c.tier2_model, c.tier3_model \
          FROM agents a \
@@ -178,41 +156,6 @@ impl HarnessProfile {
     }
 }
 
-/// How hard a harness should reason, as the chat's owner picked it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Effort {
-    Low,
-    Medium,
-    High,
-}
-
-impl Effort {
-    /// `None` for anything but the three values a chat may store.
-    pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "low" => Some(Self::Low),
-            "medium" => Some(Self::Medium),
-            "high" => Some(Self::High),
-            _ => None,
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-        }
-    }
-}
-
-/// Whether `kind` has an effort setting the platform can write. OpenCode has none we can
-/// verify for the config shape rendered here (its documented effort settings live under the
-/// newer `providers` key), so it is left out rather than written by guess.
-pub fn takes_effort(kind: CodingAgentKind) -> bool {
-    matches!(kind, CodingAgentKind::Codex | CodingAgentKind::ClaudeCode)
-}
-
 /// What [`render`] needs.
 #[derive(Debug, Clone, Copy)]
 pub struct ProfileInputs<'a> {
@@ -222,8 +165,6 @@ pub struct ProfileInputs<'a> {
     /// The router's base URL as the sandbox reaches it (no `/v1`).
     pub llm_base_url: &'a str,
     pub hitl: bool,
-    /// The effort the chat's owner picked; written only for a harness that [`takes_effort`].
-    pub effort: Option<Effort>,
 }
 
 /// Renders the profile for one harness kind.
@@ -232,14 +173,13 @@ pub fn render(inputs: ProfileInputs<'_>) -> HarnessProfile {
         CodingAgentKind::OpenCode => opencode(inputs),
         CodingAgentKind::Codex => codex(inputs),
         CodingAgentKind::ClaudeCode => claude_code(inputs),
-        CodingAgentKind::Nasiko => nasiko(inputs),
     }
 }
 
 /// The provider dialect a harness speaks to the router, by the router's provider label.
-pub(crate) fn dialect(kind: CodingAgentKind) -> &'static str {
+fn dialect(kind: CodingAgentKind) -> &'static str {
     match kind {
-        CodingAgentKind::OpenCode | CodingAgentKind::Codex | CodingAgentKind::Nasiko => "openai",
+        CodingAgentKind::OpenCode | CodingAgentKind::Codex => "openai",
         CodingAgentKind::ClaudeCode => "anthropic",
     }
 }
@@ -282,7 +222,9 @@ fn router_v1(llm_base_url: &str) -> Option<String> {
 }
 
 /// OpenCode: one inline config (`OPENCODE_CONFIG_CONTENT`) that registers the router as an
-/// OpenAI-compatible provider, selects the model, and flips permissions to `ask` when HITL is on.
+/// OpenAI provider on the Responses API, selects the model, and flips permissions to `ask` when
+/// HITL is on. Responses, not Chat Completions: OpenAI refuses function tools on Chat Completions
+/// for a model that only reasons, and OpenCode always sends its tools.
 fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
     let mut config = serde_json::Map::new();
     config.insert("$schema".into(), "https://opencode.ai/config.json".into());
@@ -295,7 +237,7 @@ fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
             "provider".into(),
             serde_json::json!({
                 OPENCODE_PROVIDER: {
-                    "npm": "@ai-sdk/openai-compatible",
+                    "npm": "@ai-sdk/openai",
                     "name": ROUTER_DISPLAY_NAME,
                     "options": {
                         "baseURL": base_url,
@@ -322,52 +264,44 @@ fn opencode(inputs: ProfileInputs<'_>) -> HarnessProfile {
     }
 }
 
-/// Codex: `~/.codex/config.toml` naming the router as a Responses-API provider authenticated
-/// from `OPENAI_API_KEY`. The HITL approval flags travel on the command line and win over it.
+/// Codex: one config object (`CODEX_CONFIG`, which the adapter puts over Codex's config files) naming
+/// the router as a Responses-API provider authenticated from `OPENAI_API_KEY`, and, when the session
+/// asks before acting (`hitl`), Codex's web search off ([`CodexPosture`]). Codex's approvals are its
+/// mode, which the adapter switches per turn: Codex 0.172 refuses `approval_policy = "untrusted"` as
+/// a config setting anyway.
 ///
-/// `CODEX_HOME` is deliberately not set: Codex defaults it to `$HOME/.codex`, and HOME is
-/// per-session in a harness agent, so the default is right wherever HOME points. The shim
-/// expands a leading `~` in a file path against the session's HOME in both modes, whereas a `~`
-/// in an env value is expanded only in handshake mode and would reach an env-mode harness
-/// literally.
+/// Env, never `~/.codex/config.toml`: a user's Codex sessions in one harness agent share a home, so
+/// two sessions on different models would overwrite each other's file, and the file is the user's own.
 fn codex(inputs: ProfileInputs<'_>) -> HarnessProfile {
-    let mut content = String::new();
-    let base_url = router_v1(inputs.llm_base_url);
-    if base_url.is_some() {
-        content.push_str(&format!(
-            "model_provider = {}\n",
-            toml_string(CODEX_PROVIDER)
-        ));
+    let mut config = serde_json::Map::new();
+    if let Some(base_url) = router_v1(inputs.llm_base_url) {
+        config.insert("model_provider".into(), CODEX_PROVIDER.into());
+        config.insert(
+            "model_providers".into(),
+            serde_json::json!({
+                CODEX_PROVIDER: {
+                    "name": ROUTER_DISPLAY_NAME,
+                    "base_url": base_url,
+                    "env_key": "OPENAI_API_KEY",
+                    "wire_api": "responses",
+                }
+            }),
+        );
     }
     if let Some(model) = model_for(&inputs) {
-        content.push_str(&format!("model = {}\n", toml_string(&model)));
-    }
-    if let Some(effort) = inputs.effort {
-        content.push_str(&format!(
-            "model_reasoning_effort = {}\n",
-            toml_string(effort.as_str())
-        ));
-    }
-    if let Some(base_url) = base_url {
-        content.push_str(&format!(
-            "\n[model_providers.{CODEX_PROVIDER}]\nname = {}\nbase_url = {}\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n",
-            toml_string(ROUTER_DISPLAY_NAME),
-            toml_string(&base_url),
-        ));
+        config.insert("model".into(), model.into());
     }
     HarnessProfile {
-        env: HashMap::new(),
-        files: vec![ProfileFile {
-            path: "~/.codex/config.toml".to_owned(),
-            content,
-            mode: None,
-        }],
+        env: CodexPosture::for_session(inputs.hitl)
+            .config_env(config)
+            .into_iter()
+            .collect(),
+        files: Vec::new(),
     }
 }
 
 /// Claude Code: env only. It reads `ANTHROPIC_BASE_URL`/`ANTHROPIC_API_KEY` from the base env;
-/// this names the model and the effort (`CLAUDE_CODE_EFFORT_LEVEL`) and keeps it from calling
-/// anything but the router.
+/// this names the model and keeps it from calling anything but the router.
 fn claude_code(inputs: ProfileInputs<'_>) -> HarnessProfile {
     let mut env = HashMap::from([(
         "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC".to_owned(),
@@ -376,57 +310,10 @@ fn claude_code(inputs: ProfileInputs<'_>) -> HarnessProfile {
     if let Some(model) = model_for(&inputs) {
         env.insert("ANTHROPIC_MODEL".to_owned(), model);
     }
-    if let Some(effort) = inputs.effort {
-        env.insert(
-            "CLAUDE_CODE_EFFORT_LEVEL".to_owned(),
-            effort.as_str().to_owned(),
-        );
-    }
     HarnessProfile {
         env,
         files: Vec::new(),
     }
-}
-
-/// Nasiko's harness: env only. `OPENAI_API_KEY` (the session token) comes from the base env;
-/// this pins the router endpoint and model, and turns on read-only mode when HITL is on.
-fn nasiko(inputs: ProfileInputs<'_>) -> HarnessProfile {
-    let mut env = HashMap::new();
-    if let Some(base_url) = router_v1(inputs.llm_base_url) {
-        env.insert("OPENAI_BASE_URL".to_owned(), base_url);
-    }
-    if let Some(model) = model_for(&inputs) {
-        env.insert("NASIKO_HARNESS_MODEL".to_owned(), model);
-    }
-    env.insert(
-        "NASIKO_HARNESS_READ_ONLY".to_owned(),
-        if inputs.hitl { "1" } else { "0" }.to_owned(),
-    );
-    HarnessProfile {
-        env,
-        files: Vec::new(),
-    }
-}
-
-/// A TOML basic string: quoted, with the characters TOML requires escaped.
-fn toml_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' => {
-                out.push_str(&format!("\\u{:04X}", c as u32))
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 #[cfg(test)]
@@ -457,7 +344,6 @@ mod tests {
             platform,
             llm_base_url: "https://cp.example/api/llm/",
             hitl,
-            effort: None,
         }
     }
 
@@ -465,30 +351,8 @@ mod tests {
         serde_json::from_str(&profile.env["OPENCODE_CONFIG_CONTENT"]).unwrap()
     }
 
-    #[test]
-    fn nasiko_renders_router_model_and_read_only_env() {
-        let user = choice("openai", "gpt-4o", ModelSource::Configured);
-        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
-        assert!(profile.files.is_empty());
-        assert_eq!(
-            profile.env["OPENAI_BASE_URL"],
-            "https://cp.example/api/llm/v1"
-        );
-        assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o");
-        assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "0");
-        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), true));
-        assert_eq!(profile.env["NASIKO_HARNESS_READ_ONLY"], "1");
-    }
-
-    #[test]
-    fn nasiko_off_dialect_model_falls_back_to_platform_default() {
-        let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::Configured);
-        let profile = render(inputs(CodingAgentKind::Nasiko, &user, &platform(), false));
-        assert_eq!(profile.env["NASIKO_HARNESS_MODEL"], "gpt-4o-mini");
-        let plat = platform();
-        let mut i = inputs(CodingAgentKind::Nasiko, &user, &plat, false);
-        i.llm_base_url = "";
-        assert!(!render(i).env.contains_key("OPENAI_BASE_URL"));
+    fn codex_config(profile: &HarnessProfile) -> serde_json::Value {
+        serde_json::from_str(&profile.env[crate::coding::proxy::CODEX_CONFIG_ENV]).unwrap()
     }
 
     #[test]
@@ -497,11 +361,11 @@ mod tests {
         let profile = render(inputs(CodingAgentKind::OpenCode, &user, &platform(), false));
         assert!(profile.files.is_empty());
         let config = opencode_config(&profile);
-        assert_eq!(config["model"], "openai-chat/gpt-4o");
-        assert_eq!(config["small_model"], "openai-chat/gpt-4o");
+        assert_eq!(config["model"], "nasiko/gpt-4o");
+        assert_eq!(config["small_model"], "nasiko/gpt-4o");
         assert_eq!(config["autoupdate"], false);
-        let provider = &config["provider"]["openai-chat"];
-        assert_eq!(provider["npm"], "@ai-sdk/openai-compatible");
+        let provider = &config["provider"]["nasiko"];
+        assert_eq!(provider["npm"], "@ai-sdk/openai");
         assert_eq!(
             provider["options"]["baseURL"],
             "https://cp.example/api/llm/v1"
@@ -520,7 +384,7 @@ mod tests {
         assert_eq!(config["permission"]["bash"], "ask");
         assert_eq!(config["permission"]["webfetch"], "ask");
         assert_eq!(config["permission"]["websearch"], "ask");
-        assert_eq!(config["model"], "openai-chat/gpt-4o");
+        assert_eq!(config["model"], "nasiko/gpt-4o");
         // The agent `auto_edit` maps to: edits allowed, any outside directory asked about.
         let auto_edit = &config["agent"]["auto-edit"];
         assert_eq!(auto_edit["mode"], "primary");
@@ -540,10 +404,7 @@ mod tests {
     fn a_model_off_the_harness_dialect_falls_back_to_the_platform_default() {
         let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::Configured);
         let profile = render(inputs(CodingAgentKind::OpenCode, &user, &platform(), false));
-        assert_eq!(
-            opencode_config(&profile)["model"],
-            "openai-chat/gpt-4o-mini"
-        );
+        assert_eq!(opencode_config(&profile)["model"], "nasiko/gpt-4o-mini");
 
         // And when the platform default is off it too, nothing is rendered.
         let gemini = choice("gemini", "gemini-2.5-pro", ModelSource::PlatformDefault);
@@ -555,82 +416,42 @@ mod tests {
     }
 
     #[test]
-    fn codex_writes_a_config_toml_under_its_home() {
+    fn codex_is_one_config_object_in_the_env_and_no_file() {
         let user = choice("openai", "gpt-5.4", ModelSource::Configured);
         let profile = render(inputs(CodingAgentKind::Codex, &user, &platform(), true));
-        assert!(!profile.env.contains_key("CODEX_HOME"));
-        assert_eq!(profile.files.len(), 1);
-        let file = &profile.files[0];
-        assert_eq!(file.path, "~/.codex/config.toml");
-        assert_eq!(file.mode, None);
+        assert!(profile.files.is_empty());
+        assert_eq!(profile.env.len(), 1, "{:?}", profile.env);
         assert_eq!(
-            file.content,
-            "model_provider = \"nasiko\"\nmodel = \"gpt-5.4\"\n\n[model_providers.nasiko]\nname = \"Nasiko LLM router\"\nbase_url = \"https://cp.example/api/llm/v1\"\nenv_key = \"OPENAI_API_KEY\"\nwire_api = \"responses\"\n"
+            codex_config(&profile),
+            serde_json::json!({
+                "model_provider": "nasiko",
+                "model": "gpt-5.4",
+                "web_search": "disabled",
+                "model_providers": {
+                    "nasiko": {
+                        "name": "Nasiko LLM router",
+                        "base_url": "https://cp.example/api/llm/v1",
+                        "env_key": "OPENAI_API_KEY",
+                        "wire_api": "responses",
+                    }
+                },
+            })
         );
     }
 
     #[test]
-    fn codex_writes_the_picked_effort() {
+    fn codex_searches_the_web_only_in_a_session_that_need_not_ask() {
         let user = choice("openai", "gpt-5.4", ModelSource::Configured);
-        let plat = platform();
-        let mut i = inputs(CodingAgentKind::Codex, &user, &plat, false);
-        i.effort = Some(Effort::High);
-        let content = render(i).files[0].content.clone();
-        assert!(content.contains("model_reasoning_effort = \"high\"\n"));
-        // A top-level key must precede the first table, or TOML reads it as the table's own.
-        let effort_at = content.find("model_reasoning_effort").unwrap();
-        assert!(effort_at < content.find("[model_providers").unwrap());
-
-        i.effort = None;
-        assert!(
-            !render(i).files[0]
-                .content
-                .contains("model_reasoning_effort")
-        );
-    }
-
-    #[test]
-    fn claude_code_writes_the_picked_effort() {
-        let user = choice("anthropic", "claude-sonnet-4-6", ModelSource::Configured);
-        let plat = platform();
-        let mut i = inputs(CodingAgentKind::ClaudeCode, &user, &plat, false);
-        i.effort = Some(Effort::Low);
-        assert_eq!(render(i).env["CLAUDE_CODE_EFFORT_LEVEL"], "low");
-
-        i.effort = None;
-        assert!(!render(i).env.contains_key("CLAUDE_CODE_EFFORT_LEVEL"));
-    }
-
-    #[test]
-    fn a_harness_without_an_effort_setting_writes_none() {
-        assert!(!takes_effort(CodingAgentKind::OpenCode));
-        let user = choice("openai", "gpt-4o", ModelSource::Configured);
-        let plat = platform();
-        let mut i = inputs(CodingAgentKind::OpenCode, &user, &plat, false);
-        i.effort = Some(Effort::High);
-        assert!(!render(i).env["OPENCODE_CONFIG_CONTENT"].contains("ffort"));
-    }
-
-    #[test]
-    fn efforts_parse_only_the_three_stored_values() {
-        for e in [Effort::Low, Effort::Medium, Effort::High] {
-            assert_eq!(Effort::parse(e.as_str()), Some(e));
-        }
-        assert_eq!(Effort::parse("max"), None);
-    }
-
-    #[test]
-    fn a_pick_off_the_harness_dialect_keeps_the_fallback() {
-        // The user's pick is an Anthropic model, the harness speaks the OpenAI dialect: the
-        // platform default is rendered, and the effort still applies.
-        let picked = choice("anthropic", "claude-sonnet-4-6", ModelSource::Granted);
-        let plat = platform();
-        let mut i = inputs(CodingAgentKind::Codex, &picked, &plat, false);
-        i.effort = Some(Effort::Medium);
-        let content = render(i).files[0].content.clone();
-        assert!(content.contains("model = \"gpt-4o-mini\"\n"));
-        assert!(!content.contains("claude-sonnet-4-6"));
-        assert!(content.contains("model_reasoning_effort = \"medium\"\n"));
+        let config = |asks| {
+            codex_config(&render(inputs(
+                CodingAgentKind::Codex,
+                &user,
+                &platform(),
+                asks,
+            )))
+        };
+        assert_eq!(config(true)["web_search"], "disabled");
+        assert!(config(false).get("web_search").is_none());
     }
 
     #[test]
@@ -645,8 +466,10 @@ mod tests {
         assert_eq!(config["permission"]["bash"], "ask");
 
         inputs.kind = CodingAgentKind::Codex;
-        let profile = render(inputs);
-        assert_eq!(profile.files[0].content, "model = \"gpt-4o\"\n");
+        assert_eq!(
+            codex_config(&render(inputs)),
+            serde_json::json!({ "model": "gpt-4o", "web_search": "disabled" })
+        );
     }
 
     #[test]
@@ -674,12 +497,18 @@ mod tests {
 
     #[test]
     fn apply_to_carries_the_files_as_json_env() {
-        let user = choice("openai", "gpt-5.4", ModelSource::Configured);
-        let profile = render(inputs(CodingAgentKind::Codex, &user, &platform(), false));
+        let profile = HarnessProfile {
+            env: HashMap::from([("SETTING".to_owned(), "on".to_owned())]),
+            files: vec![ProfileFile {
+                path: "~/.harness/settings".to_owned(),
+                content: "x".to_owned(),
+                mode: None,
+            }],
+        };
         let mut env = HashMap::from([("A".to_owned(), "b".to_owned())]);
         profile.clone().apply_to(&mut env);
         assert_eq!(env["A"], "b");
-        assert!(!env.contains_key("CODEX_HOME"));
+        assert_eq!(env["SETTING"], "on");
         let files: Vec<ProfileFile> = serde_json::from_str(&env[FILES_ENV]).unwrap();
         assert_eq!(files, profile.files);
         assert!(!env[FILES_ENV].contains("\"mode\""));
@@ -714,12 +543,5 @@ mod tests {
             ("anthropic", ModelSource::Configured)
         );
         assert_eq!(pick(row(Some("  "), None, None, None)), platform());
-    }
-
-    #[test]
-    fn toml_strings_are_escaped() {
-        assert_eq!(toml_string("plain"), "\"plain\"");
-        assert_eq!(toml_string("a\"b\\c\n"), "\"a\\\"b\\\\c\\n\"");
-        assert_eq!(toml_string("\u{1}"), "\"\\u0001\"");
     }
 }

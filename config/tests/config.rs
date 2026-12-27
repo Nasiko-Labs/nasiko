@@ -949,7 +949,7 @@ fn idle_ttl_below_grace_fails_startup_but_zero_or_larger_passes() {
 
     unsafe { std::env::set_var("CODING_AGENT_IDLE_TTL_SECS", "60") };
     let err = Config::from_env().unwrap_err().to_string();
-    assert!(err.contains("CODING_AGENT_IDLE_TTL_SECS") && err.contains("inside the idle TTL"));
+    assert!(err.contains("CODING_AGENT_IDLE_TTL_SECS") && err.contains("SESSION_IDLE_GRACE_SECS"));
 
     for ok in ["0", "120", "900"] {
         unsafe { std::env::set_var("CODING_AGENT_IDLE_TTL_SECS", ok) };

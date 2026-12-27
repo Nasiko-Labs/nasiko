@@ -26,6 +26,7 @@ async fn start_in(mode: Mode, mount: std::path::PathBuf) -> Shim {
         workspace: None,
         workspace_mount: mount,
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
         mode,
     };
@@ -134,6 +135,7 @@ async fn notifications_dropped_while_nobody_reads_are_counted() {
         workspace: None,
         workspace_mount: "/workspace".into(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
         mode: Mode::Env,
     };
@@ -191,7 +193,8 @@ async fn stats_report_processes_and_cpu() {
 
     let (code, first) = http(addr, "GET", "/control/stats", Some("t1"), "").await;
     assert_eq!(code, 200);
-    assert_eq!(first["cpu_millicores"], 0);
+    // One sample is no rate, which is `null` and never 0.
+    assert!(first["cpu_millicores"].is_null());
     assert_eq!(first["evicting"], false);
     assert!(first["sampled_at"].is_string());
     let (_, second) = http(addr, "GET", "/control/stats", Some("t1"), "").await;
@@ -398,6 +401,7 @@ async fn env_mode_exits_when_its_child_does() {
         workspace: None,
         workspace_mount: "/workspace".into(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
         mode: Mode::Env,
     };
@@ -560,6 +564,7 @@ async fn env_mode_writes_its_files_before_the_child_starts() {
         workspace: None,
         workspace_mount: "/workspace".into(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![harness_shim::files::FileSpec {
             path: target.display().to_string(),
             content: "{\"ok\":true}\n".into(),

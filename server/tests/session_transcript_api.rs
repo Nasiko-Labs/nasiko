@@ -37,6 +37,7 @@ async fn start_shim(token: String, mount: PathBuf) -> SocketAddr {
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: mount,
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
     };
     let (tx, rx) = oneshot::channel();
@@ -115,6 +116,9 @@ impl Session {
         let mount = std::env::temp_dir().join(format!("session-transcript-{}", Uuid::new_v4()));
         std::fs::create_dir_all(mount.join("home")).unwrap();
         let mount = mount.canonicalize().unwrap();
+        // As the images set it; the shim runs in this process and reads its own `HOME`.
+        // SAFETY: the tests of this file run one at a time.
+        unsafe { std::env::set_var("HOME", mount.join("home")) };
         let key = SandboxKey::Session {
             session_id: id.parse().unwrap(),
         };

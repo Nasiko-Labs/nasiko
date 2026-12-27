@@ -125,6 +125,7 @@ fn ids(catalog: Option<&Arc<Catalog>>) -> StreamIds {
         context_id: "c1".into(),
         agent: "claude-code".into(),
         files: None,
+        roots: Default::default(),
         approvals: None,
         mcp: catalog.cloned().map(|c| c as Arc<dyn McpCatalog>),
     }

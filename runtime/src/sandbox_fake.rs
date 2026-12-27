@@ -3,7 +3,7 @@
 //! A double, not a simulator: state is a map, `acquire` returns at once, and nothing listens
 //! on the URLs it reports.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -29,7 +29,7 @@ struct Inner {
     entries: HashMap<SandboxKey, Entry>,
     acquire_counts: HashMap<SandboxKey, usize>,
     creations: HashMap<SandboxKey, usize>,
-    fail_next_acquire: Option<RuntimeError>,
+    fail_next_acquires: VecDeque<RuntimeError>,
     fail_next_suspend: Option<RuntimeError>,
     transport_urls: HashMap<SandboxKey, String>,
     last_acquire_specs: HashMap<SandboxKey, SandboxSpec>,
@@ -141,9 +141,10 @@ impl FakeSandboxProvider {
         self.lock().acquire_delay = Some(delay);
     }
 
-    /// Test hook: makes the next `acquire` fail with `error`, once.
+    /// Test hook: makes the next `acquire` fail with `error`, once; called again before that, the
+    /// one after it too.
     pub fn fail_next_acquire(&self, error: RuntimeError) {
-        self.lock().fail_next_acquire = Some(error);
+        self.lock().fail_next_acquires.push_back(error);
     }
 
     /// Test hook: the spec the most recent `acquire` for this key was called with, whether or not
@@ -199,7 +200,7 @@ impl SandboxProvider for FakeSandboxProvider {
         inner
             .last_acquire_specs
             .insert(spec.key.clone(), spec.clone());
-        if let Some(error) = inner.fail_next_acquire.take() {
+        if let Some(error) = inner.fail_next_acquires.pop_front() {
             return Err(error);
         }
         let takes_new_env = inner.resume_takes_new_env;

@@ -2,7 +2,8 @@
 //!
 //! The path is confined as `/control/file` confines it ([`confine_any`]): empty or relative is the
 //! workspace's, an absolute one may also lie under the session's scratch folder, `..` is refused,
-//! and a symlink that leads out of its root is refused. Nothing is hidden here: what a user may
+//! and a symlink that leads out of its root is refused. `home/...` is the harness's `HOME`, wherever
+//! that is ([`read_scope`](crate::handshake::Handshake::read_scope)). Nothing is hidden here: what a user may
 //! browse is the server's call.
 
 use std::ffi::{OsStr, OsString};
@@ -109,8 +110,11 @@ async fn list(
     if !authorized(&relay, &headers) {
         return StatusCode::UNAUTHORIZED.into_response();
     }
-    let roots = relay.handshake().roots();
-    match tokio::task::spawn_blocking(move || list_dir(&roots, &req.path)).await {
+    let listed = tokio::task::spawn_blocking(move || {
+        let (roots, path) = relay.handshake().read_scope(&req.path);
+        list_dir(&roots, path)
+    });
+    match listed.await {
         Ok(Ok(listing)) => Json(listing).into_response(),
         Ok(Err(e)) => e.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),

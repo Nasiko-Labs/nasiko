@@ -7,11 +7,20 @@
 //!
 //! The start holds the session's turn lease, its `active_turn_id` marked as a start
 //! ([`is_starting`]), and takes the steps a turn takes before it attaches
-//! (`turn::mark_starting`, `turn::provision_sandbox`): `starting`, the sandbox token, the env,
-//! `acquire`. A message that arrives meanwhile waits for the lease rather than being refused as
+//! (`turn::mark_starting`, `turn::provision_sandbox`, `turn::configure_started`): `starting`, the
+//! sandbox token, the env, `acquire`, and the shim's configuration where it takes one over HTTP.
+//! The shim then clones the session's repository and starts the harness before any message. The
+//! start waits for that only briefly (`handshake::START_WAIT`), so a long clone does not hold the
+//! lease against a suspend, a delete or another session's need for room: the shim goes on by
+//! itself, and a first message waits it out.
+//!
+//! A message that arrives while the start runs waits for the lease rather than being refused as
 //! busy (`turn::acquire_lease`). A start that succeeds leaves the row `running`. One that fails
 //! before the sandbox is up leaves it `parked`, and the first message starts the sandbox itself;
 //! one that fails after leaves it `running`, as a turn does, and the first message attaches.
+//! Either way the row keeps why (`last_start_error`), which the session read returns. A
+//! shim that could not be configured fails no start: it is logged, and the first message
+//! configures it.
 //!
 //! A started sandbox nobody uses is suspended by the idle reaper like any other: its idle time
 //! counts from the session's creation, since no turn ran (`SessionStore::release_start`).
@@ -21,7 +30,8 @@ use uuid::Uuid;
 use super::background::SandboxRestarts;
 use super::model::{SessionRow, SessionRuntimeState, SessionStore};
 use super::turn::{
-    SandboxStart, StartFailure, StartHeartbeat, mark_starting, provision_sandbox, warn_missed_write,
+    SandboxStart, StartFailure, StartHeartbeat, configure_started, mark_starting, not_started_code,
+    provision_sandbox, warn_missed_write,
 };
 use crate::coding::lifecycle::{self, TurnLease};
 use crate::coding::proxy::{AgentTarget, load_agent_target};
@@ -160,11 +170,24 @@ pub async fn begin(state: &AppState, session_id: &str, agent_id: Uuid) -> bool {
             outlet: None,
             restarts: START_RESTARTS,
         };
-        let outcome = provision_sandbox(&start).await.map(drop);
+        let outcome = bring_up(&start).await;
         drop(beat);
         finish(&state, &lease, outcome).await;
     });
     true
+}
+
+/// Set the sandbox up and configure its shim, whose clone may outlast this. A shim that could not be configured leaves the start
+/// as good as done, since the sandbox is up: the session's first message configures it.
+async fn bring_up(start: &SandboxStart<'_>) -> Result<(), StartFailure> {
+    let provisioned = provision_sandbox(start).await?;
+    if let Err(e) = configure_started(start, provisioned).await {
+        tracing::warn!(
+            session_id = %start.session.session_id, error = %e,
+            "could not configure the started sandbox's shim; the session's first message does"
+        );
+    }
+    Ok(())
 }
 
 /// Leave the row `running` after a start, or as the failure says, then give up the lease (state
@@ -175,8 +198,12 @@ async fn finish(state: &AppState, lease: &TurnLease, outcome: Result<(), StartFa
         Ok(()) => SessionRuntimeState::Running,
         Err(failure) => failure.leave,
     };
+    let error_code = outcome
+        .as_ref()
+        .err()
+        .map(|failure| not_started_code(&failure.error));
     let left = SessionStore::new(state.db.clone())
-        .set_runtime_state_fenced(lease, leave)
+        .finish_start_fenced(lease, leave, error_code)
         .await;
     warn_missed_write("start", session_id, left);
     release(state, lease).await;
@@ -229,6 +256,7 @@ pub(crate) mod tests {
             sandbox_posture: None,
             available_commands: None,
             last_turn_state: None,
+            last_start_error: None,
             created_at: chrono::Utc::now(),
         }
     }

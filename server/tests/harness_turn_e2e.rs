@@ -77,6 +77,7 @@ async fn start_shim_on(
         mode: harness_shim::handshake::Mode::Env,
         workspace_mount: mount,
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
     };
     let (tx, rx) = oneshot::channel();
@@ -1045,6 +1046,7 @@ async fn start_handshake_shim() -> SocketAddr {
         mode: harness_shim::handshake::Mode::Handshake,
         workspace_mount: "/workspace".into(),
         reserved_ports: vec![],
+        own_ports_only: false,
         files: vec![],
     };
     let (tx, rx) = oneshot::channel();
@@ -1176,7 +1178,43 @@ async fn a_handshake_mode_shim_is_configured_once_and_restarted_only_when_its_en
     assert!(text.contains("hello from shim"), "{text}");
     settled_session(&server.db, &sid).await;
     assert_eq!(child_generation(shim, &key).await, first + 1);
+    // The row said `running` all along; the client is still told before the restart is waited for.
+    assert!(text.contains(r#""event":"starting""#), "{text}");
     server.cleanup().await;
+}
+
+/// Opening a session configures its handshake shim, so its repository is cloned and its harness
+/// runs before any message; the first turn finds that same configuration and restarts nothing.
+#[tokio::test]
+#[serial]
+async fn opening_a_session_configures_its_handshake_shim_before_any_turn() {
+    let _stub = StubHarness::install(FAKE_ACP);
+    let w = world().await;
+    let shim = start_handshake_shim().await;
+    // Held back so the shim can be wired to the session, whose id the open answers with.
+    w.server
+        .sandbox
+        .delay_next_acquire(Duration::from_millis(500));
+    let (key, sid) = open_session(&w.server, (w.alice, "alice")).await;
+    w.server
+        .sandbox
+        .set_transport_url(&key, format!("ws://{shim}/acp"));
+    settled_session(&w.server.db, &sid).await;
+    assert_eq!(runtime_state_of(&w.server, &sid).await, "running");
+    assert_eq!(
+        child_generation(shim, &key).await,
+        1,
+        "the harness runs before any turn"
+    );
+
+    let text = completed_text(say(&w, &sid, "say hello").await).await;
+    assert!(text.contains("hello from shim"), "{text}");
+    assert_eq!(
+        child_generation(shim, &key).await,
+        1,
+        "the first turn wants the configuration the open sent"
+    );
+    w.server.cleanup().await;
 }
 
 async fn revoked_count(server: &common::TestServer, jti: &str) -> i64 {
@@ -3444,15 +3482,14 @@ async fn the_ask_posture_each_harness_runs_under_makes_it_ask() {
             }
             // Codex asks by its mode, switched to every turn (the image patches its modes to run
             // with Codex's own sandbox off); what it is started with is its web search, off
-            // whenever the session asks (`coding::proxy::CodexPosture`), in the `config.toml`
-            // the profile writes.
+            // whenever the session asks (`coding::proxy::CodexPosture`), in the config
+            // object the profile sets.
             "codex" => {
                 assert_eq!(spec.env["HARNESS_CMD"], "codex-acp");
-                let files: Value =
-                    serde_json::from_str(&spec.env[nasiko_server::sessions::profile::FILES_ENV])
+                let config: Value =
+                    serde_json::from_str(&spec.env[nasiko_server::coding::proxy::CODEX_CONFIG_ENV])
                         .unwrap();
-                let config = files[0]["content"].as_str().unwrap();
-                assert!(config.contains("web_search = \"disabled\""), "{config}");
+                assert_eq!(config["web_search"], "disabled", "{config}");
             }
             // Claude Code asks through its own default mode, switched to every turn, and the
             // image's managed settings (every command asked about).
@@ -4564,6 +4601,76 @@ async fn a_full_harness_agent_suspends_the_least_recently_used_idle_session_to_m
     world.server.cleanup().await;
 }
 
+/// One suspend may not be enough (the limit was lowered while several sessions ran): the start
+/// suspends another idle session for each refusal, until it is let in.
+#[tokio::test]
+#[serial]
+async fn a_start_makes_room_as_often_as_it_is_refused() {
+    let world = world().await;
+    let server = &world.server;
+    let idle = [
+        alices_running_session(&world).await,
+        alices_running_session(&world).await,
+    ];
+    let (_, new) = session_with_shim(server).await;
+    for _ in &idle {
+        server
+            .sandbox
+            .fail_next_acquire(nasiko_runtime::RuntimeError::SandboxHostFull(
+                "harness agent full".into(),
+            ));
+    }
+    let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &new).await;
+    let body = resp.text().await.unwrap();
+    assert!(body.contains("TASK_STATE_COMPLETED"), "{body}");
+    for session in &idle {
+        assert_eq!(runtime_state_of(server, session).await, "parked");
+    }
+    assert_eq!(runtime_state_of(server, &new).await, "running");
+    world.server.cleanup().await;
+}
+
+/// The order sessions are suspended in to make room counts the use of a session's files and app
+/// previews, not only its turns: the one used last goes last, and one used in the last five
+/// minutes is not suspended at all.
+#[tokio::test]
+#[serial]
+async fn sessions_make_room_in_the_order_they_were_last_used() {
+    let world = world().await;
+    let server = &world.server;
+    let browsed = alices_running_session(&world).await;
+    let untouched = alices_running_session(&world).await;
+    let store = nasiko_server::sessions::SessionStore::new(server.db.clone());
+    let order = || async {
+        store
+            .list_suspendable_in_agent(world.alice_agent, "another-session", 5 * 60)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.session_id)
+            .collect::<Vec<_>>()
+    };
+    let backdate = |sid: String, column: &'static str, minutes: i32| async move {
+        sqlx::query(&format!(
+            "UPDATE chat_sessions SET {column} = now() - make_interval(mins => $2) \
+             WHERE session_id = $1"
+        ))
+        .bind(sid)
+        .bind(minutes)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    };
+    backdate(browsed.clone(), "last_turn_at", 60).await;
+    backdate(untouched.clone(), "last_turn_at", 30).await;
+    assert_eq!(order().await, [browsed.clone(), untouched.clone()]);
+    backdate(browsed.clone(), "last_activity_at", 10).await;
+    assert_eq!(order().await, [untouched.clone(), browsed.clone()]);
+    backdate(browsed, "last_activity_at", 1).await;
+    assert_eq!(order().await, [untouched]);
+    world.server.cleanup().await;
+}
+
 /// A turn refused for room on its user's harness agent. Its session had no sandbox, so the turn
 /// was waiting for one and its stream was open: the refusal ends it, under its own code.
 async fn assert_refused_for_room(resp: reqwest::Response) {
@@ -4587,6 +4694,58 @@ async fn a_full_harness_agent_with_nothing_to_suspend_refuses_the_turn_with_its_
         ));
     let resp = turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &sid).await;
     assert_refused_for_room(resp).await;
+    world.server.cleanup().await;
+}
+
+/// A session whose turn has just ended still reads busy, its CPU rate covering that turn: making
+/// room reads it again a window later rather than refusing, and suspends it once it is quiet.
+#[tokio::test]
+#[serial]
+async fn making_room_reads_a_busy_sessions_cpu_again_before_refusing() {
+    let world = world().await;
+    let server = &world.server;
+    let ended = alices_running_session(&world).await;
+    let handle = nasiko_server::sessions::SessionStore::new(server.db.clone())
+        .get(&ended)
+        .await
+        .unwrap()
+        .unwrap()
+        .handle(server.sandbox.kind())
+        .unwrap();
+    let cpu = |cpu_millicores| {
+        server.sandbox.set_stats(
+            &handle,
+            nasiko_runtime::SandboxStats {
+                cpu_millicores,
+                sampled_at: chrono::Utc::now(),
+                ..Default::default()
+            },
+        )
+    };
+    cpu(500);
+
+    let (_, new) = session_with_shim(server).await;
+    server
+        .sandbox
+        .fail_next_acquire(nasiko_runtime::RuntimeError::SandboxHostFull(
+            "harness agent full".into(),
+        ));
+    let turn = async {
+        turn_over_proxy(server, world.alice_agent, (world.alice, "alice"), &new)
+            .await
+            .text()
+            .await
+            .unwrap()
+    };
+    let goes_quiet = async {
+        // After the first look, before the second.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(runtime_state_of(server, &ended).await, "running");
+        cpu(0);
+    };
+    let (body, ()) = tokio::join!(turn, goes_quiet);
+    assert!(body.contains("TASK_STATE_COMPLETED"), "{body}");
+    assert_eq!(runtime_state_of(server, &ended).await, "parked");
     world.server.cleanup().await;
 }
 
@@ -4632,6 +4791,32 @@ async fn making_room_passes_over_a_working_session_and_a_stopped_sandbox() {
     assert_refused_for_room(resp).await;
     assert_eq!(runtime_state_of(server, &working).await, "running");
     assert_eq!(runtime_state_of(server, &stopped).await, "running");
+    world.server.cleanup().await;
+}
+
+/// A background phase a replica gave up leaves its session named for it with no holder, until
+/// another replica takes it up: making room must not suspend the session in that gap.
+#[tokio::test]
+#[serial]
+async fn a_session_named_for_a_released_background_phase_is_not_suspendable() {
+    let world = world().await;
+    let server = &world.server;
+    let sid = alices_running_session(&world).await;
+    let store = nasiko_server::sessions::SessionStore::new(server.db.clone());
+    let suspendable = || async {
+        store
+            .list_suspendable_in_agent(world.alice_agent, "another-session", 5 * 60)
+            .await
+            .unwrap()
+            .len()
+    };
+    assert_eq!(suspendable().await, 1);
+    sqlx::query("UPDATE chat_sessions SET active_turn_id = 'bg:p-1' WHERE session_id = $1")
+        .bind(&sid)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    assert_eq!(suspendable().await, 0);
     world.server.cleanup().await;
 }
 

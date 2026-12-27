@@ -21,8 +21,7 @@ export const copy = {
     newFile: 'New file',
     loading: 'Loading files',
     asleep: 'This session is asleep',
-    asleepBody:
-      'Its sandbox was suspended while idle. Wake it to browse and edit its files; it goes back to sleep when idle again.',
+    asleepBody: 'Wake it to browse and edit its files; it goes back to sleep when idle.',
     wake: 'Wake session',
     waking: 'Waking…',
     starting: "Starting the session's sandbox…",

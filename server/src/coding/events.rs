@@ -33,6 +33,7 @@ use super::args::{
 use super::commands::SessionCommand;
 use super::files::{GIT_DIFF_PATH_LIMIT, GitDiff};
 use super::mcp_facts::{McpCall, ToolFacts, ToolLookup};
+use super::modes::scope::WorkspaceRoots;
 use super::subagents::{Asker, KnownSubagent, SubagentEvent, SubagentLog, tool_key};
 
 /// The contract's version. A client that sees a newer major version knows it may miss fields.
@@ -611,6 +612,8 @@ pub struct EventStream {
     session_id: String,
     turn_id: String,
     agent: String,
+    /// The session's own directories, which a call's risk is judged against.
+    roots: WorkspaceRoots,
     seq: u64,
     tools: HashMap<String, ToolRecord>,
     /// Reply text since the last tool call: the closing answer, if the turn ends now.
@@ -663,6 +666,7 @@ impl EventStream {
             session_id,
             turn_id,
             agent,
+            roots: WorkspaceRoots::default(),
             seq: 0,
             tools: HashMap::new(),
             tail: String::new(),
@@ -675,6 +679,12 @@ impl EventStream {
             subagents: SubagentLog::default(),
             tasks: super::tasks::TaskLog::default(),
         }
+    }
+
+    /// Judge each call's risk against `roots`, the session's own directories.
+    pub fn judged_within(mut self, roots: WorkspaceRoots) -> Self {
+        self.roots = roots;
+        self
     }
 
     /// What Nasiko learned of a terminal it runs for the agent: its command, output or exit, and
@@ -1137,6 +1147,7 @@ impl EventStream {
         let scope = RenderScope {
             agent: &self.agent,
             session_id: &self.session_id,
+            roots: &self.roots,
             tool_id,
             finished: record.status == Some(ToolStatus::Completed),
         };
@@ -1178,7 +1189,7 @@ impl EventStream {
                 *file = args::upgrade(file, read);
             }
         }
-        let risk = args::risk(&args::Asked::diff(&view.files), None);
+        let risk = args::risk(&args::Asked::diff(&view.files), None, &self.roots);
         let view = ArgsView::Diff(view);
         if record.sent_args.as_ref() == Some(&view) {
             return None;
@@ -1469,6 +1480,7 @@ impl EventStream {
             let scope = RenderScope {
                 agent: &agent,
                 session_id: &session_id,
+                roots: &self.roots,
                 tool_id: &tool_id,
                 finished: fields.status == Some(ToolStatus::Completed)
                     || record.status == Some(ToolStatus::Completed),
@@ -1586,6 +1598,8 @@ impl EventStream {
 struct RenderScope<'a> {
     agent: &'a str,
     session_id: &'a str,
+    /// The session's own directories, which the call's risk is judged against.
+    roots: &'a WorkspaceRoots,
     tool_id: &'a str,
     /// Whether the call has finished: only then is its change in the workspace to fetch whole.
     finished: bool,
@@ -1636,7 +1650,7 @@ fn render_call(
         None => record.mcp.as_ref().map(|_| args::Asked::Nothing),
     };
     if let Some(asked) = asked {
-        send_risk(record, &asked, view_changed, tool);
+        send_risk(record, &asked, scope.roots, view_changed, tool);
     }
     send_mcp_info(record, tool);
     tool.tool_kind = changed(&mut record.kind, Some(kind));
@@ -1685,13 +1699,14 @@ fn send_view(
 fn send_risk(
     record: &mut ToolRecord,
     asked: &args::Asked,
+    roots: &WorkspaceRoots,
     view_changed: bool,
     tool: &mut ToolEvent,
 ) {
     let risk = match &record.mcp {
-        Some(mcp) if mcp.is_unresolved() => args::risk(&args::Asked::McpToolUnknown, None),
-        Some(mcp) => args::risk(asked, mcp.found().map(|found| &found.facts)),
-        None => args::risk(asked, None),
+        Some(mcp) if mcp.is_unresolved() => args::risk(&args::Asked::McpToolUnknown, None, roots),
+        Some(mcp) => args::risk(asked, mcp.found().map(|found| &found.facts), roots),
+        None => args::risk(asked, None, roots),
     };
     if view_changed || record.sent_risk.as_ref() != Some(&risk) {
         tool.risk = Some(risk.clone());
