@@ -384,3 +384,23 @@ describe('MCP catalog (plans/feat-mcp.md §2)', () => {
     )
   })
 })
+
+// Track C: All servers lists every custom server with its owner, for a workspace manager only.
+describe('All servers', () => {
+  it('a workspace admin sees every custom server with its owner, a superuser’s too', async () => {
+    configureMocks({ superuser: false, orgAdmin: true })
+    renderApp('/mcp?view=managed')
+    const table = await screen.findByRole('table', { name: copy.managedLabel }, { timeout: 8000 })
+    const wiki = within(table).getByRole('link', { name: 'Wiki reader' })
+    expect(within(wiki.closest('tr')!).getByText('Maya Okafor')).toBeInTheDocument()
+    expect(within(table).getByRole('link', { name: 'Finance ledger' })).toBeInTheDocument()
+  })
+
+  it('a member gets no All servers view, even from a link', async () => {
+    configureMocks({ superuser: false })
+    renderApp('/mcp?view=managed')
+    await screen.findByRole('combobox', { name: copy.viewLabel }, { timeout: 8000 })
+    expect(screen.queryByRole('table', { name: copy.managedLabel })).toBeNull()
+    expect(screen.getByRole('combobox', { name: copy.viewLabel })).toHaveTextContent(copy.allViews)
+  })
+})

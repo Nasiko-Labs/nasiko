@@ -68,6 +68,13 @@ pub enum GatewayError {
          runs on your own default LLM config, and you have not set one."
     )]
     NoSharedUserConfig,
+    /// The provider refused the key it was sent, and no fallback answered; the message says
+    /// whose key it was and where to fix it (`providers::rejected_key_error`). A 400 like a
+    /// missing or unreadable secret, because the key needs fixing, not the caller: a 5xx makes
+    /// every harness SDK retry for minutes before the person sees why (Claude Code: ten tries,
+    /// about three minutes), and a 401 would send SDKs into a credential-refresh loop.
+    #[error("Upstream LLM error: {0}")]
+    KeyRejected(String),
 
     /// A call on a granted key sent something that key may not carry (`granted::check_fields`).
     /// The text names it. `code` rides in the body.
@@ -144,6 +151,7 @@ impl GatewayError {
             | GatewayError::SecretUnreadable(_)
             | GatewayError::NoApiKey { .. }
             | GatewayError::NoSharedUserConfig
+            | GatewayError::KeyRejected(_)
             | GatewayError::NotAvailableOnGrantedKey(_) => StatusCode::BAD_REQUEST,
             GatewayError::OwnerAllowanceSpent { .. } => StatusCode::TOO_MANY_REQUESTS,
             GatewayError::Upstream(_) => StatusCode::BAD_GATEWAY,
@@ -386,6 +394,10 @@ mod tests {
                 "invalid_request_error",
             ),
             (GatewayError::Upstream("down".into()), "api_error"),
+            (
+                GatewayError::KeyRejected("provider 'anthropic' rejected it".into()),
+                "invalid_request_error",
+            ),
             (GatewayError::StorageUnavailable, "api_error"),
         ];
         for (error, kind) in cases {

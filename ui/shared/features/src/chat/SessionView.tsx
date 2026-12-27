@@ -36,6 +36,7 @@ import { AgentMap } from './components/AgentMap'
 import { Composer, type ComposerHandle, type ComposerMode } from './components/Composer'
 import { CycleMessage, SavedCycleMessage } from './components/CycleMessage'
 import { StatusAnnouncer } from './components/StatusAnnouncer'
+import { ChatModelSlot } from './components/ChatModelSlot'
 import { SessionModeSlot } from './components/SessionModeSlot'
 import { StopProgress } from './components/StopProgress'
 import { Transcript } from './components/Transcript'
@@ -1064,6 +1065,7 @@ function SessionView({
           targetSlot={
             <>
               <SessionModeSlot agent={agent} sessionId={sessionId} />
+              <ChatModelSlot sessionId={sessionId} routed={routed} />
               {codingChat ? (
                 <AgentMap
                   sessionId={sessionId}

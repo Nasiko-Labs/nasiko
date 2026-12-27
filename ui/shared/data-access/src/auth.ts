@@ -8,11 +8,17 @@ export interface Me {
   is_superuser: boolean
   /** The caller's workspace role (`users.role`). Absent on an older server. Not the dashboard's `role`, which means Nasiko staff. */
   role?: string
+  /** Manages every user's agents, MCP servers and providers (a superuser, or an admin on a dedicated plane). Absent on an older server. */
+  manages_all_resources?: boolean
 }
 
 /** Whether the caller is a workspace admin (the creator included), as `AuthService::can_manage_users` decides. An older server without `role`: superuser only. */
 export const canManageUsers = (me: Me | undefined): boolean =>
   !!me && (me.is_superuser || me.role === 'admin')
+
+/** Whether the caller manages other users' agents, MCP servers and providers. An older server without the field: superuser only. */
+export const managesAllResources = (me: Me | undefined): boolean =>
+  !!me && (me.manages_all_resources ?? me.is_superuser)
 
 const authKeys = { me: ['me'] as const }
 

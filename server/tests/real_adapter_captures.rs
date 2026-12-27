@@ -1116,6 +1116,7 @@ fn codex_launch(port: u16) -> (Launch, PathBuf) {
         platform: &choice,
         llm_base_url: &format!("http://host.docker.internal:{port}"),
         hitl: true,
+        effort: None,
     });
     let home = std::env::temp_dir().join(format!("nasiko-capture-home-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&home).unwrap();

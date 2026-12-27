@@ -97,9 +97,10 @@ pub struct CreateSession {
     /// When omitted the server generates one. If a session with this ID
     /// already exists and belongs to the caller, it is returned as-is.
     pub session_id: Option<String>,
-    /// The session mode a new chat with the caller's own harness agent starts in (`plan`, `ask`,
-    /// `auto_edit`, `auto`), held to the agent's cap like `PUT /api/sessions/{id}/mode`. Only for
-    /// a harness agent; ignored when the session already exists.
+    /// The session mode a new chat with the caller's own harness agent starts in: one of its
+    /// harness's own modes (`agent:<id>`) or a level name (`plan`, `ask`, `auto_edit`, `auto`), held
+    /// to the agent's cap like `PUT /api/sessions/{id}/mode`. Only for a harness agent; ignored when
+    /// the session already exists.
     pub mode: Option<String>,
     /// The model and effort the new chat starts with, held to what the caller may pick for the
     /// agent like `PUT /api/chat/sessions/{id}/model`. Ignored when the session already exists.

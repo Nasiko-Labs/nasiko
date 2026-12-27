@@ -436,6 +436,7 @@ async fn create_build(
         github_url,
         source_key,
         version_tag,
+        requested_by: Some(owner_id),
     };
     if let Err(e) =
         sqlx::query("INSERT INTO build_jobs (agent_id, owner_id, payload) VALUES ($1, $2, $3)")
@@ -455,19 +456,22 @@ async fn create_build(
 
 #[allow(clippy::too_many_arguments)]
 pub async fn execute_build(
-    runtime: std::sync::Arc<dyn nasiko_runtime::ContainerRuntime>,
-    db: sqlx::PgPool,
+    state: &AppState,
     build_id: Uuid,
+    agent_id: Uuid,
+    requested_by: Option<Uuid>,
     agent_name: String,
     github_url: Option<String>,
     source_key: Option<String>,
     version_tag: String,
-    oci_storage: std::sync::Arc<dyn nasiko_runtime::BlobStore>,
-    http_client: reqwest::Client,
-    allowed_hosts: Vec<String>,
-    capability_generator_model: String,
-    llm_backend: nasiko_orchestrator::llm_backend::SharedLlmBackend,
 ) {
+    let runtime = state.runtime.clone();
+    let db = state.db.clone();
+    let oci_storage = state.oci_storage.clone();
+    let http_client = state.http_client.clone();
+    let allowed_hosts = state.config.git_clone_allowed_hosts.clone();
+    let capability_generator_model = state.config.capability_generator_model.clone();
+    let llm_backend = state.llm_backend.clone();
     set_build_status(&db, build_id, BuildStatus::Building).await;
 
     let image_tag = format!("{agent_name}:{version_tag}");
@@ -498,26 +502,48 @@ pub async fn execute_build(
             return Err("no source provided (neither github_url nor source zip)".into());
         }
 
-        // Verify Dockerfile exists
-        let dockerfile_path = tmp_dir.join("Dockerfile");
-        if !dockerfile_path.exists() {
-            return Err("no Dockerfile found in source".into());
-        }
+        // Before the Dockerfile check below, so a source that fails it still gets a report. A
+        // build without deploy carries no env or ports of its own.
+        let doctor = crate::agents::xray::check_source(
+            state,
+            crate::agents::xray::SourceCheck {
+                agent_id,
+                build_id,
+                actor_id: requested_by,
+                way_in: crate::agents::xray::WayIn::Build,
+                source_dir: &tmp_dir,
+                caller_env_names: Vec::new(),
+                ports: crate::agents::xray::deployed_ports(&db, agent_id).await,
+            },
+        )
+        .await;
 
-        // Build image. tar_directory is synchronous CPU + IO over the whole
-        // source tree, so it goes on the blocking pool — with build_concurrency
-        // > 1, running it inline would block one runtime thread per in-flight
-        // build, on the same runtime serving the HTTP API.
-        let src = tmp_dir.clone();
-        let tar_bytes = tokio::task::spawn_blocking(move || crate::build::tar_directory(&src))
-            .await
-            .map_err(|e| format!("spawn_blocking tar: {e}"))?
-            .map_err(|e| format!("tar source: {e}"))?;
-        build_logs = runtime
-            .build(&tar_bytes, &image_tag)
-            .await
-            .map_err(|e| format!("docker build: {e}"))?
-            .logs;
+        // Doctor works on the folder while the image builds; the build never waits for it.
+        build_logs = doctor
+            .alongside(async {
+                // Verify Dockerfile exists
+                let dockerfile_path = tmp_dir.join("Dockerfile");
+                if !dockerfile_path.exists() {
+                    return Err("no Dockerfile found in source".to_string());
+                }
+
+                // Build image. tar_directory is synchronous CPU + IO over the whole
+                // source tree, so it goes on the blocking pool — with build_concurrency
+                // > 1, running it inline would block one runtime thread per in-flight
+                // build, on the same runtime serving the HTTP API.
+                let src = tmp_dir.clone();
+                let tar_bytes =
+                    tokio::task::spawn_blocking(move || crate::build::tar_directory(&src))
+                        .await
+                        .map_err(|e| format!("spawn_blocking tar: {e}"))?
+                        .map_err(|e| format!("tar source: {e}"))?;
+                Ok(runtime
+                    .build(&tar_bytes, &image_tag)
+                    .await
+                    .map_err(|e| format!("docker build: {e}"))?
+                    .logs)
+            })
+            .await?;
 
         Ok(())
     }
@@ -693,18 +719,35 @@ async fn get_build(
         Ok(false) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => return build_check_failed(&e, id),
     }
-    match sqlx::query_as::<_, BuildRecord>("SELECT * FROM agent_builds WHERE id = $1")
+    let build = match sqlx::query_as::<_, BuildRecord>("SELECT * FROM agent_builds WHERE id = $1")
         .bind(id)
         .fetch_optional(&state.db)
         .await
     {
-        Ok(Some(build)) => Json(build).into_response(),
-        Ok(None) => StatusCode::NOT_FOUND.into_response(),
+        Ok(Some(build)) => build,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
         Err(e) => {
             tracing::error!(%e, build_id = %id, "get_build: db error");
-            (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response()
+            return (StatusCode::INTERNAL_SERVER_ERROR, "internal error").into_response();
         }
-    }
+    };
+    // A build is still shown when its report cannot be read: the report is extra, the build is not.
+    let xray = crate::agents::xray::for_build(&state.db, id)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::error!(%e, build_id = %id, "get_build: agent x-ray read error");
+            None
+        });
+    Json(BuildDetail { build, xray }).into_response()
+}
+
+/// A build with its Agent X-ray report: `null` for a build from before X-ray, or one whose
+/// way in has no source to check (an image).
+#[derive(Serialize)]
+struct BuildDetail {
+    #[serde(flatten)]
+    build: BuildRecord,
+    xray: Option<crate::agents::xray::StoredReport>,
 }
 
 // ─── GET /builds/{id}/progress (SSE) ────────────────────────────────────────

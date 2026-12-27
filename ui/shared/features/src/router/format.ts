@@ -31,8 +31,13 @@ export function modelPriceLabel(m: CatalogModelPrice): string {
   return m.is_voice ? `${copy.voice} · ${price}` : price
 }
 
-/** "Your default" to the owner, "Owner's default" to a superuser on someone else's agent. */
-export function sourceLabel(source: RoutingSource, viewerIsOwner: boolean): string {
+/** "Your default" to the owner, "Owner's default" to a superuser on someone else's agent; a key grant overrides both. */
+export function sourceLabel(
+  source: RoutingSource,
+  viewerIsOwner: boolean,
+  granted = false,
+): string {
+  if (granted) return copy.providedKey
   if (source === 'attached') return copy.source.attached
   if (source === 'owner-default')
     return viewerIsOwner ? copy.source.default : copy.source.ownerDefault

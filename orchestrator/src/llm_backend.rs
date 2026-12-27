@@ -157,6 +157,13 @@ impl From<LlmError> for String {
     }
 }
 
+/// The one spelling of an embedding identity, `provider/model`. Every backend builds its
+/// [`LlmBackend::embedding_identity`] here, so the same model served by different backends
+/// (the router, a user's own key) stays one identity and its vectors one space.
+pub fn provider_model_identity(provider: &str, model: &str) -> String {
+    format!("{provider}/{model}")
+}
+
 /// An OpenAI-shaped chat/embeddings endpoint served in-process.
 #[async_trait]
 pub trait LlmBackend: Send + Sync {
@@ -176,9 +183,23 @@ pub trait LlmBackend: Send + Sync {
         texts: &[String],
     ) -> Result<Vec<Vec<f32>>, String>;
 
-    /// `provider/model` an [`LlmBackend::embed`] call for `model` actually runs on. Embedding
-    /// caches key by it, so vectors from different providers or models (different
-    /// dimensions) never mix. Default: `model` unchanged.
+    /// [`Self::embed`], with a failure sorted by what it means (the provider is down, our setup is
+    /// wrong, or this request is), so an embedding fallback can tell them apart. Default: every
+    /// failure counts as the provider being down.
+    async fn embed_sorted(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<Vec<Vec<f32>>, EmbedFailure> {
+        self.embed(call, model, texts)
+            .await
+            .map_err(EmbedFailure::unsorted)
+    }
+
+    /// `provider/model` an [`LlmBackend::embed`] call for `model` actually runs on, spelled by
+    /// [`provider_model_identity`]. Embedding caches key by it, so vectors from different
+    /// providers or models (different dimensions) never mix. Default: `model` unchanged.
     fn embedding_identity(&self, model: &str) -> String {
         model.to_string()
     }
@@ -187,6 +208,119 @@ pub trait LlmBackend: Send + Sync {
     /// serves embeddings). Default: `true`.
     fn can_embed(&self, _model: &str) -> bool {
         true
+    }
+
+    /// `texts` as vectors to search an index with: in the space of [`Self::search_identity`],
+    /// and marked when the provider was down and a local model made them. Default: the
+    /// provider's vectors, as [`LlmBackend::embed`] returns them.
+    async fn embed_for_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<SearchEmbeddings, String> {
+        Ok(SearchEmbeddings {
+            vectors: self.embed(call, model, texts).await?,
+            local: false,
+        })
+    }
+
+    /// Earlier messages to compare with a question: items in the space of [`Self::search_identity`]
+    /// (as [`Self::embed_for_search`] makes them), embedded as a batch, so a slow batch on a healthy
+    /// provider is not taken for the provider being down for questions. Default:
+    /// [`Self::embed_for_search`] with [`EmbedRole::Item`].
+    async fn embed_history_for_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<SearchEmbeddings, String> {
+        self.embed_for_search(call, model, texts, EmbedRole::Item)
+            .await
+    }
+
+    /// `texts` as vectors for a search in two steps, from one embedding call: a first pass that
+    /// compares them with stored vectors as stored, then a re-rank of its results in the search
+    /// space. Default: the provider's vectors for the first pass, and no re-rank.
+    async fn embed_for_two_step_search(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<TwoStepSearchEmbeddings, String> {
+        Ok(TwoStepSearchEmbeddings {
+            stored: self.embed(call, model, texts).await?,
+            search: None,
+            local: false,
+        })
+    }
+
+    /// `texts` as vectors to store, with the identity to store them under. Default: the
+    /// provider's vectors under [`LlmBackend::embedding_identity`].
+    async fn embed_for_storage(
+        &self,
+        call: &LlmCallContext,
+        model: &str,
+        texts: &[String],
+    ) -> Result<StoredEmbeddings, String> {
+        Ok(StoredEmbeddings {
+            vectors: self.embed(call, model, texts).await?,
+            identity: self.embedding_identity(model),
+        })
+    }
+
+    /// The space search vectors for `model` live in: what [`Self::embed_for_search`] returns and
+    /// [`Self::to_search_space`] makes. Query caches key by it. Default: the provider identity.
+    fn search_identity(&self, model: &str) -> String {
+        self.embedding_identity(model)
+    }
+
+    /// Identities a stored vector for `model` may carry and still be current, so a store doesn't
+    /// re-embed it. Default: the provider identity alone.
+    fn stored_identities(&self, model: &str) -> Vec<String> {
+        vec![self.embedding_identity(model)]
+    }
+
+    /// A stored vector, carrying one of [`Self::stored_identities`], as an index vector in the
+    /// space of [`Self::search_identity`]. `None` if it can't be used. Default: unchanged.
+    fn to_search_space(&self, _identity: &str, stored: Vec<f32>) -> Option<Vec<f32>> {
+        Some(stored)
+    }
+
+    /// `texts` embedded by the local model behind the search space of `identity` (the space
+    /// [`Self::to_search_space`] uses), whether the provider is up or not: as the model makes them,
+    /// in no space. For comparing texts saved by different models. Default: an error, there is no
+    /// local model.
+    async fn embed_with_local_model(
+        &self,
+        _identity: &str,
+        _texts: &[String],
+        _role: EmbedRole,
+    ) -> Result<Vec<Vec<f32>>, String> {
+        Err("no local embedding model".into())
+    }
+
+    /// The lowest best score at which a search for `model` still counts as a match, for a
+    /// question from [`Self::embed_for_search`] (`local` as it returned). `None`: the caller's own
+    /// floor, for vectors as the provider returns them.
+    fn score_floor(&self, _model: &str, _local: bool) -> Option<f32> {
+        None
+    }
+
+    /// `other`'s embeddings behind whatever embedding fallback this backend applies, so a user's
+    /// own provider key gets the same rules as the platform's. Default: `other` unchanged.
+    fn wrap_embeddings(&self, other: SharedLlmBackend) -> SharedLlmBackend {
+        other
+    }
+
+    /// A fingerprint of the credential this backend embeds with (never the credential itself),
+    /// the same for every instance that uses it, so an embedding fallback that wraps a new
+    /// instance per request can keep one set of breakers per credential. Default: none, so each
+    /// wrapper gets breakers of its own.
+    fn credential_fingerprint(&self) -> Option<u64> {
+        None
     }
 
     /// Speech to text. `mime_type` is the upload content type (e.g. `audio/webm`).
@@ -205,3 +339,8 @@ pub trait LlmBackend: Send + Sync {
 }
 
 pub type SharedLlmBackend = Arc<dyn LlmBackend>;
+
+pub use nasiko_embedder::{
+    EmbedFailure, EmbedFailureKind, EmbedRole, SearchEmbeddings, StoredEmbeddings,
+    TwoStepSearchEmbeddings,
+};

@@ -454,11 +454,17 @@ function Row({
                 ) : null}
               </span>
             ) : (
-              <span className="text-muted-foreground">{copy.source.none}</span>
+              <span className="text-muted-foreground">
+                {read.routing.granted ? copy.providedKey : copy.source.none}
+              </span>
             )}
           </TableCell>
           <TableCell className={cn(CELL, 'min-w-0')}>
-            <ModelCell config={config} pinned={read.routing.pinned_model} />
+            <ModelCell
+              config={config}
+              pinned={read.routing.pinned_model}
+              granted={read.routing.granted}
+            />
             {updatedAt ? (
               <span className="block text-xs text-muted-foreground">
                 {copy.updatedMarker(
@@ -469,7 +475,7 @@ function Row({
             ) : null}
           </TableCell>
           <TableCell className={cn(CELL, 'min-w-0')}>
-            <PaidCell config={config} />
+            <PaidCell config={config} granted={read.routing.granted} />
           </TableCell>
         </>
       ) : read.state === 'pending' ? (

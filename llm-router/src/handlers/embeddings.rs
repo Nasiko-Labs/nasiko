@@ -183,6 +183,7 @@ async fn embeddings_core(
             compact_tools_bytes: None,
             request_bytes: None,
             platform_paid: resolved.platform_paid,
+            key_grant: None,
             failure: None,
             eval_attempt: None,
         },
@@ -339,6 +340,7 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
+            key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
             content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }

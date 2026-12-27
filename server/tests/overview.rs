@@ -626,3 +626,49 @@ async fn a_coding_harness_turn_never_makes_its_model_slow() {
 
     server.cleanup().await;
 }
+
+/// A workspace admin manages a member's agent, so they decide its problem; a superuser's agent stays
+/// out of their reach.
+#[tokio::test]
+#[serial]
+async fn a_workspace_admin_decides_a_members_agents_problem() {
+    let server = common::TestServer::start().await;
+    let owner = seed_user(&server, "ov-wa-owner").await;
+    let admin = seed_user(&server, "ov-wa-admin").await;
+    let superuser = seed_user(&server, "ov-wa-su").await;
+    sqlx::query("UPDATE users SET role = 'admin' WHERE id = $1")
+        .bind(admin)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET is_superuser = TRUE WHERE id = $1")
+        .bind(superuser)
+        .execute(&server.db)
+        .await
+        .unwrap();
+    let members = seed_agent(&server, owner, "ov-wa-agent").await;
+    let platforms = seed_agent(&server, superuser, "ov-wa-platform").await;
+    seed_runs(&server, members, owner, 40, 20).await;
+    seed_runs(&server, platforms, superuser, 40, 20).await;
+    let (members_problem, platforms_problem) = (
+        format!("agent-failing:{members}"),
+        format!("agent-failing:{platforms}"),
+    );
+
+    let bearer = token(admin, "ov-wa-admin", false);
+    let (_, e) = estate(&server, &bearer, "7d").await;
+    assert_eq!(may_decide(&e, &members_problem), Some(true), "{e}");
+    assert_ne!(may_decide(&e, &platforms_problem), Some(true), "{e}");
+    let (status, text) = patch(&server, &bearer, &members_problem, json!({"handled": true})).await;
+    assert_eq!(status, 200, "{text}");
+    let (status, text) = patch(
+        &server,
+        &bearer,
+        &platforms_problem,
+        json!({"handled": true}),
+    )
+    .await;
+    assert_ne!(status, 200, "{text}");
+
+    server.cleanup().await;
+}

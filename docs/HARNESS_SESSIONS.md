@@ -613,7 +613,7 @@ is opened or loaded and when its commands change.[^codex-commands] A list sent w
 latest one only (`acp-client/src/connection.rs`); one sent during a turn is reported as it arrives.
 
 - **Stored.** The turn driver keeps the latest list on the session row, `chat_sessions.available_commands`
-  (migration `0139`, JSON), written only when it differs from the stored one and only while the turn holds
+  (migration `0146`, JSON), written only when it differs from the stored one and only while the turn holds
   the session (`server/src/coding/commands.rs`). An adapter that lists its commands only when a session
   opens is still known on every later turn and after a reload.
 - **API.** `GET /api/sessions/{id}` and `GET /api/sessions` carry it as `available_commands`, a list of
@@ -1603,7 +1603,7 @@ their id), Claude Code's Bypass permissions aside: its adapter does not offer it
 Claude's `auto_edit` is its own `acceptEdits`, as TECH-2026-019 §4 maps it: edits inside the
 workspace go through without anyone being asked, and commands still ask. A write outside the
 workspace is asked about, and `auto_edit` puts it to a person. Claude's Bypass permissions (`auto`) is `acceptEdits` too
-(migration `0140`; it was `bypassPermissions`): the image turns off `bypassPermissions` and Claude
+(migration `0147`; it was `bypassPermissions`): the image turns off `bypassPermissions` and Claude
 Code's own `auto`, and in Nasiko's `auto` the gate approves whatever Claude Code still asks about. Codex's
 Read-only and Workspace access behave alike inside Codex (both ask, as patched); what differs is the
 level the gate holds them to. Its Auto review (`agent`) is advertised but not offered, and not
@@ -1855,6 +1855,15 @@ default is used when it is on the dialect, otherwise the harness keeps its own d
 turn's failure says so. The profile is rendered per turn, so a changed config reaches a sandbox
 on its next turn where the shim runs in handshake mode (it restarts the harness on a changed
 configuration); an env-mode sandbox keeps the profile it was created with until it is released.
+
+A session runs the model its owner picked for the chat (`PUT /api/chat/sessions/{id}/model`) when
+the key grant covering the agent offers it (the pick is the grant's hint for which of its models to
+run), still held to the harness's dialect above, and the effort they picked (`low`, `medium` or
+`high`). Codex takes the effort as `model_reasoning_effort` in its `CODEX_CONFIG` object, and Claude Code as
+`CLAUDE_CODE_EFFORT_LEVEL`; it is written only when a pick was made. OpenCode has no effort setting
+the platform can write for the config it renders, so a chat on it offers none. Without a grant, the
+session runs the config's model as before. The model list and efforts the chat offers are filtered
+to match: only models on the harness's dialect, and efforts only for Codex and Claude Code.
 
 Files a profile needs on disk (no harness's profile has any now) travel as `HARNESS_FILES`, a JSON array of
 `{"path", "content", "mode"?}`, which the configure body turns into its `files` block; the shim

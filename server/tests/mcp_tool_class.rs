@@ -416,7 +416,7 @@ async fn a_lowered_agent_cap_holds_a_running_sessions_gateway_calls_to_it() {
     assert_eq!(enforced().await, Ok(Some(SessionMode::Plan)));
 
     // Raised again, the recorded mode is back in force; with no cap, `auto` stands for an agent
-    // that never asks (DECISIONS #47: the ceiling with no cap is `auto`).
+    // that never asks (DECISIONS #48: the ceiling with no cap is `auto`).
     set("turn_mode", Some("auto")).await;
     set("max_session_mode", Some("auto")).await;
     assert_eq!(enforced().await, Ok(Some(SessionMode::Auto)));

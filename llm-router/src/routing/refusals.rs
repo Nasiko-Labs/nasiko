@@ -88,6 +88,7 @@ mod tests {
             provider: "together-demo".into(),
             model: model.into(),
             platform_paid: true,
+            key_grant: None,
             latency_ms: 10,
             failure: CallFailure::new("status", status),
         }

@@ -15,7 +15,7 @@ import {
   type QueryClient,
 } from '@tanstack/react-query'
 import { createLimiter } from '@nasiko/features/observability/limiter'
-import { ApiError, apiFetch, withQuery } from '@nasiko/data-access/client'
+import { ApiError, apiData, apiFetch, withQuery } from '@nasiko/data-access/client'
 import { flowAgents, type FlowDetail } from './activity'
 import { unwrapMessagesPage, unwrapPending, unwrapSession, unwrapSessionsPage } from './normalize'
 import { codingSessionKeys } from './coding/api'
@@ -158,7 +158,14 @@ export function removeSessionRow(client: QueryClient, sessionId: string) {
 }
 
 export const createSession = async (
-  body: { session_id: string; agent_id?: string; first_prompt: string; mode?: string },
+  body: {
+    session_id: string
+    agent_id?: string
+    first_prompt: string
+    mode?: string
+    model?: string
+    effort?: string
+  },
   signal?: AbortSignal,
 ) =>
   unwrapSession(
@@ -169,6 +176,71 @@ export const createSession = async (
       signal,
     }),
   )
+
+// ─── The model and effort of a chat ───────────────────────────────────────────────────────────────────────────────
+
+interface ModelRef {
+  provider: string
+  model: string
+}
+
+/**
+ * What a person may pick for a chat (`GET /api/chat/sessions/{id}/model`, and `GET /api/chat/model-options` before
+ * the chat exists). `decided_by` says who settles the model: `you` (`models` is the list to pick from), `agent` (its
+ * own model access runs, `default` is that model) or `none` (nothing to pick). `efforts` is filled only for a coding session whose harness takes an effort.
+ */
+export interface ChatModelView {
+  decided_by: 'you' | 'agent' | 'none'
+  models: ModelRef[]
+  default: ModelRef | null
+  efforts: string[]
+  pick: { model: string | null; effort: string | null; model_available: boolean }
+}
+
+/** A field left out is left alone; null clears it back to the default. */
+export interface ModelChange {
+  model?: string | null
+  effort?: string | null
+}
+
+export const modelKeys = {
+  session: (sessionId: string) => ['chat', 'model', sessionId] as const,
+  options: (agentId: string | null) => ['chat', 'model-options', agentId] as const,
+}
+
+const modelPath = (sessionId: string) => `${SESSIONS}/${encodeURIComponent(sessionId)}/model`
+
+export const useChatModel = (sessionId: string) =>
+  useQuery({
+    queryKey: modelKeys.session(sessionId),
+    queryFn: ({ signal }) => apiData<ChatModelView>(modelPath(sessionId), { signal }),
+  })
+
+/** A chat not created yet; `agentId` null is no agent chosen (the orchestrator picks one per message). */
+export const useNewChatModel = (agentId: string | null) =>
+  useQuery({
+    queryKey: modelKeys.options(agentId),
+    queryFn: ({ signal }) =>
+      apiData<ChatModelView>(withQuery('/api/chat/model-options', { agent_id: agentId }), {
+        signal,
+      }),
+  })
+
+/** `onFailed` is hook-level, so a pick that fails after the control unmounted is still reported. */
+export function useSetChatModel(sessionId: string, onFailed?: (error: Error) => void) {
+  const client = useQueryClient()
+  return useMutation({
+    mutationFn: (change: ModelChange) =>
+      apiData<ChatModelView>(modelPath(sessionId), {
+        method: 'PUT',
+        body: JSON.stringify(change),
+        headers: { 'Content-Type': 'application/json' },
+      }),
+    // The answer is the new view, so the control shows what the server says without another read.
+    onSuccess: (view) => client.setQueryData(modelKeys.session(sessionId), view),
+    onError: onFailed,
+  })
+}
 
 /**
  * Upload this turn's attachments (`POST /api/chat/sessions/{id}/files`, multipart). The rows come

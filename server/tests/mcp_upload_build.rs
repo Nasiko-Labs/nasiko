@@ -285,7 +285,7 @@ async fn upload_builds_deploys_and_serves_real_tools() {
         &server.db,
         &runtime,
         owner_id,
-        false,
+        nasiko_mcp_gateway::connectors::ShareRights::all(false),
         connector_id,
         200,
     )

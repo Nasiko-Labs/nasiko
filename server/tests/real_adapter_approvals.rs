@@ -1314,6 +1314,7 @@ fn codex_env_file(dir: &Path, port: u16, asks: bool) -> PathBuf {
         platform: &choice,
         llm_base_url: &format!("http://host.docker.internal:{port}"),
         hitl: asks,
+        effort: None,
     });
     let lines: String = profile
         .env

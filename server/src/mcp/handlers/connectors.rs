@@ -9,7 +9,8 @@ use uuid::Uuid;
 
 use super::super::openapi::McpEnvelope;
 use super::super::{
-    ApiError, ApiResponse, AppJson, AppPath, ensure_workspace_admin, parse_user, service,
+    ApiError, ApiResponse, AppJson, AppPath, AppQuery, audit_connector_change, connector_owner,
+    ensure_workspace_admin, parse_user, service, share_rights,
 };
 use crate::auth::Claims;
 use crate::state::AppState;
@@ -161,18 +162,24 @@ pub async fn update(
         oauth_scopes: body.oauth_scopes,
         oauth_send_resource: body.oauth_send_resource,
     };
-    Ok(ApiResponse::ok(
-        service::connectors::update(
-            &state,
-            caller,
-            super::super::share_rights(&state, &claims).await,
-            id,
-            input,
-            private_network_access(&state, &claims).await,
-        )
-        .await?,
-        "Connector updated successfully",
-    ))
+    let view = service::connectors::update(
+        &state,
+        caller,
+        share_rights(&state, &claims).await,
+        id,
+        input,
+        private_network_access(&state, &claims).await,
+    )
+    .await?;
+    let owner = connector_owner(&state, id).await;
+    audit_connector_change(&state, &claims, id, owner, "mcp_connector.update").await;
+    Ok(ApiResponse::ok(view, "Connector updated successfully"))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ListQuery {
+    /// `managed`: every connector the caller manages, with its owner (workspace managers only).
+    pub scope: Option<String>,
 }
 
 /// `GET /api/mcp/connectors` — custom connectors visible to the caller.
@@ -182,15 +189,30 @@ pub async fn update(
     tag = "mcp",
     responses(
         (status = 200, description = "Connectors visible to the caller — `data` is a list of connector views", body = McpEnvelope),
+        (status = 400, description = "Unknown `scope`", body = McpEnvelope),
         (status = 401, description = "Missing or invalid session"),
+        (status = 403, description = "`scope=managed` from a caller who manages only their own", body = McpEnvelope),
     ),
 )]
-pub async fn list(State(state): State<AppState>, claims: Claims) -> Result<ApiResponse, ApiError> {
+pub async fn list(
+    State(state): State<AppState>,
+    claims: Claims,
+    AppQuery(q): AppQuery<ListQuery>,
+) -> Result<ApiResponse, ApiError> {
     let user_id = parse_user(&claims)?;
-    Ok(ApiResponse::ok(
-        service::connectors::list(&state, user_id).await?,
-        "Connectors retrieved successfully",
-    ))
+    let data = match q.scope.as_deref() {
+        None => service::connectors::list(&state, user_id).await?,
+        Some("managed") => {
+            let rights = share_rights(&state, &claims).await;
+            service::connectors::list_managed(&state, user_id, rights).await?
+        }
+        Some(other) => {
+            return Err(ApiError(McpError::BadRequest(format!(
+                "unknown scope '{other}'"
+            ))));
+        }
+    };
+    Ok(ApiResponse::ok(data, "Connectors retrieved successfully"))
 }
 
 /// `GET /api/mcp/connectors/{id}` — a single connector, 404 if not reachable.
@@ -211,12 +233,12 @@ pub async fn get(
 ) -> Result<ApiResponse, ApiError> {
     let user_id = parse_user(&claims)?;
     Ok(ApiResponse::ok(
-        service::connectors::get(&state, user_id, id).await?,
+        service::connectors::get(&state, user_id, share_rights(&state, &claims).await, id).await?,
         "Connector retrieved successfully",
     ))
 }
 
-/// `DELETE /api/mcp/connectors/{id}` — delete an owned connector (or any, if admin).
+/// `DELETE /api/mcp/connectors/{id}` — delete a connector the caller manages.
 #[utoipa::path(
     delete,
     path = "/api/mcp/connectors/{id}",
@@ -234,7 +256,9 @@ pub async fn delete(
     AppPath(id): AppPath<Uuid>,
 ) -> Result<ApiResponse, ApiError> {
     let caller = parse_user(&claims)?;
-    service::connectors::delete(&state, caller, claims.is_superuser, id).await?;
+    let rights = share_rights(&state, &claims).await;
+    let owner = service::connectors::delete(&state, caller, rights, id).await?;
+    audit_connector_change(&state, &claims, id, owner, "mcp_connector.delete").await;
     Ok(ApiResponse::ok(
         serde_json::Value::Null,
         "Connector deleted successfully",

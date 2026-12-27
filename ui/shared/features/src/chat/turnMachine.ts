@@ -44,7 +44,7 @@ const LIVE: ReadonlySet<Phase> = new Set([
 export const isLivePhase = (p: Phase) => LIVE.has(p)
 
 export type ChatMode = 'direct' | 'routed'
-type Operation = 'send' | 'rerun' | 'resume'
+type Operation = 'send' | 'rerun' | 'resume' | 'reattach'
 
 export interface LiveTurn {
   id: string
@@ -73,6 +73,13 @@ export interface LiveTurn {
   idle: boolean
   /** The user pressed Stop receiving. */
   stopped: boolean
+  /** When Stop was pressed (`deps.now()`): a coding turn's "Stopping · 4s" counts from it. */
+  stoppedAt?: number
+  /**
+   * Force stop: a coding turn whose stop hadn't landed stopped being read here. The cancel already sent goes on, so the
+   * agent may still be running on the server.
+   */
+  forced?: boolean
   finalized: boolean
   error: ChatError | null
   saved: ChatMessage | null
@@ -80,12 +87,28 @@ export interface LiveTurn {
   pendingSave: SaveMessageBody | null
   /** Last raw frames, for `?debug=turn`. */
   frames: string[]
+  /** Messages sent while a coding turn worked, as its stream's `steered` events said them (`ChatDeps.steered`). */
+  steered?: readonly { id: string; text: string }[]
   /** The request this turn resumed, once per id (EN9). */
   resumedRequestId?: string
   /** Who the chat talks to (EN-3). */
   chatMode: ChatMode
-  /** What started this attempt (EN-3). A `resume` reconnects after a request was answered; the server saves that reply (§3.3). */
+  /**
+   * A coding session's turn (the user's own harness agent, a direct chat): it runs on the server until it ends or is
+   * cancelled, whether or not anyone reads its stream, so Stop cancels its task (`state.taskId`) as well.
+   */
+  coding?: boolean
+  /**
+   * What started this attempt (EN-3). A `resume` reconnects after a request was answered; the server saves that reply
+   * (§3.3). A `reattach` reads a coding turn that was already running when this page loaded (`reattachTaskId`): the
+   * server saves its reply too.
+   */
   operation: Operation
+  /**
+   * A `reattach`'s task: the coding session's `running_turn_id`, read through `tasks/resubscribe` from the moment this
+   * page subscribed (what the turn said before that is not replayed; its saved reply has all of it).
+   */
+  reattachTaskId?: string
   /** This attempt's label within its user message: `send`, `rerun:<n>` or `resume:<hitl id>` (§5.4). */
   attempt: string
   /** The stream was cut short on purpose (drain, ceiling, truncation): its text is partial, never "no reply". */
@@ -96,6 +119,21 @@ export interface LiveTurn {
    */
   baselineReplies?: number
 }
+
+/**
+ * A coding turn that was stopped: here (Stop), or elsewhere (another tab, the CLI, the server), which ends its task
+ * `canceled`. Either way it reads as stopped, never as failed: nobody's turn went wrong.
+ */
+export const codingStopped = (t: Pick<LiveTurn, 'coding' | 'stopped' | 'state'>) =>
+  !!t.coding && (t.stopped || t.state.taskState === 'canceled')
+
+/**
+ * A coding turn whose Stop was pressed here and hasn't landed yet (the server is winding it down): the composer's Stop
+ * reads "Stopping…" and a line counts the wait. A forced one is no longer waited for.
+ */
+export const codingStopping = (
+  t: Pick<LiveTurn, 'coding' | 'stopped' | 'forced' | 'phase'> | undefined,
+) => !!t?.coding && t.stopped && !t.forced && isLivePhase(t.phase)
 
 /** The turn-end store key: user-message id plus the attempt label (§5.4). */
 export const attemptKeyOf = (t: Pick<LiveTurn, 'id' | 'userMessageId' | 'attempt'>) =>
@@ -340,6 +378,24 @@ export interface ChatDeps {
   onTurnEnd?(end: TurnEnd): void
   /** A direct reply's save settled (v1c E4): persistence refreshes apart from notification. */
   onDirectSaved?(sessionId: string): void
+  /**
+   * `tasks/cancel` for a coding turn's task, sent to the agent proxy (`POST /api/agents/{agentId}`). Resolves once the
+   * server answered; without it, Stop on a coding turn only stops reading.
+   */
+  cancelTask?(agentId: string, taskId: string, signal: AbortSignal): Promise<unknown>
+  /**
+   * The task id of the turn a coding session runs now (`GET /api/sessions/{id}` `running_turn_id`), null while none
+   * runs: what Stop cancels when its own stream never named its task.
+   */
+  runningTask?(sessionId: string, signal: AbortSignal): Promise<string | null>
+  /**
+   * `tasks/resubscribe` for a coding turn already running, sent to the agent proxy (`POST /api/agents/{agentId}`): an
+   * SSE of the turn's frames from now on, or a JSON-RPC answer (HTTP 200) when there is nothing to join. Without it, a
+   * page never picks up a turn it did not start.
+   */
+  resubscribeTask?(agentId: string, taskId: string, signal: AbortSignal): Promise<Response>
+  /** `list` plus a coding turn's `steered` event in a raw frame, if any (here, as the reducer is in the shell). */
+  steered?(list: LiveTurn['steered'], data: string): LiveTurn['steered']
 }
 
 interface SendCommon {
@@ -361,8 +417,8 @@ interface SendCommon {
   /** Called synchronously once the turn exists, before create (placeholder rail row, EN8). */
   onStart?(sessionId: string): void
   /**
-   * The session mode a new chat with a harness agent starts in, picked before the first message; sent with the create
-   * so the first turn already runs in it. Ignored for a chat that exists.
+   * The session mode a new chat with a harness agent starts in, picked before the first message (one of the harness's
+   * own, as `agent:<id>`); sent with the create so the first turn already runs in it. Ignored for a chat that exists.
    */
   mode?: string
   /** The model and effort picked before the first message (a null pick is left out); ignored for a chat that exists. */
@@ -370,9 +426,15 @@ interface SendCommon {
   effort?: string
 }
 
-/** A direct send names its agent; a routed one never does (DX-1, EN-3). */
+/**
+ * A direct send names its agent; a routed one never does (DX-1, EN-3). `coding` marks a coding session's turn (`agentId`
+ * is the user's harness agent): Stop then cancels the turn's task on the server too.
+ */
 export type SendInput = SendCommon &
-  ({ chatMode?: 'direct'; agentId: string } | { chatMode: 'routed'; agentId?: never })
+  (
+    | { chatMode?: 'direct'; agentId: string; coding?: boolean }
+    | { chatMode: 'routed'; agentId?: never; coding?: never }
+  )
 
 /** A history turn with no reply and no live turn in this tab (after a reload), for Run again. */
 export interface RerunFrom {
@@ -381,4 +443,6 @@ export interface RerunFrom {
   chatMode?: ChatMode
   userText: string
   userMessageId: string
+  /** A coding session's turn (see `SendInput`). */
+  coding?: boolean
 }

@@ -2,6 +2,9 @@
 // imports, what every page loads first) ≤ 200 KB JS and ≤ 40 KB CSS; every lazily loaded chunk ≤ 120 KB.
 // The mock worker (MSW + seed) only loads in mock mode and is reported, not budgeted; in a live build (the
 // dist/nasiko-spa.json the build writes says `"apiMode": "live"`) it must not be there at all.
+// The code editor (Monaco, `shared/features/src/code/files/editor/`) has a budget of its own: it loads only when a
+// coding session's Files panel opens a text file, and its core is one module graph that can't be split under 120 KB.
+// What opening the first file downloads (its entry and the chunks only it and Monaco import) counts against `editor`.
 // An edition may raise its own limits in `<app>/budgets.json` ({"shellJs": 205}, KB), next to its dist/.
 // Usage: node scripts/check-budgets.ts [dist…]   (default: every edition's dist/, scripts/editions.ts)
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
@@ -17,7 +20,12 @@ type Chunk = { file: string; src?: string; isEntry?: boolean; imports?: string[]
 
 const KB = 1024
 // Shared 200 KB for every edition (EE's 205 KB override went with the zod/mini route schemas, 2026-10-06).
-export const BUDGET = { shellJs: 200 * KB, shellCss: 40 * KB, lazy: 120 * KB }
+// `editor`: Monaco 0.58's core plus the panel's editors measured 1007 KB gz (2026-12-09); a ratchet with ~4% headroom.
+export const BUDGET = { shellJs: 200 * KB, shellCss: 40 * KB, lazy: 120 * KB, editor: 1050 * KB }
+/** The code editor's lazy entry (`../editor.tsx` imports it on a file's first open). */
+const EDITOR_ENTRY = /shared\/features\/src\/code\/files\/editor\/CodeEditor\.tsx$/
+/** Monaco's own modules: their chunks (a language's highlighting, JSON's service) may share the editor's core. */
+const MONACO = /node_modules\/(monaco-editor|@monaco-editor)\//
 /**
  * Chunks that never load in a live build (mock mode only). Manifest keys are relative to the app's own `src/`, so an
  * app's own `mocks/` has no `src/` prefix.
@@ -74,9 +82,17 @@ export function check(dist: string, log: (line: string) => void = console.log): 
     css.reduce((n, f) => n + gz(f), 0),
     budget.shellCss,
   )
-  // Every lazy chunk is checked; the output lists the largest few and anything over budget.
+  // The editor's first load: its entry and the chunks it imports that nothing but it and Monaco's chunks import.
+  const editor = editorLoad(manifest, shell)
+  if (editor.size)
+    report(
+      'code editor JS (on its first file)',
+      [...editor].reduce((n, k) => n + gz(manifest[k]!.file), 0),
+      budget.editor,
+    )
+  // Every other lazy chunk is checked; the output lists the largest few and anything over budget.
   const lazy = Object.entries(manifest)
-    .filter(([key, c]) => !shell.has(key) && c.file.endsWith('.js'))
+    .filter(([key, c]) => !shell.has(key) && !editor.has(key) && c.file.endsWith('.js'))
     .map(([key, c]) => ({
       file: c.file,
       size: gz(c.file),
@@ -139,6 +155,34 @@ export function check(dist: string, log: (line: string) => void = console.log): 
       )
   }
   return ok
+}
+
+/**
+ * The chunks opening the code editor downloads beyond the page: its entry, and what it imports statically (outside the
+ * shell) that no chunk imports but the editor's own and Monaco's. Empty in a build without the editor.
+ */
+export function editorLoad(
+  manifest: Record<string, Pick<Chunk, 'imports'>>,
+  shell: ReadonlySet<string>,
+): Set<string> {
+  const entry = Object.keys(manifest).find((k) => EDITOR_ENTRY.test(k))
+  if (!entry) return new Set()
+  const reach = new Set<string>()
+  const walk = (key: string) => {
+    if (reach.has(key) || shell.has(key)) return
+    reach.add(key)
+    manifest[key]?.imports?.forEach(walk)
+  }
+  walk(entry)
+  const importers = (key: string) =>
+    Object.entries(manifest)
+      .filter(([, c]) => c.imports?.includes(key))
+      .map(([k]) => k)
+  return new Set(
+    [...reach].filter(
+      (key) => key === entry || importers(key).every((by) => reach.has(by) || MONACO.test(by)),
+    ),
+  )
 }
 
 /** The first static-import cycle among the manifest's chunks, as the keys along it (first key repeated last). */

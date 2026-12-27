@@ -210,7 +210,7 @@ async fn a_session_that_never_picked_runs_in_its_harness_default_and_every_mode_
     assert_eq!(modes["effective"], "ask", "no pick: Manual, at ask");
     assert_eq!(
         modes["ceiling"], "auto",
-        "with no cap, auto can be picked (DECISIONS #47)"
+        "with no cap, auto can be picked (DECISIONS #48)"
     );
     assert_eq!(
         mode_names(&modes["canonical"]),
@@ -909,7 +909,7 @@ async fn a_refused_mode_on_a_first_open_creates_no_harness_agent() {
     );
     assert_eq!(count("SELECT count(*) FROM chat_sessions").await, 0);
 
-    // With no cap, a first open may ask for `auto` (DECISIONS #47).
+    // With no cap, a first open may ask for `auto` (DECISIONS #48).
     let resp = open_with(&server, &admin, json!({ "mode": "auto" })).await;
     assert_eq!(resp.status(), 201);
     let body: Value = resp.json().await.unwrap();
@@ -992,7 +992,7 @@ async fn a_session_can_be_opened_in_one_of_its_harness_modes() {
     server.cleanup().await;
 }
 
-/// With no cap `auto` can be picked (DECISIONS #47: everything then runs inside the session's
+/// With no cap `auto` can be picked (DECISIONS #48: everything then runs inside the session's
 /// sandbox); a superuser can still keep it off with a cap below it.
 #[tokio::test]
 #[serial]

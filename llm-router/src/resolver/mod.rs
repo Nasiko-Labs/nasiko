@@ -40,6 +40,7 @@ use uuid::Uuid;
 
 use crate::config::GatewayConfig;
 use crate::error::GatewayError;
+use crate::grants::{KeyGrant, KeyGrantRef};
 use crate::providers::ProviderDialect;
 
 mod cache;
@@ -97,7 +98,7 @@ pub struct LLMConfig {
 }
 
 /// The resolved call configuration handed to the provider client.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ResolvedConfig {
     pub provider: String,
     /// Bare provider-native model id (no prefix) — reported in the response + usage.
@@ -128,6 +129,10 @@ pub struct ResolvedConfig {
     /// row so both the destination URL and the wire dialect follow the resolved
     /// config rather than only env config.
     pub custom_endpoint: Option<CustomEndpoint>,
+    /// The key grant this call runs on ([`resolve_granted`]), or `None` for a call on the
+    /// caller's own configuration. Every attempt and every usage row reads it to tell a granted
+    /// key from the caller's own.
+    pub key_grant: Option<GrantOnCall>,
     /// Whether this agent is a coding-agent CLI integration. See
     /// [`AgentConfigResult::is_coding_agent`] — the chat handler uses this to derive
     /// model-routing boundary signals from the transcript instead of the (permanently
@@ -147,6 +152,67 @@ pub struct ResolvedConfig {
     /// see `providers::openai`). Empty when no agent is known, or once the endpoint has
     /// rejected the key (`providers::fallback::strip_param`).
     pub agent_id: String,
+}
+
+/// What a call keeps of the [`KeyGrant`] it runs on. The key itself is `ResolvedConfig::api_key`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GrantOnCall {
+    pub reference: KeyGrantRef,
+    /// The opaque id of the person, sent to the provider.
+    pub end_user: String,
+    /// Written as-is under `metadata.grant` on every usage row of the call.
+    pub record: serde_json::Value,
+}
+
+// Written by hand so the key never reaches a log line. Destructured in full, so a new field
+// cannot be added without deciding here whether it prints.
+impl std::fmt::Debug for ResolvedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            provider,
+            model,
+            litellm_model,
+            api_key: _,
+            fallback_models,
+            temperature,
+            max_tokens,
+            has_llm_config,
+            pinned_model,
+            tier1_model,
+            tier2_model,
+            tier3_model,
+            platform_paid,
+            custom_endpoint,
+            key_grant,
+            is_coding_agent,
+            coding_integration,
+            is_discovered_agent,
+            compress_enabled,
+            agent_id,
+        } = self;
+        f.debug_struct("ResolvedConfig")
+            .field("provider", provider)
+            .field("model", model)
+            .field("litellm_model", litellm_model)
+            .field("api_key", &"<redacted>")
+            .field("fallback_models", fallback_models)
+            .field("temperature", temperature)
+            .field("max_tokens", max_tokens)
+            .field("has_llm_config", has_llm_config)
+            .field("pinned_model", pinned_model)
+            .field("tier1_model", tier1_model)
+            .field("tier2_model", tier2_model)
+            .field("tier3_model", tier3_model)
+            .field("platform_paid", platform_paid)
+            .field("custom_endpoint", custom_endpoint)
+            .field("key_grant", key_grant)
+            .field("is_coding_agent", is_coding_agent)
+            .field("coding_integration", coding_integration)
+            .field("is_discovered_agent", is_discovered_agent)
+            .field("compress_enabled", compress_enabled)
+            .field("agent_id", agent_id)
+            .finish()
+    }
 }
 
 /// The resolved **embedding** call configuration.
@@ -1037,6 +1103,57 @@ pub async fn resolve_eval(
     resolve_loaded(store, cfg, agent_id, subject, hint, agent_result).await
 }
 
+/// Resolve a call a key grant covers ([`crate::grants::KeyGrants`]): the grant's provider, model
+/// and key stand in for the caller's own configuration entirely. The agent's attached config, the
+/// caller's default and keys, tier routing, fallbacks and any model pin play no part, so the call
+/// cannot reach a key the grant did not name; only the agent's flags are read.
+pub async fn resolve_granted(
+    store: &dyn RegistryStore,
+    agent_id: &str,
+    grant: KeyGrant,
+) -> Result<ResolvedConfig, GatewayError> {
+    let agent_uuid = Uuid::parse_str(agent_id)
+        .map_err(|_| GatewayError::NoRegistryEntry(agent_id.to_string()))?;
+    let flags = load_agent_flags_only(store, agent_uuid, agent_id).await?;
+    let KeyGrant {
+        reference,
+        provider,
+        model,
+        api_key,
+        end_user,
+        record,
+    } = grant;
+    Ok(ResolvedConfig {
+        litellm_model: format!("{provider}/{model}"),
+        provider,
+        model,
+        api_key,
+        // A fallback to another provider would run on the platform's key.
+        fallback_models: Vec::new(),
+        temperature: None,
+        max_tokens: None,
+        // No config, so tier routing has no tier models to route to.
+        has_llm_config: false,
+        pinned_model: None,
+        tier1_model: None,
+        tier2_model: None,
+        tier3_model: None,
+        // The grant's key pays, not the platform's, so the row must not be labelled platform-paid.
+        platform_paid: false,
+        custom_endpoint: None,
+        key_grant: Some(GrantOnCall {
+            reference,
+            end_user,
+            record,
+        }),
+        is_coding_agent: flags.is_coding_agent,
+        coding_integration: flags.coding_integration,
+        is_discovered_agent: flags.is_discovered_agent,
+        compress_enabled: flags.compress_enabled,
+        agent_id: agent_id.to_string(),
+    })
+}
+
 /// Planning and key resolution once the agent's config is loaded: shared by [`resolve_for`] and
 /// [`resolve_eval`].
 async fn resolve_loaded(
@@ -1121,6 +1238,7 @@ async fn resolve_loaded(
             dialect: c.dialect.clone(),
             public_only: c.public_only,
         }),
+        key_grant: None,
         is_coding_agent,
         coding_integration,
         is_discovered_agent,
@@ -1425,8 +1543,8 @@ async fn load_subject_config(
     }
 }
 
-/// The agent's flags alone, for a platform-covered call: the config and the agent's model pin are
-/// cleared, since a platform call runs on the platform defaults.
+/// The agent's flags alone, for a platform-covered or a granted call: the config and the agent's
+/// model pin are cleared, since such a call runs on a configuration that is not the agent's.
 async fn load_agent_flags_only(
     store: &dyn RegistryStore,
     agent_uuid: Uuid,
@@ -1952,6 +2070,54 @@ mod tests {
         assert!(r.fallback_models.is_empty());
         assert_eq!(r.temperature, None);
         assert_eq!(r.agent_id, AGENT);
+    }
+
+    #[tokio::test]
+    async fn debug_prints_no_key() {
+        let platform_key = "sk-platform-SECRET-key-5678";
+        let granted_key = "sk-granted-SECRET-key-9012";
+        let store = MockRegistry {
+            config: Some(None),
+            ..Default::default()
+        };
+        let own = resolve(
+            &store,
+            &cache(),
+            &cfg("openai", "gpt-4o-mini", platform_key),
+            AGENT,
+            OWNER,
+            RequestHint::default(),
+        )
+        .await
+        .unwrap();
+        let granted = resolve_granted(
+            &store,
+            AGENT,
+            KeyGrant {
+                reference: KeyGrantRef {
+                    grant_id: Uuid::nil(),
+                    key_id: Uuid::nil(),
+                },
+                provider: "openai".into(),
+                model: "gpt-4.1-mini".into(),
+                api_key: granted_key.into(),
+                end_user: "person-1".into(),
+                record: serde_json::json!({"vk": "vk-1"}),
+            },
+        )
+        .await
+        .unwrap();
+        // The keys are really in the structs, so the checks below are about the printing.
+        assert_eq!(own.api_key, platform_key);
+        assert_eq!(granted.api_key, granted_key);
+
+        for (resolved, key) in [(own, platform_key), (granted, granted_key)] {
+            let printed = format!("{resolved:?}");
+            assert!(!printed.contains(key), "{printed}");
+            assert!(!format!("{resolved:#?}").contains(key));
+            // The rest still prints, so a log line about a call stays useful.
+            assert!(printed.contains(&resolved.litellm_model), "{printed}");
+        }
     }
 
     #[tokio::test]

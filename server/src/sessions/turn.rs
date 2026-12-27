@@ -79,7 +79,7 @@ use super::model::{SessionRow, SessionRuntimeState, SessionStore};
 use super::modes as session_modes;
 use super::pending::{clear_pending, set_pending};
 use super::process::{self, HarnessProcess};
-use super::profile::{HarnessProfile, ModelChoice, ProfileInputs, model_choice_for_agent};
+use super::profile::{Effort, HarnessProfile, ModelChoice, ProfileInputs, model_choice_for_agent};
 use super::scratch::{add_scratch_env, session_scratch_dir};
 use super::token::{TokenNeeds, confirm_lease, ensure_sandbox_token, stop_for_new_env};
 use crate::coding::approval_guard::ApprovalGuard;
@@ -995,7 +995,7 @@ pub(super) async fn provision_sandbox(
     }
     let workspace = workspace_env(state, session, start.user_id).await;
     let gateway = nasiko_llm_router::GatewayConfig::from_env();
-    let profile = turn_profile(state, target, &gateway, hitl.is_some()).await;
+    let profile = turn_profile(state, target, &session.session_id, &gateway, hitl.is_some()).await;
     let env = sandbox_env(
         state,
         &session_key(session),
@@ -1867,6 +1867,7 @@ fn codex_posture(target: &HarnessTarget, asks: bool) -> Option<CodexPosture> {
 async fn turn_profile(
     state: &AppState,
     target: &HarnessTarget,
+    session_id: &str,
     gateway: &nasiko_llm_router::GatewayConfig,
     hitl: bool,
 ) -> HarnessProfile {
@@ -1874,7 +1875,16 @@ async fn turn_profile(
         tracing::info!(harness = %target.harness_id, "harness has no known kind; no profile rendered");
         return HarnessProfile::default();
     };
-    let choice = model_choice_for_agent(&state.db, target.agent_id, gateway).await;
+    let (model_pick, effort) = chat_pick(&state.db, session_id).await;
+    let choice = model_choice_for_agent(
+        &state.db,
+        state.key_grants.as_ref(),
+        target.agent_id,
+        target.owner_id,
+        model_pick.as_deref(),
+        gateway,
+    )
+    .await;
     let platform = ModelChoice {
         provider: gateway.default_provider.clone(),
         model: gateway.default_model.clone(),
@@ -1893,7 +1903,28 @@ async fn turn_profile(
         platform: &platform,
         llm_base_url: &gateway.llm_gateway_base_url,
         hitl,
+        effort,
     })
+}
+
+/// The model and effort the session's owner picked for the chat
+/// (`PUT /api/chat/sessions/{id}/model`). A pick is a preference: one that cannot be read, or an
+/// effort that is none of the three stored values, is none, and the turn runs on the defaults.
+async fn chat_pick(db: &PgPool, session_id: &str) -> (Option<String>, Option<Effort>) {
+    let row = sqlx::query_as::<_, (Option<String>, Option<String>)>(
+        "SELECT desired_model, desired_effort FROM chat_sessions WHERE session_id = $1",
+    )
+    .bind(session_id)
+    .fetch_optional(db)
+    .await;
+    match row {
+        Ok(Some((model, effort))) => (model, effort.as_deref().and_then(Effort::parse)),
+        Ok(None) => (None, None),
+        Err(e) => {
+            tracing::warn!(session_id, error = %e, "harness profile: could not read the chat's model pick; using the defaults");
+            (None, None)
+        }
+    }
 }
 
 /// The sandbox's full env, rebuilt on every acquire from the stored token: its credentials and
