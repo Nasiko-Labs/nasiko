@@ -610,6 +610,7 @@ pub fn parse_node(output: &str) -> TestResults {
         let clean = strip_ansi(raw_line);
         let (indent, rest) = tap_indent_and_rest(clean.as_ref().trim_end());
 
+        // Stop at the container harness's stderr divider so runtime stderr never parses as TAP.
         if indent == 0 && rest == "--- stderr ---" {
             flush_pending(&mut pending, &mut results);
             break;
@@ -648,6 +649,7 @@ pub fn parse_node(output: &str) -> TestResults {
         if is_bail_out(rest) {
             break;
         }
+        // Reset subtest nesting when multiple concatenated TAP streams emit fresh `TAP version` lines.
         if indent == 0 && is_tap_version_line(rest) {
             stack.clear();
             continue;

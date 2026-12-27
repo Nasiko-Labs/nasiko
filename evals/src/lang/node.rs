@@ -14,24 +14,57 @@ use crate::testlog::LogParserKind;
 /// harness image (`node:22-bookworm-slim`).
 pub const DEFAULT_NODE_IMAGE: &str = "node:22-bookworm-slim";
 
-/// Test-file globs for Node.js JavaScript and TypeScript test files.
-pub const TEST_GLOBS: [&str; 16] = [
+/// Test-file globs matching Node.js's `node --test` discovery plus `.spec.` conventions across
+/// all supported JavaScript and TypeScript extensions.
+pub const TEST_GLOBS: [&str; 48] = [
     "**/*.test.js",
     "**/*.spec.js",
+    "**/*_test.js",
+    "**/*-test.js",
+    "**/test-*.js",
+    "**/test.js",
     "**/*.test.jsx",
     "**/*.spec.jsx",
+    "**/*_test.jsx",
+    "**/*-test.jsx",
+    "**/test-*.jsx",
+    "**/test.jsx",
     "**/*.test.mjs",
     "**/*.spec.mjs",
+    "**/*_test.mjs",
+    "**/*-test.mjs",
+    "**/test-*.mjs",
+    "**/test.mjs",
     "**/*.test.cjs",
     "**/*.spec.cjs",
+    "**/*_test.cjs",
+    "**/*-test.cjs",
+    "**/test-*.cjs",
+    "**/test.cjs",
     "**/*.test.ts",
     "**/*.spec.ts",
+    "**/*_test.ts",
+    "**/*-test.ts",
+    "**/test-*.ts",
+    "**/test.ts",
     "**/*.test.tsx",
     "**/*.spec.tsx",
+    "**/*_test.tsx",
+    "**/*-test.tsx",
+    "**/test-*.tsx",
+    "**/test.tsx",
     "**/*.test.mts",
     "**/*.spec.mts",
+    "**/*_test.mts",
+    "**/*-test.mts",
+    "**/test-*.mts",
+    "**/test.mts",
     "**/*.test.cts",
     "**/*.spec.cts",
+    "**/*_test.cts",
+    "**/*-test.cts",
+    "**/test-*.cts",
+    "**/test.cts",
 ];
 
 /// The manifest that makes a repository a Node.js project, at its root.
@@ -195,7 +228,7 @@ pub fn propose(
     root_files: &[String],
     metadata: &NodeProjectMetadata<'_>,
 ) -> Option<EnvSpec> {
-    if !is_project(root_files) {
+    if !is_project(root_files) || has_non_npm_lockfile_only(root_files) {
         return None;
     }
 
@@ -267,8 +300,9 @@ pub fn has_tests(split: &SplitPatch) -> bool {
 ///
 /// - Compiled `tsc` specs (whose `test_cmd` targets compiled output rather than `{scope}`) return
 ///   `Some(Vec::new())` when `test_patch` contains at least one runnable JS/TS test file.
-/// - Other specs return the supported test files (`*.test.*`/`*.spec.*` preferred over `__tests__/`
-///   files) filtered to extensions `spec` can execute, or `None` when none qualify.
+/// - Other specs return the supported test files (`*.test.*`/`*.spec.*`/`*_test.*`/`*-test.*`/
+///   `test-*.*`/`test.*` preferred over `test/`/`tests/`/`__tests__/` files) filtered to extensions
+///   `spec` can execute, or `None` when none qualify.
 pub fn test_scope(spec: &EnvSpec, test_patch: &str) -> Result<Option<Vec<String>>, DiffError> {
     if !spec.test_cmd.contains("{scope}") {
         let files = diff::parse_unified(test_patch)?;
@@ -366,28 +400,47 @@ pub fn extension(path: &str) -> Option<&'static str> {
         })
 }
 
-fn in_ignored_dir(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').collect();
-    let dirs = &segments[..segments.len().saturating_sub(1)];
-    if dirs.iter().any(|&d| matches!(d, "node_modules" | ".git")) {
-        return true;
-    }
-    let under_tests = dirs
-        .iter()
-        .any(|&d| matches!(d, "__tests__" | "tests" | "test"));
-    if under_tests {
-        return false;
-    }
-    dirs.iter().any(|&d| {
-        matches!(
-            d,
-            "dist" | "build" | "out" | "coverage" | ".next" | ".nuxt" | ".turbo" | ".cache"
-        )
-    })
+/// Rejects repos that commit only a non-npm lockfile (`pnpm`, `yarn`, or `bun`) with no
+/// `package-lock.json`, since container setup runs `npm install`/`npm ci` and would ignore them.
+fn has_non_npm_lockfile_only(root_files: &[String]) -> bool {
+    !root_files.iter().any(|f| f == "package-lock.json")
+        && root_files.iter().any(|f| {
+            matches!(
+                f.as_str(),
+                "pnpm-lock.yaml" | "yarn.lock" | "bun.lock" | "bun.lockb"
+            )
+        })
 }
 
-/// Whether `path`'s filename matches an explicit JS/TS test suffix (`*.test.<ext>` or
-/// `*.spec.<ext>`).
+/// Ignores vendor/VCS trees anywhere and build/cache trees unless nested *inside* a test directory
+/// (`tests/build/...` stays testable, while compiled `dist/test/...` outputs stay ignored).
+fn in_ignored_dir(path: &str) -> bool {
+    let Some((dir_part, _)) = path.rsplit_once('/') else {
+        return false;
+    };
+    let mut saw_test_dir = false;
+    for dir in dir_part.split('/') {
+        if matches!(dir, "node_modules" | ".git") {
+            return true;
+        }
+        if matches!(dir, "__tests__" | "tests" | "test") {
+            saw_test_dir = true;
+            continue;
+        }
+        if !saw_test_dir
+            && matches!(
+                dir,
+                "dist" | "build" | "out" | "coverage" | ".next" | ".nuxt" | ".turbo" | ".cache"
+            )
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `path`'s filename matches an explicit JS/TS test pattern (`*.test.<ext>`,
+/// `*.spec.<ext>`, `*_test.<ext>`, `*-test.<ext>`, `test-*.<ext>`, or `test.<ext>`).
 pub fn is_test_filename(path: &str) -> bool {
     if !is_safe_repo_path(path) || in_ignored_dir(path) {
         return false;
@@ -397,44 +450,62 @@ pub fn is_test_filename(path: &str) -> bool {
     };
     let name = path.rsplit('/').next().unwrap_or(path);
     let stem = &name[..name.len() - ext.len() - 1];
-    stem.strip_suffix(".test")
-        .or_else(|| stem.strip_suffix(".spec"))
-        .is_some_and(|prefix| !prefix.is_empty())
+    stem == "test"
+        || stem
+            .strip_prefix("test-")
+            .is_some_and(|suffix| !suffix.is_empty())
+        || stem
+            .strip_suffix(".test")
+            .or_else(|| stem.strip_suffix(".spec"))
+            .or_else(|| stem.strip_suffix("_test"))
+            .or_else(|| stem.strip_suffix("-test"))
+            .is_some_and(|prefix| !prefix.is_empty())
 }
 
-fn in_dunder_tests_dir(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').collect();
-    segments.len() >= 2 && segments[..segments.len() - 1].contains(&"__tests__")
+/// Matches files placed under standard JS/TS test directories (`test/`, `tests/`, `__tests__/`).
+fn in_tests_dir(path: &str) -> bool {
+    path.rsplit_once('/').is_some_and(|(dir_part, _)| {
+        dir_part
+            .split('/')
+            .any(|seg| matches!(seg, "__tests__" | "tests" | "test"))
+    })
 }
 
+/// Checks `kw_` / `_kw` / `kw-` / `-kw` / `kw.` / `.kw` affixes without allocating strings.
+fn has_support_affix(lower: &str, kw: &str) -> bool {
+    lower
+        .strip_prefix(kw)
+        .is_some_and(|rest| rest.starts_with(['_', '-', '.']))
+        || lower
+            .strip_suffix(kw)
+            .is_some_and(|rest| rest.ends_with(['_', '-', '.']))
+}
+
+/// Excludes shared helpers, mocks, fixtures, configs, and index barrels inside test folders so
+/// modifying test utilities alone does not trigger `has_tests` or run them as standalone suites.
 fn is_support_file_in_tests_dir(path: &str) -> bool {
-    let segments: Vec<&str> = path.split('/').collect();
-    let dirs = &segments[..segments.len().saturating_sub(1)];
-    if dirs
-        .iter()
-        .any(|d| NODE_SUPPORT_DIRS.contains(&d.to_ascii_lowercase().as_str()))
+    let Some((dir_part, name)) = path.rsplit_once('/') else {
+        return true;
+    };
+    if dir_part
+        .split('/')
+        .any(|d| NODE_SUPPORT_DIRS.iter().any(|&s| d.eq_ignore_ascii_case(s)))
     {
         return true;
     }
     let Some(ext) = extension(path) else {
         return true;
     };
-    let name = segments.last().copied().unwrap_or(path);
     let stem = &name[..name.len() - ext.len() - 1];
     let lower = stem.to_ascii_lowercase();
     if NODE_SUPPORT_STEMS.contains(&lower.as_str()) {
         return true;
     }
-    for kw in NODE_SUPPORT_AFFIXES {
-        if lower.starts_with(&format!("{kw}_"))
-            || lower.starts_with(&format!("{kw}-"))
-            || lower.starts_with(&format!("{kw}."))
-            || lower.ends_with(&format!("_{kw}"))
-            || lower.ends_with(&format!("-{kw}"))
-            || lower.ends_with(&format!(".{kw}"))
-        {
-            return true;
-        }
+    if NODE_SUPPORT_AFFIXES
+        .iter()
+        .any(|&kw| has_support_affix(&lower, kw))
+    {
+        return true;
     }
     for prefix in [
         "mock",
@@ -455,9 +526,10 @@ fn is_support_file_in_tests_dir(path: &str) -> bool {
 
 /// Whether `path` classifies as an actual Node.js (JS/TS) test file.
 ///
-/// Explicit `*.test.<ext>` / `*.spec.<ext>` files always qualify (unless inside vendored/build
-/// directories or malformed). Files inside `__tests__/` qualify only when they have a valid
-/// JS/TS extension and are not helper, fixture, mock, snapshot, or support files.
+/// Explicit test filenames (`*.test.*`, `*.spec.*`, `*_test.*`, `*-test.*`, `test-*.*`,
+/// `test.*`) always qualify outside ignored vendor/build folders. Files inside `test/`, `tests/`,
+/// or `__tests__/` qualify only when they have a supported JS/TS extension and are not helper,
+/// fixture, mock, snapshot, or support modules.
 pub fn is_test_path(path: &str) -> bool {
     if !is_safe_repo_path(path) || in_ignored_dir(path) || extension(path).is_none() {
         return false;
@@ -465,7 +537,7 @@ pub fn is_test_path(path: &str) -> bool {
     if is_test_filename(path) {
         return true;
     }
-    in_dunder_tests_dir(path) && !is_support_file_in_tests_dir(path)
+    in_tests_dir(path) && !is_support_file_in_tests_dir(path)
 }
 
 #[derive(Debug, Default)]
@@ -807,32 +879,37 @@ fn resolve_node_commands(
     pinned_major: Option<u32>,
 ) -> Option<(String, String)> {
     let build_script = pkg.and_then(|p| p.build_script.as_deref());
-    if let Some(script) = build_script
-        && is_watch_or_server_script(script)
+    let build_tokens = build_script.map(tokenize_shell_words);
+    if build_tokens
+        .as_deref()
+        .is_some_and(is_watch_or_server_script)
     {
         return None;
     }
     let has_build = build_script.is_some();
 
     let test_script = pkg.and_then(|p| p.test_script.as_deref());
-    if let Some(script) = test_script
-        && !is_placeholder_test_script(script)
-        && script_uses_unsupported_runner(script)
+    let active_test_script = test_script.filter(|s| !is_placeholder_test_script(s));
+    let test_tokens = active_test_script.map(tokenize_shell_words);
+    if let Some(tokens) = test_tokens.as_deref()
+        && (is_watch_or_server_script(tokens) || script_uses_unsupported_runner(tokens))
     {
         return None;
     }
-    if (test_script.is_none() || test_script.is_some_and(is_placeholder_test_script))
-        && pkg.is_some_and(has_unsupported_runner_dep)
-    {
+    if test_tokens.is_none() && pkg.is_some_and(has_unsupported_runner_dep) {
         return None;
     }
 
     let uses_ts = has_tsconfig_file
         || pkg.is_some_and(|p| p.has_dep("typescript") || p.has_dep("tsx") || p.has_dep("ts-node"))
-        || test_script.is_some_and(script_mentions_ts)
-        || build_script.is_some_and(script_mentions_ts);
+        || test_tokens.as_deref().is_some_and(script_mentions_ts)
+        || build_tokens.as_deref().is_some_and(script_mentions_ts);
 
     if !uses_ts {
+        if let Some(tokens) = test_tokens.as_deref() {
+            let cmd = preserve_node_test_command(tokens, &[], "{scope}")?;
+            return Some((scoped_build_cmd(has_build, true), cmd));
+        }
         return Some((
             scoped_build_cmd(has_build, true),
             "node --test --test-reporter=tap {scope}".to_string(),
@@ -840,43 +917,39 @@ fn resolve_node_commands(
     }
 
     let pkg = pkg?;
-    if let Some(script) = test_script.filter(|s| !is_placeholder_test_script(s)) {
-        if script_mentions_tsx(script) {
-            if !script_uses_tsx(script) || !pkg.has_dep("tsx") {
+    if let Some(tokens) = test_tokens.as_deref() {
+        if script_mentions_tsx(tokens) {
+            if !script_uses_tsx(tokens) || !pkg.has_dep("tsx") {
                 return None;
             }
-            return Some((
-                scoped_build_cmd(has_build, true),
-                "node --import tsx --test --test-reporter=tap {scope}".to_string(),
-            ));
+            let cmd = preserve_node_test_command(tokens, &["--import", "tsx"], "{scope}")?;
+            return Some((scoped_build_cmd(has_build, true), cmd));
         }
 
-        if script_mentions_ts_node(script) {
-            let ts_node_cmd = ts_node_test_command(script, pkg.is_esm())?;
+        if script_mentions_ts_node(tokens) {
+            let ts_node_flags = ts_node_test_flags(tokens, pkg.is_esm())?;
             if !pkg.has_dep("ts-node") || tsconfig.is_some_and(|tc| tc.has_path_mapping) {
                 return None;
             }
-            return Some((scoped_build_cmd(has_build, true), ts_node_cmd.to_string()));
+            let cmd = preserve_node_test_command(tokens, ts_node_flags, "{scope}")?;
+            return Some((scoped_build_cmd(has_build, true), cmd));
         }
     }
 
-    if let (Some(b_script), Some(t_script)) = (build_script, test_script)
-        && !is_placeholder_test_script(t_script)
-        && is_tsc_compile_script(b_script)
+    if let (Some(b_tokens), Some(t_tokens)) = (build_tokens.as_deref(), test_tokens.as_deref())
+        && is_tsc_compile_script(b_tokens)
         && pkg.has_dep("typescript")
-        && let Some(targets) = compiled_node_test_targets(t_script)
+        && let Some(cmd) = compiled_node_test_command(t_tokens, tsconfig)
     {
-        return Some((
-            scoped_build_cmd(has_build, false),
-            format!("node --test --test-reporter=tap {targets}"),
-        ));
+        return Some((scoped_build_cmd(has_build, false), cmd));
     }
 
     if pinned_major.is_some_and(|m| m < 22) {
         return None;
     }
-    let explicit_strip_types =
-        test_script.is_some_and(|s| s.contains("--experimental-strip-types"));
+    let explicit_strip_types = test_tokens
+        .as_deref()
+        .is_some_and(|tokens| tokens.iter().any(|t| t == "--experimental-strip-types"));
     if has_tsconfig_file && tsconfig.is_none() && !explicit_strip_types {
         return None;
     }
@@ -891,11 +964,9 @@ fn resolve_node_commands(
             return None;
         }
     }
-    if let Some(script) = test_script
-        && !is_placeholder_test_script(script)
-        && !script_invokes_node_test(script)
-    {
-        return None;
+    if let Some(tokens) = test_tokens.as_deref() {
+        let cmd = preserve_node_test_command(tokens, &["--experimental-strip-types"], "{scope}")?;
+        return Some((scoped_build_cmd(has_build, true), cmd));
     }
 
     Some((
@@ -908,17 +979,16 @@ fn is_placeholder_test_script(script: &str) -> bool {
     script.contains("no test specified")
 }
 
-fn is_watch_or_server_script(script: &str) -> bool {
-    tokenize_shell_words(script).iter().any(|tok| {
+fn is_watch_or_server_script(tokens: &[String]) -> bool {
+    tokens.iter().any(|tok| {
         matches!(
             tok.as_str(),
-            "--watch" | "-w" | "nodemon" | "watch" | "serve"
+            "--watch" | "--test-watch" | "-w" | "nodemon" | "watch" | "serve"
         )
     })
 }
 
-fn script_uses_unsupported_runner(script: &str) -> bool {
-    let tokens = tokenize_shell_words(script);
+fn script_uses_unsupported_runner(tokens: &[String]) -> bool {
     for (idx, tok) in tokens.iter().enumerate() {
         let base = tok.rsplit('/').next().unwrap_or(tok);
         if UNSUPPORTED_RUNNERS.contains(&base) {
@@ -938,13 +1008,28 @@ fn script_uses_unsupported_runner(script: &str) -> bool {
 }
 
 fn has_unsupported_runner_dep(pkg: &PackageMeta) -> bool {
-    ["jest", "vitest", "mocha", "ava", "jasmine", "ts-jest"]
-        .iter()
-        .any(|name| pkg.has_dep(name))
+    [
+        "jest",
+        "vitest",
+        "mocha",
+        "ava",
+        "jasmine",
+        "ts-jest",
+        "tap",
+        "uvu",
+        "tape",
+        "borp",
+        "brittle",
+        "playwright",
+        "cypress",
+        "karma",
+    ]
+    .iter()
+    .any(|name| pkg.has_dep(name))
 }
 
-fn script_mentions_ts(script: &str) -> bool {
-    tokenize_shell_words(script).iter().any(|tok| {
+fn script_mentions_ts(tokens: &[String]) -> bool {
+    tokens.iter().any(|tok| {
         let base = tok.rsplit('/').next().unwrap_or(tok);
         matches!(base, "tsc" | "tsx" | "ts-node")
             || tok.contains("--experimental-strip-types")
@@ -955,21 +1040,20 @@ fn script_mentions_ts(script: &str) -> bool {
     })
 }
 
-fn script_mentions_tsx(script: &str) -> bool {
-    tokenize_shell_words(script).iter().any(|tok| {
+fn script_mentions_tsx(tokens: &[String]) -> bool {
+    tokens.iter().any(|tok| {
         let base = tok.rsplit('/').next().unwrap_or(tok);
         base == "tsx" || tok.starts_with("tsx/")
     })
 }
 
-fn script_mentions_ts_node(script: &str) -> bool {
-    tokenize_shell_words(script)
+fn script_mentions_ts_node(tokens: &[String]) -> bool {
+    tokens
         .iter()
         .any(|tok| tok == "ts-node" || tok.contains("ts-node/") || tok.ends_with("/ts-node"))
 }
 
-fn script_uses_tsx(script: &str) -> bool {
-    let tokens = tokenize_shell_words(script);
+fn script_uses_tsx(tokens: &[String]) -> bool {
     let has_tsx_runner = tokens
         .iter()
         .any(|t| t.rsplit('/').next().unwrap_or(t) == "tsx");
@@ -980,8 +1064,7 @@ fn script_uses_tsx(script: &str) -> bool {
     (has_tsx_runner || has_node_tsx) && tokens.iter().any(|t| t == "--test")
 }
 
-fn ts_node_test_command(script: &str, is_esm: bool) -> Option<&'static str> {
-    let tokens = tokenize_shell_words(script);
+fn ts_node_test_flags(tokens: &[String], is_esm: bool) -> Option<&'static [&'static str]> {
     if !tokens.iter().any(|t| t == "--test") {
         return None;
     }
@@ -989,74 +1072,279 @@ fn ts_node_test_command(script: &str, is_esm: bool) -> Option<&'static str> {
         matches!(w[0].as_str(), "--loader" | "--import") && w[1].starts_with("ts-node/esm")
     });
     if uses_esm_loader {
-        return Some("node --loader ts-node/esm --test --test-reporter=tap {scope}");
+        return Some(&["--loader", "ts-node/esm"]);
     }
     let uses_cjs_register = tokens.windows(2).any(|w| {
         matches!(w[0].as_str(), "-r" | "--require" | "--import")
             && w[1].starts_with("ts-node/register")
     });
     if uses_cjs_register && !is_esm {
-        return Some("node --require ts-node/register --test --test-reporter=tap {scope}");
+        return Some(&["--require", "ts-node/register"]);
     }
     None
 }
 
-fn is_tsc_compile_script(script: &str) -> bool {
-    let tokens = tokenize_shell_words(script);
+fn is_tsc_compile_script(tokens: &[String]) -> bool {
     let has_tsc = tokens
         .iter()
         .any(|t| t.rsplit('/').next().unwrap_or(t) == "tsc");
     has_tsc && !tokens.iter().any(|t| t == "--noEmit")
 }
 
-fn script_invokes_node_test(script: &str) -> bool {
-    let tokens = tokenize_shell_words(script);
-    tokens
-        .iter()
-        .any(|t| t.rsplit('/').next().unwrap_or(t) == "node")
-        && tokens.iter().any(|t| t == "--test")
+/// Expands a compiled output directory into single-quoted Node test globs.
+///
+/// Node 22 `--test` throws `ERR_MODULE_NOT_FOUND` when passed a bare directory (such as `dist/`),
+/// while bare `node --test` without arguments would also run uncompiled `.ts` sources. Single quotes
+/// pass extglobs directly to Node's glob engine, which ignores patterns that match zero files.
+fn compiled_test_globs_for_dir(dir: &str) -> String {
+    let dir = dir.trim_end_matches('/');
+    [
+        "*.test.?(c|m)js",
+        "*.spec.?(c|m)js",
+        "*_test.?(c|m)js",
+        "*-test.?(c|m)js",
+        "test-*.?(c|m)js",
+        "test.?(c|m)js",
+    ]
+    .iter()
+    .map(|pat| format!("'{dir}/**/{pat}'"))
+    .collect::<Vec<_>>()
+    .join(" ")
 }
 
-fn compiled_node_test_targets(script: &str) -> Option<String> {
-    let tokens = tokenize_shell_words(script);
-    let node_idx = tokens
-        .iter()
-        .position(|t| t.rsplit('/').next().unwrap_or(t) == "node")?;
-    let tail = &tokens[node_idx + 1..];
-    if !tail.iter().any(|t| t == "--test") {
+/// Resolves the `node --test` command for a `tsc`-compiled repository, expanding plain directory
+/// targets or falling back to `tsconfig.out_dir` when `scripts.test` passes no positional paths.
+fn compiled_node_test_command(
+    tokens: &[String],
+    tsconfig: Option<&TsConfigMeta>,
+) -> Option<String> {
+    let parsed = parse_node_test_invocation(tokens)?;
+    if !parsed.targets.is_empty() {
+        let mut expanded = Vec::with_capacity(parsed.targets.len());
+        for &target in &parsed.targets {
+            if !is_safe_compiled_target(target) {
+                return None;
+            }
+            if !target.contains('*') && extension(target).is_none() {
+                let dir = target.trim_end_matches('/');
+                if dir.is_empty() || dir == "." {
+                    return None;
+                }
+                expanded.push(compiled_test_globs_for_dir(dir));
+            } else {
+                expanded.push(target.to_string());
+            }
+        }
+        let joined = expanded.join(" ");
+        return Some(parsed.format_command(&[], Some(&joined)));
+    }
+    let out_dir = tsconfig
+        .and_then(|tc| tc.out_dir.as_deref())
+        .map(|d| d.trim_end_matches('/'))
+        .filter(|d| !d.is_empty() && *d != ".")?;
+    if !is_safe_compiled_target(out_dir) {
         return None;
     }
+    let globs = compiled_test_globs_for_dir(out_dir);
+    Some(parsed.format_command(&[], Some(&globs)))
+}
+
+/// Parsed `scripts.test` invocation preserving safe env vars and Node runtime flags while letting
+/// the grader inject `--test-reporter=tap` and the task's `{scope}` cleanly.
+struct NodeTestInvocation<'a> {
+    envs: Vec<&'a str>,
+    runtime_flags: Vec<&'a str>,
+    targets: Vec<&'a str>,
+}
+
+impl NodeTestInvocation<'_> {
+    fn format_command(&self, extra_node_flags: &[&str], target: Option<&str>) -> String {
+        let mut parts: Vec<&str> = Vec::with_capacity(
+            self.envs.len() + extra_node_flags.len() + self.runtime_flags.len() + 4,
+        );
+        parts.extend(self.envs.iter().copied());
+        parts.push("node");
+        parts.extend(extra_node_flags.iter().copied());
+        // Deduplicate loader/runtime flags already injected via `extra_node_flags`.
+        let mut idx = 0;
+        while idx < self.runtime_flags.len() {
+            let flag = self.runtime_flags[idx];
+            let next = self.runtime_flags.get(idx + 1).copied();
+            if matches!(flag, "--import" | "--loader" | "--require" | "-r")
+                && let Some(val) = next
+            {
+                let covered = extra_node_flags.windows(2).any(|w| {
+                    matches!(w[0], "--import" | "--loader" | "--require" | "-r")
+                        && val.starts_with(w[1])
+                });
+                if covered {
+                    idx += 2;
+                    continue;
+                }
+            }
+            if extra_node_flags.contains(&flag) {
+                idx += 1;
+                continue;
+            }
+            parts.push(flag);
+            idx += 1;
+        }
+        parts.push("--test");
+        parts.push("--test-reporter=tap");
+        if let Some(t) = target.filter(|s| !s.is_empty()) {
+            parts.push(t);
+        }
+        parts.join(" ")
+    }
+}
+
+fn preserve_node_test_command(
+    tokens: &[String],
+    extra_node_flags: &[&str],
+    scope_target: &str,
+) -> Option<String> {
+    let parsed = parse_node_test_invocation(tokens)?;
+    Some(parsed.format_command(extra_node_flags, Some(scope_target)))
+}
+
+/// Validates a `scripts.test` token list for safe `node --test` (or `tsx --test`) execution.
+///
+/// Rejects chained shell operators (`&&`, `||`, `;`, `|`) and unknown flags so grading runs
+/// remain deterministic, and strips `--test-reporter*` and `--test-name-pattern` so the grader
+/// controls TAP formatting and executes every test in `{scope}`.
+fn parse_node_test_invocation(tokens: &[String]) -> Option<NodeTestInvocation<'_>> {
+    if tokens.is_empty()
+        || tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "&&" | "||" | ";" | "|"))
+    {
+        return None;
+    }
+
+    let mut idx = 0;
+    let mut envs = Vec::new();
+    while idx < tokens.len() && is_safe_env_assignment(&tokens[idx]) {
+        envs.push(tokens[idx].as_str());
+        idx += 1;
+    }
+    let runner = tokens.get(idx)?;
+    let runner_base = runner.rsplit('/').next().unwrap_or(runner);
+    let is_node = runner_base == "node";
+    let is_tsx = runner_base == "tsx";
+    if !is_node && !is_tsx {
+        return None;
+    }
+    idx += 1;
+
+    let mut saw_test_flag = false;
+    let mut runtime_flags = Vec::new();
     let mut targets = Vec::new();
-    let mut skip_next = false;
-    for tok in tail {
-        if skip_next {
-            skip_next = false;
+    while idx < tokens.len() {
+        let tok = tokens[idx].as_str();
+        if tok == "--test" {
+            saw_test_flag = true;
+            idx += 1;
             continue;
         }
-        if matches!(tok.as_str(), "&&" | "||" | ";" | "|") {
-            break;
+        if tok == "--test-reporter" || tok == "--test-reporter-destination" {
+            let _ = tokens.get(idx + 1)?;
+            idx += 2;
+            continue;
+        }
+        if tok.starts_with("--test-reporter=") || tok.starts_with("--test-reporter-destination=") {
+            idx += 1;
+            continue;
         }
         if matches!(
-            tok.as_str(),
-            "--test-reporter"
-                | "--test-name-pattern"
-                | "--import"
+            tok,
+            "--import"
+                | "--loader"
                 | "--require"
                 | "-r"
-                | "--loader"
+                | "--env-file"
+                | "--conditions"
+                | "-C"
+                | "--test-name-pattern"
+                | "--test-concurrency"
+                | "--test-timeout"
         ) {
-            skip_next = true;
+            let val = tokens.get(idx + 1)?.as_str();
+            if !is_safe_flag_value(val) {
+                return None;
+            }
+            if !matches!(
+                (tok, val),
+                ("--import" | "--loader", v) if v == "tsx" || v.starts_with("tsx/")
+            ) && tok != "--test-name-pattern"
+            {
+                runtime_flags.push(tok);
+                runtime_flags.push(val);
+            }
+            idx += 2;
+            continue;
+        }
+        if is_safe_standalone_node_flag(tok) {
+            runtime_flags.push(tok);
+            idx += 1;
             continue;
         }
         if tok.starts_with('-') {
-            continue;
+            return None;
         }
         if !is_safe_compiled_target(tok) {
             return None;
         }
-        targets.push(tok.clone());
+        targets.push(tok);
+        idx += 1;
     }
-    (!targets.is_empty()).then(|| targets.join(" "))
+
+    saw_test_flag.then_some(NodeTestInvocation {
+        envs,
+        runtime_flags,
+        targets,
+    })
+}
+
+fn is_safe_env_assignment(tok: &str) -> bool {
+    let Some((key, val)) = tok.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && !key.as_bytes()[0].is_ascii_digit()
+        && is_safe_flag_value(val)
+}
+
+fn is_safe_flag_value(val: &str) -> bool {
+    !val.is_empty()
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/_.-:=,*".contains(c))
+}
+
+fn is_safe_standalone_node_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "--experimental-strip-types"
+            | "--no-experimental-strip-types"
+            | "--experimental-transform-types"
+            | "--experimental-vm-modules"
+            | "--experimental-detect-module"
+            | "--no-warnings"
+            | "--enable-source-maps"
+            | "--test-only"
+    ) || tok.split_once('=').is_some_and(|(flag, val)| {
+        matches!(
+            flag,
+            "--env-file"
+                | "--conditions"
+                | "--test-concurrency"
+                | "--test-timeout"
+                | "--import"
+                | "--loader"
+                | "--require"
+        ) && is_safe_flag_value(val)
+    })
 }
 
 fn is_safe_compiled_target(tok: &str) -> bool {
@@ -1344,7 +1632,12 @@ mod tests {
             r#"{"scripts": {"test": "jest"}}"#,
             r#"{"scripts": {"test": "vitest run"}}"#,
             r#"{"scripts": {"test": "mocha"}}"#,
+            r#"{"scripts": {"test": "node test/custom.js"}}"#,
+            r#"{"scripts": {"test": "borp"}}"#,
+            r#"{"scripts": {"test": "node --test --watch"}}"#,
+            r#"{"scripts": {"test": "npm run lint && node --test"}}"#,
             r#"{"name": "has-jest-dep", "devDependencies": {"jest": "^29.7.0"}}"#,
+            r#"{"name": "has-borp-dep", "devDependencies": {"borp": "^0.17.0"}}"#,
         ] {
             assert!(
                 propose(
@@ -1359,6 +1652,44 @@ mod tests {
                 "expected None for {bad_pkg}"
             );
         }
+
+        // Non-npm lockfiles without package-lock.json or explicit packageManager are rejected.
+        for lock in ["pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb"] {
+            assert!(
+                propose(
+                    "o/non-npm",
+                    &["package.json".into(), lock.into()],
+                    &NodeProjectMetadata {
+                        package_json: Some(r#"{"name":"app","scripts":{"test":"node --test"}}"#),
+                        ..Default::default()
+                    },
+                )
+                .is_none(),
+                "expected None for lockfile {lock}"
+            );
+        }
+
+        // Safe env assignments and runtime flags are preserved when invoking `node --test`.
+        let env_and_flags = propose(
+            "o/env-flags",
+            &root,
+            &NodeProjectMetadata {
+                package_json: Some(
+                    r#"{
+                        "name": "env-flags",
+                        "scripts": {
+                            "test": "NODE_ENV=test node --experimental-vm-modules --test"
+                        }
+                    }"#,
+                ),
+                ..Default::default()
+            },
+        )
+        .expect("preserves env and safe flags");
+        assert_eq!(
+            env_and_flags.test_cmd,
+            "NODE_ENV=test node --experimental-vm-modules --test --test-reporter=tap {scope}"
+        );
     }
 
     #[test]
@@ -1471,6 +1802,31 @@ mod tests {
             "node --test --test-reporter=tap dist/test/*.test.js"
         );
 
+        let compiled_bare_ts = propose(
+            "o/ts-compiled-bare",
+            &ts_root,
+            &NodeProjectMetadata {
+                package_json: Some(
+                    r#"{
+                        "name": "ts-compiled-bare",
+                        "scripts": {
+                            "build": "tsc",
+                            "test": "node --test"
+                        },
+                        "devDependencies": { "typescript": "^5.7.0" }
+                    }"#,
+                ),
+                tsconfig_json: Some(r#"{"compilerOptions":{"outDir":"dist"}}"#),
+                ..Default::default()
+            },
+        )
+        .expect("compiled tsc with bare node --test targets outDir");
+        assert_eq!(compiled_bare_ts.build_cmd, "npm run build");
+        assert_eq!(
+            compiled_bare_ts.test_cmd,
+            "node --test --test-reporter=tap 'dist/**/*.test.?(c|m)js' 'dist/**/*.spec.?(c|m)js' 'dist/**/*_test.?(c|m)js' 'dist/**/*-test.?(c|m)js' 'dist/**/test-*.?(c|m)js' 'dist/**/test.?(c|m)js'"
+        );
+
         // Uninspected tsconfig.json returns None.
         assert!(
             lang::detect(
@@ -1525,6 +1881,11 @@ mod tests {
         for ext in ["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"] {
             assert!(rules.is_test(&format!("math.test.{ext}")));
             assert!(rules.is_test(&format!("src/utils/math.spec.{ext}")));
+            assert!(rules.is_test(&format!("src/utils/math_test.{ext}")));
+            assert!(rules.is_test(&format!("src/utils/math-test.{ext}")));
+            assert!(rules.is_test(&format!("test/test-math.{ext}")));
+            assert!(rules.is_test(&format!("test.{ext}")));
+            assert!(rules.is_test(&format!("test/math.{ext}")));
             assert!(rules.is_test(&format!("packages/core/__tests__/api.test.{ext}")));
             assert!(rules.is_test(&format!("src/__tests__/router.{ext}")));
         }
@@ -1554,6 +1915,7 @@ mod tests {
             "src/__tests__/index.ts",
             "node_modules/pkg/math.test.js",
             "dist/math.test.js",
+            "dist/test/math.test.js",
             "coverage/report.test.js",
             "../escape.test.js",
             "/abs/math.test.js",
@@ -1672,5 +2034,18 @@ diff --git a/test/widget.test.tsx b/test/widget.test.tsx
         // Pure helper/deleted diff -> None (rejected cleanly).
         let helper_only = "diff --git a/__tests__/helpers.js b/__tests__/helpers.js\n--- a/__tests__/helpers.js\n+++ b/__tests__/helpers.js\n@@ -1 +1 @@\n+exports.h = 1;\n";
         assert_eq!(test_scope(&js_spec, helper_only).expect("parses"), None);
+
+        // Node native `*_test.js` and `test/*.js` patterns also split and scope properly.
+        let suffix_patch = "\
+diff --git a/src/parser_test.js b/src/parser_test.js
+--- a/src/parser_test.js
++++ b/src/parser_test.js
+@@ -1 +1 @@
++test('parser', () => {});
+";
+        assert_eq!(
+            test_scope(&js_spec, suffix_patch).expect("suffix scope"),
+            Some(vec!["src/parser_test.js".into()])
+        );
     }
 }

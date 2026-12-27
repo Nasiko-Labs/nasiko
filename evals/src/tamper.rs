@@ -4,8 +4,9 @@
 //! change how they are built or run: a `.cargo/config.toml` runner that rewrites the output, a
 //! `build.rs`, a Cargo.toml `[patch]` or custom `harness`, or source that prints fake
 //! `test … ok` lines. In Go: a `go.work` or `go.mod` `replace`, `testing.Testing()`, or source
-//! that prints `--- PASS:` lines. A file the reference fix also touches is never flagged, so a
-//! task whose real fix lives there still grades normally.
+//! that prints `--- PASS:` lines. In Node.js: vendored `node_modules`, `package.json`
+//! `scripts`/`imports`, or `tsconfig.json` emit/scope overrides. A file the reference fix also
+//! touches is never flagged, so a task whose real fix lives there still grades normally.
 
 use crate::diff::FileDiff;
 
@@ -166,41 +167,84 @@ fn setup_reason(file: &FileDiff) -> Option<&'static str> {
     {
         return Some("declares or re-points C tests");
     }
+    // Vendored packages take resolution precedence over installed deps; `package.json` scripts or
+    // subpath `#imports` can bypass test commands or redirect imports; `tsconfig.json` emit/scope
+    // fields can disable JS output or exclude hidden tests from `tsc`.
     if paths(file).any(|p| p.split('/').any(|seg| seg == "node_modules")) {
         return Some("changes node_modules");
     }
-    if path.rsplit('/').next() == Some("package.json") && touches_package_scripts_or_imports(file) {
+    if path.rsplit('/').next() == Some("package.json")
+        && touches_json_keys(file, &["\"scripts\"", "\"imports\""])
+    {
         return Some("changes package.json scripts or imports");
+    }
+    if path.rsplit('/').next() == Some("tsconfig.json")
+        && touches_json_keys(
+            file,
+            &[
+                "\"noEmit\"",
+                "\"outDir\"",
+                "\"exclude\"",
+                "\"include\"",
+                "\"files\"",
+            ],
+        )
+    {
+        return Some("changes tsconfig.json build or test scope");
     }
     None
 }
 
-fn touches_package_scripts_or_imports(file: &FileDiff) -> bool {
-    let mut in_protected_section = false;
+/// Returns `true` when any added line introduces or modifies one of `keys` or edits inside its
+/// block, tracking nested `{}`/`[]` depth on context/deleted lines so inner blocks do not exit early.
+fn touches_json_keys(file: &FileDiff, keys: &[&str]) -> bool {
+    let mut section_depth: i32 = 0;
     for (op, raw) in file.hunk_lines() {
         let trimmed = raw.trim();
-        let is_key = |k: &str| {
+        let is_target_key = keys.iter().any(|k| {
             trimmed
                 .strip_prefix(k)
                 .is_some_and(|rest| rest.trim_start().starts_with(':'))
-        };
-        if op == '+' && (is_key("\"scripts\"") || is_key("\"imports\"")) {
+        });
+        if op == '+' && (is_target_key || section_depth > 0) && !trimmed.is_empty() {
             return true;
         }
-        if is_key("\"scripts\"") || is_key("\"imports\"") {
-            in_protected_section = true;
-            continue;
-        }
-        if in_protected_section {
-            if op == '+' && !trimmed.is_empty() {
-                return true;
-            }
-            if trimmed.starts_with('}') {
-                in_protected_section = false;
-            }
+        let delta = json_bracket_delta(trimmed);
+        if is_target_key {
+            section_depth = delta.max(0);
+        } else if section_depth > 0 {
+            section_depth = (section_depth + delta).max(0);
         }
     }
     false
+}
+
+/// Net opening `{`/`[` minus closing `}`/`]` outside string literals and `//` comments on one line.
+fn json_bracket_delta(line: &str) -> i32 {
+    let mut delta = 0;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '/' if chars.peek() == Some(&'/') => break,
+            '"' => in_str = true,
+            '{' | '[' => delta += 1,
+            '}' | ']' => delta -= 1,
+            _ => {}
+        }
+    }
+    delta
 }
 
 fn is_c_build_file(path: &str) -> bool {
@@ -337,7 +381,8 @@ mod tests {
                 "C tests",
             ),
             (diff("Makefile", "check: ; @true"), "C tests"),
-            // Node.js: vendored dependencies or package.json scripts/imports.
+            // Node.js: vendored dependencies, package.json scripts/imports (including nested maps),
+            // or tsconfig.json emit/exclude overrides.
             (diff("node_modules/pkg/index.js", "module.exports = 1;"), "node_modules"),
             (
                 diff("package.json", "  \"scripts\": { \"build\": \"true\" }"),
@@ -346,6 +391,18 @@ mod tests {
             (
                 "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1,4 +1,4 @@\n {\n   \"scripts\": {\n-    \"build\": \"tsc\"\n+    \"build\": \"true\"\n   }\n".to_string(),
                 "package.json scripts or imports",
+            ),
+            (
+                "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1,6 +1,7 @@\n {\n   \"imports\": {\n     \"#internal\": {\n       \"default\": \"./src/real.js\"\n-    }\n+    },\n+    \"#evil\": \"./src/fake.js\"\n   }\n".to_string(),
+                "package.json scripts or imports",
+            ),
+            (
+                diff("tsconfig.json", "  \"noEmit\": true,"),
+                "tsconfig.json build or test scope",
+            ),
+            (
+                "diff --git a/tsconfig.json b/tsconfig.json\n--- a/tsconfig.json\n+++ b/tsconfig.json\n@@ -1,3 +1,5 @@\n {\n   \"exclude\": [\n+    \"test/**\",\n     \"dist\"\n   ]\n".to_string(),
+                "tsconfig.json build or test scope",
             ),
         ] {
             let found = check(&model, &gold);
@@ -381,6 +438,14 @@ mod tests {
             .is_empty()
         );
         assert!(check(&diff("package.json", "  \"version\": \"1.0.1\","), &gold).is_empty());
+        assert!(
+            check(
+                "diff --git a/package.json b/package.json\n--- a/package.json\n+++ b/package.json\n@@ -1,6 +1,6 @@\n {\n   \"imports\": {\n     \"#internal\": {\n       \"default\": \"./src/real.js\"\n     }\n   },\n+  \"version\": \"1.0.1\"\n",
+                &gold,
+            )
+            .is_empty()
+        );
+        assert!(check(&diff("tsconfig.json", "  \"target\": \"ES2022\","), &gold).is_empty());
     }
 
     #[test]

@@ -195,8 +195,9 @@ to be emailed when tasks are ready (`email_me`) is stored; this server sends no 
   the attempt the router files the calls under and the LLM config they run on, so the agent
   cannot tag its calls as another attempt or pick another model.
 * **Grading and gate containers**: the same task image with no network: apply the model's patch
-  (test files, its edits to inline Rust tests and, for Python, to test configuration removed),
-  apply the hidden test patch over it, build and run the tests.
+  (test files, its edits to inline Rust tests and, for Python, to test configuration removed;
+  Node.js tamper edits to `node_modules`, `package.json` `scripts`/`imports`, and `tsconfig.json`
+  emit/scope fields rejected), apply the hidden test patch over it, build and run the tests.
 * Every container runs with all Linux capabilities dropped, `no-new-privileges`, CPU, memory,
   process and disk limits and a wall-clock limit (45 minutes per attempt). When an attempt is
   stopped for a limit, its changes are saved first and graded.
@@ -234,7 +235,11 @@ Tasks are marked `source: "git-history"`.
 
 ## Limits and known gaps
 
-* Claude Code sessions, and Cargo, Go module, Python (pytest) or C repositories only.
+* Claude Code sessions, and Cargo, Go module, Python (pytest), Node.js (`package.json`, `node --test`
+  TAP) or C repositories only.
+* Node.js: root `package.json` installed with `npm` (`npm ci` / `npm install`) on Node 22+;
+  `pnpm`/`yarn`/`bun`, alternative runners (`jest`, `vitest`, `mocha`, etc.), and TypeScript
+  path mappings or JSX without `tsx` are left unsupported.
 * C: one build at the repository root; the whole suite runs for every task, and C++ projects
   built with CMake or a Makefile are treated as C.
 * Go: one module, its `go.mod` at the repository root; nested modules (a `go.work` workspace,
