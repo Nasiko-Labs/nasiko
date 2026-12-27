@@ -406,17 +406,16 @@ describe('a turn whose subagents work on after its answer', () => {
           await screen.findByText(CODING_BG_COMMANDS_REPLY, undefined, LONG)
         }
         // The turn is redrawn, its log folded, as it settles and again as its saved reply takes its place: open the
-        // log until its skill row is there.
+        // log until its skill row is there, and check the row in the same pass, before a later redraw can fold it.
         await waitFor(async () => {
           await openLaunchingLog()
-          expect(screen.getByTestId('skill-tag')).toBeInTheDocument()
+          const tag = screen.getByTestId('skill-tag')
+          expect(tag).toHaveTextContent(copy.coding.skillTag)
+          const row = tag.closest<HTMLElement>('[data-testid="tool-call"]')!
+          expect(within(row).getByText(CODING_SKILL)).toBeInTheDocument()
+          // Never folded into a group's sentence with the calls around it.
+          expect(row.closest('[data-testid="tool-group"]')).toBeNull()
         }, LONG)
-        const tag = screen.getByTestId('skill-tag')
-        expect(tag).toHaveTextContent(copy.coding.skillTag)
-        const row = tag.closest<HTMLElement>('[data-testid="tool-call"]')!
-        expect(within(row).getByText(CODING_SKILL)).toBeInTheDocument()
-        // Never folded into a group's sentence with the calls around it.
-        expect(row.closest('[data-testid="tool-group"]')).toBeNull()
       }
     },
   )

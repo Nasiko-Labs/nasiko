@@ -47,7 +47,6 @@ import {
   configWarnings,
   countText,
   duplicateName,
-  isNotSetUp,
   summarize,
   type ClearableField,
 } from './routing'
@@ -199,11 +198,7 @@ function Page({
   const filtered = sharedOnly
     ? []
     : source
-      ? rows.filter((r) =>
-          source === 'none'
-            ? isNotSetUp(r.read)
-            : r.read.state === 'ok' && r.read.routing.source === FILTER_SOURCE[source],
-        )
+      ? rows.filter((r) => r.read.state === 'ok' && r.read.routing.source === FILTER_SOURCE[source])
       : rows
   // A routing filter is about the viewer's own agents, so it leaves the shared ones out.
   const showShared = !source || sharedOnly

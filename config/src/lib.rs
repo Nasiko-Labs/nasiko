@@ -6,11 +6,13 @@ mod coding_agent_ingest;
 mod evals;
 mod harness_runs;
 mod preview;
+pub mod private_networks;
 mod seed_agents;
 pub use coding_agent_ingest::CodingAgentIngestConfig;
 pub use evals::EvalsConfig;
 pub use harness_runs::{HARNESS_RUN_MAX_SECS, HarnessRunLimits};
 pub use preview::PreviewDomain;
+pub use private_networks::{PrivateNetwork, parse_private_networks};
 pub use seed_agents::{SeedAgentSettings, parse_seed_agent_settings};
 
 /// Model for a platform task call (selector, titles, capability generation, MCP
@@ -59,10 +61,14 @@ mod task_model_tests {
 pub const DEFAULT_DELEGATION_AUDIENCE: &str = "nasiko-cp";
 
 fn nonempty_env(key: &str) -> Option<String> {
-    std::env::var(key)
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
+    trimmed_nonempty(std::env::var(key).ok())
+}
+
+/// A value with surrounding whitespace removed, or `None` when nothing is left. A
+/// secret written with `echo` keeps a trailing newline, and an API key sent as a header
+/// with one fails every request before it leaves the process.
+fn trimmed_nonempty(raw: Option<String>) -> Option<String> {
+    raw.map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
 /// `scheme://host[:port]` of a URL, or `None` when it has no scheme.
@@ -289,6 +295,12 @@ pub struct Config {
     /// Accepted clock difference, either way, between a phone's `signed_at` and the server on a
     /// signed decision or refresh proof.
     pub device_signature_skew_secs: i64,
+    /// What a push notification to a paired phone says about a new request (`PUSH_CONTENT`):
+    /// `full` (default: the agent's name and what it asks), `agent` (the agent's name only) or
+    /// `none` ("A request needs you"). The text passes through Apple's or Google's push service
+    /// and shows on a locked phone, so an install that must keep request text off them sets
+    /// `agent` or `none`. An unknown value is `full`, with a warning.
+    pub push_content: PushContent,
     /// `nasiko_hitl::dispatcher::DispatcherConfig`'s remaining tunables (the `mcp_tool`-origin
     /// resume dispatcher, `oss/hitl/src/dispatcher.rs`) — every comparable tunable elsewhere in
     /// this codebase goes through this single `Config` struct, and `hitl_request_ttl_days` right
@@ -549,6 +561,17 @@ pub struct Config {
     /// Turn it on only where every such user is trusted, e.g. an on-prem
     /// install whose external agents live on internal hosts.
     pub agent_allow_private_urls: bool,
+    /// Private address ranges, each with one port, that the MCP gateway may reach
+    /// (`MCP_PRIVATE_NETWORKS`, e.g. `10.20.0.0/16:8000,10.30.1.5:443`; default empty, which
+    /// keeps the gateway public-only). For MCP servers on the operator's own network. A bad
+    /// entry, or one overlapping loopback, link-local or cloud metadata space, fails startup
+    /// (`private_networks.rs`).
+    pub mcp_private_networks: Vec<PrivateNetwork>,
+    /// Path to a PEM bundle of extra CA certificates the MCP gateway trusts for connectors on
+    /// those private networks, alongside the public roots (`MCP_EXTRA_CA_BUNDLE`, default unset):
+    /// for internal MCP servers whose certificate a corporate CA issued. Public connectors never
+    /// use it. A file that is unreadable or holds no certificate fails startup.
+    pub mcp_extra_ca_bundle: Option<String>,
     /// Whether every new message the platform hands an agent carries the current date and time
     /// as its own text part (`AGENT_CONTEXT_CURRENT_TIME`, default on;
     /// `nasiko_types::agent_clock`). Off sends agent messages exactly as before.
@@ -565,6 +588,9 @@ pub struct Config {
 
     pub admin_username: String,
     pub admin_password: String,
+    /// Optional bootstrap token required by `POST /api/auth/initialize-admin` when set.
+    /// Maps to env var `NASIKO_BOOTSTRAP_TOKEN`.
+    pub bootstrap_token: Option<String>,
     /// Docker network to attach agent containers to.
     /// Set to the compose network name (e.g. `nasiko-cloud-rs_default`) when the
     /// server itself runs inside Docker so agents are reachable via container IP.
@@ -742,6 +768,9 @@ pub struct Config {
     /// (both per-user; the Helm chart's default seeds these plus Tavily, also
     /// `oauth2`).
     pub seed_connectors: String,
+    /// Whether the built-in catalog of well-known remote MCP servers is registered and shared at
+    /// boot (`BUILTIN_MCP_CATALOG`, default on). Off for an install with no outbound access.
+    pub builtin_mcp_catalog: bool,
     /// MCP tool search mode: `semantic` (embedding cosine, default), `keyword`
     /// (BM25 fallback), or `none` (eager fan-out, no search — rollback).
     pub mcp_tool_search_mode: String,
@@ -1004,6 +1033,7 @@ impl Config {
                 600,
             ),
             device_signature_skew_secs: env_parse("DEVICE_SIGNATURE_SKEW_SECS", 300),
+            push_content: PushContent::from_env(std::env::var("PUSH_CONTENT").ok().as_deref()),
             // Defaults match `nasiko_hitl::dispatcher::DispatcherConfig::default()` exactly, so
             // an unset env var changes nothing.
             hitl_resume_poll_interval_secs: env_parse("HITL_RESUME_POLL_INTERVAL_SECS", 5),
@@ -1125,6 +1155,11 @@ impl Config {
                 .transpose()
                 .map_err(anyhow::Error::msg)?,
             agent_allow_private_urls: env_bool("AGENT_ALLOW_PRIVATE_URLS", false),
+            mcp_private_networks: parse_private_networks(
+                std::env::var("MCP_PRIVATE_NETWORKS").ok().as_deref(),
+            )
+            .map_err(anyhow::Error::msg)?,
+            mcp_extra_ca_bundle: nonempty_env("MCP_EXTRA_CA_BUNDLE"),
             agent_current_time: env_bool("AGENT_CONTEXT_CURRENT_TIME", true),
             oidc_issuer_url: std::env::var("OIDC_ISSUER_URL")
                 .ok()
@@ -1152,10 +1187,11 @@ impl Config {
 
             admin_username: env_or("ADMIN_USERNAME", "admin"),
             admin_password: required_env("ADMIN_PASSWORD")?,
+            bootstrap_token: nonempty_env("NASIKO_BOOTSTRAP_TOKEN"),
 
-            composio_api_key: std::env::var("COMPOSIO_API_KEY")
-                .ok()
-                .filter(|s| !s.is_empty()),
+            // Trimmed: a key pasted into a Secret often carries a trailing newline, which
+            // makes every Composio request fail to build (`x-api-key` is not a valid header).
+            composio_api_key: nonempty_env("COMPOSIO_API_KEY"),
             composio_base_url: env_or("COMPOSIO_BASE_URL", "https://backend.composio.dev"),
             composio_webhook_secret: std::env::var("COMPOSIO_WEBHOOK_SECRET")
                 .ok()
@@ -1204,6 +1240,7 @@ impl Config {
                 .filter(|s| !s.is_empty())
                 .collect(),
             seed_connectors: env_or("SEED_CONNECTORS", ""),
+            builtin_mcp_catalog: env_bool("BUILTIN_MCP_CATALOG", true),
             mcp_tool_search_mode: env_or("MCP_TOOL_SEARCH_MODE", "semantic"),
             mcp_tool_search_tool_limit: env_parse("MCP_TOOL_SEARCH_TOOL_LIMIT", 15),
             mcp_tool_search_meta_limit: env_parse("MCP_TOOL_SEARCH_META_LIMIT", 10),
@@ -1632,6 +1669,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_secret_from_env_loses_its_trailing_newline() {
+        assert_eq!(
+            trimmed_nonempty(Some("ak_example\n".to_string())),
+            Some("ak_example".to_string())
+        );
+        assert_eq!(trimmed_nonempty(Some(" \r\n".to_string())), None);
+        assert_eq!(trimmed_nonempty(None), None);
+    }
+
+    #[test]
     fn an_unset_startup_budget_is_the_default_silently() {
         assert_eq!(parse_agent_startup_budget(None), (120, None));
         assert_eq!(parse_agent_startup_budget(Some(" 300 ")), (300, None));
@@ -1879,5 +1926,34 @@ mod storage_provider_tests {
         // A typo must not silently waive the S3 requirement — the provider
         // parser is what reports it.
         assert!(uses_s3_storage("azureblob"));
+    }
+}
+
+/// `PUSH_CONTENT`: how much of a request a push notification carries. See `Config::push_content`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PushContent {
+    /// The agent's name and the request's own one-line summary.
+    #[default]
+    Full,
+    /// The agent's name, and a fixed line for what kind of request it is.
+    Agent,
+    /// A fixed line only.
+    None,
+}
+
+impl PushContent {
+    pub fn from_env(value: Option<&str>) -> Self {
+        match value.map(str::trim) {
+            None | Some("") | Some("full") => Self::Full,
+            Some("agent") => Self::Agent,
+            Some("none") => Self::None,
+            Some(other) => {
+                tracing::warn!(
+                    value = other,
+                    "PUSH_CONTENT is not full, agent or none; using full"
+                );
+                Self::Full
+            }
+        }
     }
 }

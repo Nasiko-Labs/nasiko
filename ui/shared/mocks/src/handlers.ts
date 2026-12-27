@@ -89,7 +89,6 @@ import {
   listSecrets,
   deleteSecret,
   managedCustom,
-  listManagedCustom,
   myChoice,
   patchRouting,
   touchSecret,
@@ -107,11 +106,24 @@ import {
   chatHandlers,
   chatMockMessages,
   chatMockListRows,
+  chatMockOpenCodingSession,
+  chatMockStartCodingTurn,
+  chatMockSteer,
+  chatMockStopSubagent,
+  chatMockSubagent,
   chatMockRows,
   ensureChatSeed,
   resetChatMock,
   type ChatMockContext,
 } from './chatStore'
+import {
+  codingSessionHandle,
+  codingSessionsHandlers,
+  codingSessionsMockState,
+  resetCodingSessionsMock,
+  seedCodingSession,
+  type CodingSessionsCtx,
+} from './codingSessions'
 import {
   advanceBuild,
   buildDeployState,
@@ -178,7 +190,23 @@ const setLoggedIn = (value: boolean) => {
  * - `waiting`: the opt-in pending requests (§5.11); `pending-fail` fails every poll, `pending-flaky` answers
  *   once, fails the next 3 polls, then works again (DX3).
  * - `transcribe-unconfigured`: dictation's `POST /api/transcribe` answers 503, as a server without an OpenAI key does.
+ * - `coding-off`: coding sessions switched off (`HARNESS_SESSIONS_ENABLED`): no harnesses, opens refused 403; and
+ *   `coding-not-ready`: on but unable to run (no `AGENT_JWT_SECRET` or sandbox provider): no harnesses, opens 503
+ *   (mocks/codingSessions.ts).
+ * - `coding-session`: a seeded Codex session with a past: one turn done, a repository, its sandbox asleep and its
+ *   harness agent parked (mocks/codingSessions.ts `seedCodingSession`); `coding-turn-running` adds a second turn
+ *   already running when the page loads, slowed to about 20 s, which only `tasks/resubscribe` shows; and
+ *   `coding-agents-working` adds a turn whose two subagents work on after its answer (`coding-background`), so their
+ *   background phase runs as the page loads; `coding-turn-failed` adds two failed turns, one whose error was saved
+ *   (`coding_agent.turn_error` on an empty row) and the newest with nothing saved, the session saying it ended.
  */
+/** The seeded coding session is on: alone, or with a turn running in it. */
+const codingSeeded = () =>
+  hasVariant('coding-session') ||
+  hasVariant('coding-turn-running') ||
+  hasVariant('coding-agents-working') ||
+  hasVariant('coding-turn-failed')
+
 /** `/api/agents/<segment>` routes that aren't an agent id (`agents/mod.rs` router). */
 const AGENTS_STATIC = new Set(['uploads', 'deployments', 'external'])
 
@@ -191,6 +219,12 @@ export const CHAT_PAGE_VARIANTS = [
   'pending-fail',
   'pending-flaky',
   'transcribe-unconfigured',
+  'coding-off',
+  'coding-not-ready',
+  'coding-session',
+  'coding-turn-running',
+  'coding-agents-working',
+  'coding-turn-failed',
 ] as const
 
 /**
@@ -476,10 +510,7 @@ const orgAdmin = () =>
 /** An edition's mocks may keep their own session (`configureMocks({ session })`); null: the viewer. */
 let editionSession: (() => SessionUser) | null = null
 function sessionUser(): SessionUser {
-  return editionSession ? editionSession() : actor()
-}
-/** The viewer (the persona) with /api/me's flags for the seed admin: whom the agent routes judge, in every edition. */
-function actor(): SessionUser {
+  if (editionSession) return editionSession()
   const v = viewer()
   // The seed admin's flag follows `?superuser=0` / configureMocks({ superuser }) (v1c DX2).
   const su = v.id === ADMIN_ID ? superuser() : v.is_superuser
@@ -492,8 +523,6 @@ function actor(): SessionUser {
 }
 /** `AuthService::can_manage_users`: superuser or an admin role. */
 const managesUsers = (u: SessionUser) => u.is_superuser || u.role === 'admin'
-/** `AuthService::manages_all_resources` (Track C): the same rule off a shared plane, and OSS has no shared plane. */
-const managesAll = managesUsers
 
 /** The signed-in user as `custom_providers::usable_by` sees them. */
 function providerViewer(): ProviderViewer {
@@ -566,6 +595,8 @@ const getAgents = (): AgentsState => {
     const built = buildAgentsState(getSeed(), getHarnessSeed(), nowFn())
     const size = hasVariant('fleet-1000') ? 1000 : hasVariant('fleet-100') ? 100 : 0
     agentsState = freshlyImported(size ? withFleetSize(built, size) : built)
+    // The seeded coding session's harness agent is the agents' too, whichever is read first (`coding-session`).
+    if (codingSeeded()) ensureChatSeed(chatCtx)
   }
   // Uploads that finished since the last read change their agent rows (plans/feat-deploy.md §9).
   if (deployState?.pending.length) settleUploads(deployState, agentsState, nowFn())
@@ -786,6 +817,7 @@ export function resetAgentsMock() {
   codingAgentsState = null
   resetOptimizationMock()
   resetSessionModesMock()
+  resetCodingSessionsMock()
   resetEvalsMock()
   resetChatMock()
   resetOverviewMock()
@@ -970,6 +1002,27 @@ function sseStream(lines: string[], closeMessage: string): ReadableStream<Uint8A
   })
 }
 
+/** The coding-sessions mock's view of the others (mocks/codingSessions.ts): the chat mock's user, the agents, the chats. */
+const codingCtx: CodingSessionsCtx = {
+  loggedIn: () => loggedIn,
+  unauthorized: () => unauthorized(),
+  now: () => nowFn(),
+  userId: () => chatCtx.userId(),
+  agents: () => getAgents().agents,
+  openChat: (session) => chatMockOpenCodingSession(chatCtx, session),
+  hasVariant: (v) => hasVariant(v as MockVariant),
+  ensureSeed: () => {
+    if (codingSeeded()) ensureChatSeed(chatCtx)
+  },
+  // `coding-agents-working`'s turn answers at once: its background phase is what runs on.
+  startTurn: (sessionId, text, scenario) =>
+    void chatMockStartCodingTurn(sessionId, text, scenario ? 0 : undefined, scenario),
+  // The background phase's subagents (chatStore.ts): stopping one, and what its transcript is read from.
+  stopSubagent: chatMockStopSubagent,
+  subagent: chatMockSubagent,
+  steer: chatMockSteer,
+}
+
 export const handlerGroups: Record<Mockable, HttpHandler[]> = {
   // The proposed agent event log (mocks/events.ts), before the agents routes it sits under.
   events: eventHandlers({
@@ -1086,7 +1139,17 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
   'session-modes': sessionModesHandlers({
     loggedIn: () => loggedIn,
     unauthorized: () => unauthorized(),
+    codingSession: (id) => {
+      const view = codingSessionsMockState().sessions.find((s) => s.session_id === id)
+      return view
+        ? { harness: view.harness ?? '', desiredMode: view.desired_mode ?? null }
+        : undefined
+    },
+    harnessOfAgent: (id) => getAgents().agents.find((a) => a.id === id)?.harness_id ?? undefined,
   }),
+  // Coding sessions (oss/server/src/sessions/routes.rs; mocks/codingSessions.ts): the harness catalog, opening a
+  // session (the caller's harness agent in the agents mock, its chat in the chat mock) and reading one back.
+  'coding-sessions': codingSessionsHandlers(codingCtx),
   // Coding-agent sync progress (`coding_agent_onboarding.rs`: bare JSON, plain-text errors) and the desktop app's
   // own `/__nasiko/coding-agents/*` (a 404 unless a desktop variant is on).
   'coding-agents': codingAgentsHandlers({
@@ -1170,7 +1233,6 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         username: v.username,
         is_superuser: v.is_superuser,
         ...(v.role ? { role: v.role } : {}),
-        manages_all_resources: managesAll(v),
       })
     }),
     http.post('/api/auth/login', async ({ request }) => {
@@ -1259,7 +1321,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       const a = findAgent(String(prm.id))
       // get_one: a bare 404 with an empty body for unknown and deleted agents.
       if (!a) return new HttpResponse(null, { status: 404 })
-      const body = detailBody(a, canManage(a), canChangeCode(a), canInvoke(a))
+      const body = detailBody(a, canManage(a))
       // Partial-live mode: the seed admin's agents are the live user's (as in the `owner=` list above).
       return envelope(
         personaLocked && liveOwner && a.owner_id === ADMIN_ID
@@ -1278,18 +1340,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
         compress_enabled?: boolean
         minimal_code_enabled?: boolean
         parking_policy?: string
-        image?: string
-        version?: string
-        activate_version?: boolean
-        url?: string
       }
-      // Track C: these fields change what the agent runs, so they are its owner's or a superuser's.
-      const code =
-        body.image !== undefined ||
-        body.version !== undefined ||
-        body.activate_version === true ||
-        body.url !== undefined
-      if (code && !canChangeCode(a)) return codeChangeRefused()
       if (
         body.parking_policy !== undefined &&
         body.parking_policy !== 'auto' &&
@@ -1340,7 +1391,7 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       })
     }),
     http.post('/api/agents/:id/rollback', async ({ params: prm, request }) => {
-      const a = managed(String(prm.id), true)
+      const a = managed(String(prm.id))
       if (a instanceof Response) return a
       const body = (await request.json().catch(() => ({}))) as { target_version?: string }
       const target = a.versions.find((v) => v.version === body.target_version)
@@ -2219,32 +2270,20 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
     // custom_providers.rs: register and test for anyone (a non-superuser's URL must be public); the list (never
     // the key) holds the caller's own, and for a superuser other superusers' (`usable_by`); edit, delete and sync
     // for its creator or a superuser (`managed`: 403).
-    http.get('/api/custom-providers', ({ request }) =>
-      routed(() => {
-        // Track C: every provider the caller manages; 403 without `manages_all_resources`.
-        if (new URL(request.url).searchParams.get('scope') === 'managed') {
-          if (!managesAll(sessionUser())) throw new MockHttpError(403, 'requires a workspace admin')
-          return envelope(
-            listManagedCustom(
-              getRouter(),
-              mayManageCustom,
-              (id) => getHarnessSeed().users.find((u) => u.id === id)?.username ?? null,
-            ),
-          )
-        }
-        return envelope(
-          listCustom(getRouter(), providerViewer()).map((c) => ({
-            ...c,
-            can_manage: mayManageCustom(c),
-            ...(hasVariant('router-price-gate')
+    http.get('/api/custom-providers', () =>
+      routed(() =>
+        envelope(
+          listCustom(getRouter(), providerViewer()).map((c) =>
+            hasVariant('router-price-gate')
               ? {
+                  ...c,
                   last_pricing_sync_status: 'failed',
                   last_pricing_sync_error: 'price book unreachable',
                 }
-              : {}),
-          })),
-        )
-      }),
+              : c,
+          ),
+        ),
+      ),
     ),
     http.post('/api/custom-providers', async ({ request }) => {
       const body = (await request.json().catch(() => ({}))) as { base_url?: string }
@@ -2285,23 +2324,9 @@ export const handlerGroups: Record<Mockable, HttpHandler[]> = {
       })
     }),
     http.patch('/api/custom-providers/:id', async ({ params: prm, request }) => {
-      const body = (await request.json().catch(() => ({}))) as {
-        base_url?: string
-        api_key?: string
-      }
+      const body = (await request.json().catch(() => ({}))) as { base_url?: string }
       return routed(() => {
-        const p = manageCustom(String(prm.id))
-        // Track C: anyone but its creator, superusers included, sends the key with a new base URL.
-        if (
-          body.base_url !== undefined &&
-          body.base_url !== p.base_url &&
-          p.created_by !== sessionUser().id &&
-          !body.api_key
-        )
-          throw new MockHttpError(400, 'changing base_url needs api_key', {
-            error: 'changing base_url needs api_key',
-            code: 'api_key_required',
-          })
+        manageCustom(String(prm.id))
         publicEndpoint(body.base_url)
         return envelope(updateCustom(getRouter(), String(prm.id), body as never))
       })
@@ -2402,47 +2427,18 @@ function findAgent(ref: string): MockAgent | undefined {
   return getAgents().agents.find((a) => !a.deleted && (a.id === ref || a.name === ref))
 }
 
-/** Whether a user is a superuser as /api/me would say it: the seed admin's flag follows `?superuser=0`. */
-function isSuperuserId(id: string): boolean {
-  if (id === ADMIN_ID) return superuser()
-  return !!getHarnessSeed().users.find((u) => u.id === id)?.is_superuser
-}
-
-/**
- * acl.rs can_manage_agent (Track C): the owner, a superuser, or a workspace manager on an agent that is neither a
- * harness agent nor a superuser's. The signed-in user is the seed admin (superuser) by default.
- */
+/** acl.rs can_manage_agent: owner or superuser. The mock viewer is the seed admin (superuser) by default. */
 function canManage(a: MockAgent): boolean {
-  const me = actor()
-  if (me.is_superuser || a.owner_id === me.id) return true
-  return managesAll(me) && a.harness === null && !isSuperuserId(a.owner_id)
-}
-
-/** acl.rs can_change_agent_code: a new version, an activation, a roll back or a URL is the owner's or a superuser's. */
-function canChangeCode(a: MockAgent): boolean {
-  const me = actor()
+  const me = viewer()
   return me.is_superuser || a.owner_id === me.id
 }
 
-/** `can_access_agent` for the signed-in user: managing an agent is not calling it. */
-function canInvoke(a: MockAgent): boolean {
-  const me = actor()
-  return me.is_superuser || a.owner_id === me.id || a.is_public || a.userGrants.includes(me.id)
-}
-
-const codeChangeRefused = () =>
-  HttpResponse.json(
-    { error: "only the agent's owner can change its code", code: 'code_change_not_allowed' },
-    { status: 403 },
-  )
-
-/** The agent, or the response a manage-only route sends instead; `code`: a route that changes its code. */
-function managed(ref: string, code = false): MockAgent | Response {
+/** The agent, or the response a manage-only route sends instead. */
+function managed(ref: string): MockAgent | Response {
   if (!loggedIn) return unauthorized()
   const a = findAgent(ref)
   if (!a) return new HttpResponse(null, { status: 404 })
   if (!canManage(a)) return new HttpResponse(null, { status: 403 })
-  if (code && !canChangeCode(a)) return codeChangeRefused()
   return a
 }
 
@@ -2471,15 +2467,9 @@ function routed(fn: () => Response, superuserOnly = false): Response {
   }
 }
 
-/** custom_providers.rs `managed` (Track C): the creator, a superuser, or a manager on a provider no superuser made. */
-function mayManageCustom(p: { created_by?: string }): boolean {
-  const me = sessionUser()
-  if (me.is_superuser || p.created_by === me.id) return true
-  return managesAll(me) && !!p.created_by && !isSuperuserId(p.created_by)
-}
-
 function manageCustom(id: string) {
-  return managedCustom(getRouter(), id, mayManageCustom)
+  const me = sessionUser()
+  managedCustom(getRouter(), id, me.id, me.is_superuser)
 }
 
 /** custom_providers.rs `check_endpoint`: a non-superuser's base URL must be public. The server resolves the host;
@@ -2499,12 +2489,11 @@ function publicEndpoint(url: string | undefined) {
     )
 }
 
-/** agents/llm_config.rs `agent_owner_or_reject`: 404 unknown, 403 "not the agent owner" unless owner or a manager (Track C). */
+/** agents/llm_config.rs `agent_owner_or_reject`: 404 unknown, 403 "not the agent owner" unless owner or superuser. */
 function routingAgent(ref: string): MockAgent {
   const a = getAgents().agents.find((x) => !x.deleted && x.id === ref)
   if (!a) throw new MockHttpError(404, 'agent not found')
-  if (a.owner_id !== ADMIN_ID && !superuser() && !canManage(a))
-    throw new MockHttpError(403, 'not the agent owner')
+  if (a.owner_id !== ADMIN_ID && !superuser()) throw new MockHttpError(403, 'not the agent owner')
   return a
 }
 
@@ -2724,6 +2713,9 @@ function chatSessions(limit: number, agentId?: string) {
       updated_at: updated,
       agent_name: agent(x.agent_id)?.name ?? null,
       is_coding_agent: true,
+      // A recorded agent's chat, never a coding session (chat/routes.rs: only a `harness` agent's row has them).
+      harness: null,
+      runtime_state: null,
       last_message: null,
       message_count: x.turns * 2,
       trace_count: x.turns,
@@ -2780,6 +2772,10 @@ const chatCtx: ChatMockContext = {
     ([...CHAT_PAGE_VARIANTS, 'try-run'] as readonly string[]).includes(v) &&
     hasVariant(v as MockVariant),
   superuser,
+  // A coding chat's session (mocks/codingSessions.ts): a turn starts its sandbox and names its running turn.
+  codingSession: codingSessionHandle,
+  // `?mock=coding-session`: the seeded session, written as the chats are seeded.
+  seedCoding: () => seedCodingSession(codingCtx),
 }
 handlerGroups.chat = chatHandlers(chatCtx)
 

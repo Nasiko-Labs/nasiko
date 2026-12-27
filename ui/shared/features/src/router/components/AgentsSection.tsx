@@ -30,7 +30,7 @@ import {
 } from '@nasiko/ui/primitives/table'
 import { Tooltip, TooltipContent, TooltipTrigger } from '@nasiko/ui/primitives/tooltip'
 import { AgentLinkTo } from '@nasiko/features/agents/components/bits'
-import { harnessIntegration, isHarness } from '@nasiko/features/agents/status'
+import { harnessIntegration, isHarness, isSessionAgent } from '@nasiko/features/agents/status'
 import type { Agent } from '@nasiko/features/agents/types'
 import { fmtInt, fmtLocalTime } from '@nasiko/ui/lib/format'
 import { cn } from '@nasiko/ui/lib/utils'
@@ -424,8 +424,10 @@ function Row({
               >
                 {copy.routingUnsupported}
               </span>
-            ) : harness ? (
-              <span className="sr-only">{copy.codingHarness}</span>
+            ) : harness || isSessionAgent(agent) ? (
+              <span className="block truncate text-xs text-muted-foreground">
+                {harness ? copy.codingHarness : copy.codingSessions}
+              </span>
             ) : null}
           </div>
         </div>
@@ -452,17 +454,11 @@ function Row({
                 ) : null}
               </span>
             ) : (
-              <span className="text-muted-foreground">
-                {read.routing.granted ? copy.providedKey : copy.source.none}
-              </span>
+              <span className="text-muted-foreground">{copy.source.none}</span>
             )}
           </TableCell>
           <TableCell className={cn(CELL, 'min-w-0')}>
-            <ModelCell
-              config={config}
-              pinned={read.routing.pinned_model}
-              granted={read.routing.granted}
-            />
+            <ModelCell config={config} pinned={read.routing.pinned_model} />
             {updatedAt ? (
               <span className="block text-xs text-muted-foreground">
                 {copy.updatedMarker(
@@ -473,7 +469,7 @@ function Row({
             ) : null}
           </TableCell>
           <TableCell className={cn(CELL, 'min-w-0')}>
-            <PaidCell config={config} granted={read.routing.granted} />
+            <PaidCell config={config} />
           </TableCell>
         </>
       ) : read.state === 'pending' ? (

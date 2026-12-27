@@ -80,6 +80,9 @@ pub enum CodingAgentKind {
     ClaudeCode,
     /// Driven with `codex-acp`; routes via its baked config, asks only when forced.
     Codex,
+    /// Nasiko's own harness, driven with `nasiko-harness acp`; routes via env. Only reached
+    /// through the harness catalog (`nasiko`), never classified from an image name.
+    Nasiko,
 }
 
 /// A harness catalog id that names no kind Nasiko can drive.
@@ -96,6 +99,7 @@ impl CodingAgentKind {
             "opencode" => Ok(Self::OpenCode),
             "claude-code" => Ok(Self::ClaudeCode),
             "codex" => Ok(Self::Codex),
+            "nasiko" => Ok(Self::Nasiko),
             other => Err(UnknownHarness(other.to_owned())),
         }
     }
@@ -139,6 +143,7 @@ pub fn derive_acp_command(image: &str) -> Option<Vec<String>> {
         CodingAgentKind::ClaudeCode => vec!["claude-agent-acp".to_owned()],
         CodingAgentKind::Codex => vec!["codex-acp".to_owned()],
         CodingAgentKind::OpenCode => vec!["opencode".to_owned(), "acp".to_owned()],
+        CodingAgentKind::Nasiko => vec!["nasiko-harness".to_owned(), "acp".to_owned()],
     };
     Some(command)
 }
@@ -417,6 +422,10 @@ mod tests {
         assert_eq!(
             CodingAgentKind::from_harness_id("opencode"),
             Ok(CodingAgentKind::OpenCode)
+        );
+        assert_eq!(
+            CodingAgentKind::from_harness_id("nasiko"),
+            Ok(CodingAgentKind::Nasiko)
         );
         assert_eq!(
             CodingAgentKind::from_harness_id("mystery"),

@@ -88,8 +88,30 @@ interface CallMeta {
   callId?: string
 }
 
+/**
+ * What a frame's `metadata` says of a background phase: the phase's own A2A task, on a harness turn's terminal
+ * `completed`; on the phase's own stream, a cycle of the agent's own starting (`background_cycle`, on its first frame) or
+ * saved as a message (`background_cycle_ended`), and why the phase ended, on its terminal `completed`.
+ */
+export interface BackgroundNote {
+  taskId?: string
+  ended?: { reason: string }
+  cycle?: { id: string; origin?: string; startedAt?: string }
+  cycleEnded?: { id: string; messageId?: string }
+}
+
 export type TypedEvent =
-  | { type: 'status'; state: TaskState; text: string }
+  /** `kind` is the frame's `metadata.kind` (a harness turn tags every frame); `taskId` its task. */
+  | {
+      type: 'status'
+      state: TaskState
+      text: string
+      kind?: string
+      taskId?: string
+      background?: BackgroundNote
+    }
+  /** A harness turn waits for its session's sandbox to start (`metadata.kind = "sandbox"`, `{event: "starting"}`). */
+  | { type: 'sandbox' }
   | { type: 'artifact'; artifactId: string; text: string; append: boolean; lastChunk: boolean }
   | { type: 'message'; text: string }
   | { type: 'task'; state: TaskState; artifacts: { id: string; text: string }[]; text: string }
@@ -144,10 +166,18 @@ export interface TurnState {
    */
   replyArtifactsFrom: number | null
   /**
-   * A harness session's calls, the approvals about them and its plan (`codingEvents.ts`). Empty for
-   * every other turn.
+   * A harness session's calls, the approvals about them, its plan, streamed reply and thinking, and why it failed
+   * (`codingEvents.ts`). Empty for every other turn.
    */
   coding: CodingState
+  /** The turn's A2A task id: the first status update's `taskId` (a harness turn is cancelled by it). */
+  taskId: string | null
+  /** A harness turn is waiting for its session's sandbox: set by the `sandbox` frame, cleared by any later frame. */
+  sandbox: 'starting' | null
+  /** The background phase a harness turn's subagents work on in after its answer (its terminal frame names it). */
+  backgroundTaskId: string | null
+  /** A background phase's own stream: why it ended, from its terminal frame. */
+  backgroundEnded: { reason: string } | null
 }
 
 export const emptyTurn = (): TurnState => ({
@@ -168,6 +198,10 @@ export const emptyTurn = (): TurnState => ({
   agentNotes: {},
   replyArtifactsFrom: null,
   coding: emptyCoding(),
+  taskId: null,
+  sandbox: null,
+  backgroundTaskId: null,
+  backgroundEnded: null,
 })
 
 /**
@@ -188,12 +222,15 @@ export function routedReplyText(s: TurnState, resume = false): string {
 export const notesFor = (s: Pick<TurnState, 'agentNotes'>, agent: string) =>
   s.agentNotes[foldAgentName(agent)]
 
-/** The reply to show and save. */
+/**
+ * The reply to show and save. A harness turn streams its reply as `message` events (`coding.reply`), shown until its
+ * terminal `completed` carries the whole reply, which then replaces them.
+ */
 export function replyText(s: TurnState): string {
   const fromArtifacts = s.artifacts.map((a) => a.text).join('')
   if (fromArtifacts.trim()) return fromArtifacts
   if (s.messageText.trim()) return s.messageText
-  return s.statusText
+  return s.statusText.trim() || !s.coding.reply ? s.statusText : s.coding.reply
 }
 
 const STATE_ALIASES: Record<string, TaskState> = {
@@ -406,13 +443,63 @@ function dataEvents(d: Json): TypedEvent[] {
   }
 }
 
-function statusEvents(status: unknown, text: string, parts: Part[]): TypedEvent[] {
+function statusEvents(
+  status: unknown,
+  text: string,
+  parts: Part[],
+  tag: { kind?: string; taskId?: string; background?: BackgroundNote } = {},
+): TypedEvent[] {
   const state = normalizeState(isObj(status) ? status.state : undefined)
   const events: TypedEvent[] = []
   for (const p of parts) if (p.data) events.push(...dataEvents(p.data))
+  // coding/sse.rs `sandbox_starting_sse`: a bare `{event: "starting"}`, with no envelope. Other sandbox events are ignored.
+  if (tag.kind === 'sandbox' && parts.some((p) => p.data?.event === 'starting'))
+    events.push({ type: 'sandbox' })
+  // A harness turn's reply and thought chunks keep their text part for clients that read only text (coding/sse.rs
+  // `event_sse`); their event carries the same text, so it is not activity too.
+  const carried = events.some(
+    (e) => e.type === 'coding' && (e.event.kind === 'message' || e.event.kind === 'thought'),
+  )
   const failed = state === 'failed' || state === 'rejected'
-  events.push({ type: 'status', state, text: text || (failed ? failureText(parts) : '') })
+  events.push({
+    type: 'status',
+    state,
+    text: carried ? '' : text || (failed ? failureText(parts) : ''),
+    ...(tag.kind ? { kind: tag.kind } : {}),
+    ...(tag.taskId ? { taskId: tag.taskId } : {}),
+    ...(tag.background ? { background: tag.background } : {}),
+  })
   return events
+}
+
+/**
+ * A frame's word on a background phase: `background_task_id` on a turn's terminal frame (coding/sse.rs `completed_sse`);
+ * on the phase's own stream `background_cycle`, `background_cycle_ended` and, on its terminal frame, `background_ended`.
+ * Undefined when it says none of them.
+ */
+function backgroundNote(metadata: unknown): BackgroundNote | undefined {
+  if (!isObj(metadata)) return undefined
+  const taskId = str(metadata.background_task_id)?.trim() || undefined
+  const ended = isObj(metadata.background_ended)
+    ? { reason: str(metadata.background_ended.reason) ?? '' }
+    : undefined
+  const started = isObj(metadata.background_cycle) ? metadata.background_cycle : null
+  const startedId = started ? str(started.cycle_id) : undefined
+  const cycle =
+    started && startedId
+      ? { id: startedId, origin: str(started.origin), startedAt: str(started.started_at) }
+      : undefined
+  const saved = isObj(metadata.background_cycle_ended) ? metadata.background_cycle_ended : null
+  const savedId = saved ? str(saved.cycle_id) : undefined
+  const cycleEnded =
+    saved && savedId ? { id: savedId, messageId: str(saved.message_id) } : undefined
+  const note: BackgroundNote = {
+    ...(taskId ? { taskId } : {}),
+    ...(ended ? { ended } : {}),
+    ...(cycle ? { cycle } : {}),
+    ...(cycleEnded ? { cycleEnded } : {}),
+  }
+  return Object.keys(note).length ? note : undefined
 }
 
 function failureText(parts: Part[]): string {
@@ -427,7 +514,12 @@ function statusFrame(u: Json): TypedEvent[] {
   const status = u.status
   const msg = isObj(status) ? status.message : undefined
   const parts = isObj(msg) ? readParts(msg.parts) : []
-  return statusEvents(status, textOf(parts), parts)
+  const kind = isObj(u.metadata) ? str(u.metadata.kind) : undefined
+  return statusEvents(status, textOf(parts), parts, {
+    kind,
+    taskId: str(u.taskId) || undefined,
+    background: backgroundNote(u.metadata),
+  })
 }
 
 function artifactFrame(u: Json): TypedEvent[] {
@@ -511,8 +603,13 @@ export function classifyFrame(frame: unknown): TypedEvent[] {
 }
 
 /** Fold one event into the turn. Returns a new object; the input is never mutated. */
-export function applyEvent(s: TurnState, e: TypedEvent): TurnState {
+export function applyEvent(prev: TurnState, e: TypedEvent): TurnState {
+  // A sandbox wait ends with the next frame of any other kind, a terminal status included (HARNESS_SESSIONS.md §3).
+  const waiting = e.type === 'sandbox' || (e.type === 'status' && e.kind === 'sandbox')
+  const s = prev.sandbox && !waiting ? { ...prev, sandbox: null } : prev
   switch (e.type) {
+    case 'sandbox':
+      return { ...s, sandbox: 'starting' }
     case 'artifact': {
       const i = s.artifacts.findIndex((a) => a.id === e.artifactId)
       const artifacts = [...s.artifacts]
@@ -521,7 +618,13 @@ export function applyEvent(s: TurnState, e: TypedEvent): TurnState {
       return { ...s, artifacts }
     }
     case 'status': {
-      const next: TurnState = { ...s, taskState: e.state }
+      const next: TurnState = {
+        ...s,
+        taskState: e.state,
+        taskId: s.taskId ?? e.taskId ?? null,
+        backgroundTaskId: e.background?.taskId ?? s.backgroundTaskId,
+        backgroundEnded: e.background?.ended ?? s.backgroundEnded,
+      }
       if (e.state === 'working') {
         if (isTruncationMarker(e.text)) next.truncated = true
         else if (e.text.trim()) next.activity = [...s.activity, e.text].slice(-tuning.MAX_ACTIVITY)

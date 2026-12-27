@@ -45,7 +45,6 @@ pub mod flow_sweeper;
 pub mod flows;
 pub mod github;
 pub mod hitl;
-pub mod insights;
 pub mod invalidation;
 pub mod llm_configs;
 pub mod llm_router;
@@ -64,7 +63,6 @@ pub mod prompt_context;
 pub mod rate_limit;
 pub mod refusal;
 pub mod registry_a2a;
-pub mod resource_audit;
 pub mod router;
 pub mod runtime;
 pub mod sandbox_wiring;
@@ -203,7 +201,7 @@ where
     // `agents::router()` so a caller composing its own app can replace it
     // wholesale with a grants router at the same `/api/agents/{id}/…` paths;
     // mounting both would panic on route conflicts at startup. Handlers gate
-    // themselves on manage reach (`acl::can_manage_agent`), so the mount
+    // themselves on owner-or-superuser (`acl::can_manage_agent`), so the mount
     // needs only `require_auth`.
     let grant_routes = Router::new()
         .nest("/agents", agents::grants::router())
@@ -211,19 +209,27 @@ where
             state.clone(),
             auth::require_auth,
         ));
-    build_app_with_user_router(state.clone(), fallback, users::router())
+    let app = build_app_with_user_router(state.clone(), fallback, users::router())
         .nest("/api", grant_routes.with_state(state.clone()))
         .merge(
             auth::login::public_router(rate_limit::SignInLimiter::per_minute(
                 &RateLimitStore::Redis(state.redis.clone()),
             ))
-            .with_state(state),
-        )
+            .with_state(state.clone()),
+        );
+    // Outermost: a request for an app preview's host is answered by the preview alone and never
+    // reaches a route, layer or page of the dashboard (`sessions::preview`).
+    sessions::preview::route_preview_hosts(app, &state)
 }
 
 /// Build the full control plane Axum application with a custom user orchestrator.
 /// EE server passes its own org-aware user orchestrator (which merges management_router
 /// and provides EE list/get handlers); OSS `build_app` passes `users::orchestrator()`.
+///
+/// The caller wraps the app it finishes from this one in
+/// [`sessions::preview::route_preview_hosts`], last, after its own routes and layers: those
+/// layers run after routing (they read `MatchedPath`), so the preview hosts cannot be split off
+/// in here without running them before it.
 pub fn build_app_with_user_router<F, T>(
     state: AppState,
     fallback: F,
@@ -267,7 +273,6 @@ where
                         nasiko_llm_router::LlmRouterCtx {
                             ledger: state.usage_tracker.ledger(),
                             payer: state.shared_call_payer.clone(),
-                            key_grants: state.key_grants.clone(),
                             ..nasiko_llm_router::LlmRouterCtx::from_shared(state.db.clone())
                         },
                     ),
@@ -388,7 +393,6 @@ where
     let degradable_routes = Router::new()
         .nest("/containers", admin::degradable_router())
         .nest("/agents", agents::degradable_router())
-        .nest("/xray", agents::xray::api_router())
         .merge(build::degradable_router());
 
     // Fixed-window limiters — see rate_limit.rs for why this app has none of
@@ -415,6 +419,13 @@ where
     let change_password_limiter = RateLimiter::new(&rate_limits, "change-password", 10, minute);
     // Each assessment is an S3 write; a human submits the form once or twice.
     let assessment_limiter = RateLimiter::new(&rate_limits, "assessments", 5, minute);
+    // Per caller: each stop of a subagent publishes to every replica.
+    let subagent_stop_limiter = RateLimiter::new(
+        &rate_limits,
+        "subagent-stop",
+        sessions::routes::subagent_stop::STOPS_PER_MINUTE,
+        minute,
+    );
     // Starting a MAF run is the single most expensive authenticated action in
     // the product: the executor makes 4 LLM calls minimum (plan, per-step
     // placeholder fill, per-step extraction, final synthesis) plus one agent
@@ -459,10 +470,9 @@ where
         .merge(onboarding::router())
         .merge(assessment::router(assessment_limiter))
         .merge(overview::router(state.clone()))
-        .merge(insights::router())
         .merge(activity::router())
         .merge(coding_agent_onboarding::router())
-        .merge(sessions::router())
+        .merge(sessions::router(subagent_stop_limiter))
         .merge(coding_agent_telemetry::router(state.clone()))
         .merge(evals::router())
         .merge(maf::router(maf_run_limiter, maf_read_limiter))
@@ -606,7 +616,6 @@ where
     let llm_ctx = nasiko_llm_router::LlmRouterCtx {
         ledger: state.usage_tracker.ledger(),
         payer: state.shared_call_payer.clone(),
-        key_grants: state.key_grants.clone(),
         // A discovered A2A agent's calls become turns of its chat session, so it shows in Sessions.
         turn_recorder: std::sync::Arc::new(chat::discovered_turns::DiscoveredAgentSessions::new(
             state.db.clone(),
@@ -751,7 +760,7 @@ where
                     .and_then(telemetry::remote_context_from_traceparent)
                 {
                     use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-                    let _ = span.set_parent(cx);
+                    span.set_parent(cx);
                 }
                 span
             },
@@ -953,8 +962,6 @@ struct MeResponse {
     claims: Claims,
     #[serde(skip_serializing_if = "Option::is_none")]
     role: Option<String>,
-    /// The caller manages every user's agents, MCP servers and providers (`acl::manages_all`).
-    manages_all_resources: bool,
 }
 
 async fn me(
@@ -978,10 +985,5 @@ async fn me(
             Err(e) => tracing::warn!(%e, "me: role lookup failed"),
         }
     }
-    let manages_all_resources = crate::acl::manages_all(&state, &claims).await;
-    Json(MeResponse {
-        claims,
-        role,
-        manages_all_resources,
-    })
+    Json(MeResponse { claims, role })
 }

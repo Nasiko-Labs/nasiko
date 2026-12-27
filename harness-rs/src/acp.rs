@@ -4,12 +4,13 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     AgentCapabilities, CancelNotification, ContentBlock, InitializeRequest, InitializeResponse,
     McpCapabilities, McpServer, NewSessionRequest, NewSessionResponse, PromptRequest,
     PromptResponse, SessionNotification, StopReason,
 };
-use agent_client_protocol::{Agent, Client, ConnectionTo, Responder};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, Client};
 
 use tokio_util::sync::CancellationToken;
 
@@ -136,7 +137,7 @@ where
     let g_new = gateways.clone();
     let g_prompt = gateways.clone();
     Agent
-        .builder()
+        .v1()
         .on_receive_request(
             async |req: InitializeRequest,
                    responder: Responder<InitializeResponse>,
@@ -225,7 +226,7 @@ mod tests {
 
     #[test]
     fn gateway_taken_from_http_server_bearer() {
-        use agent_client_protocol::schema::v1::{HttpHeader, McpServerHttp};
+        use agent_client_protocol::v1::schema::{HttpHeader, McpServerHttp};
         let s = McpServer::Http(
             McpServerHttp::new("nasiko-gateway", "http://gw/mcp")
                 .headers(vec![HttpHeader::new("Authorization", "Bearer tok")]),

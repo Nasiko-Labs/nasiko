@@ -637,32 +637,13 @@ const normalizeBase = (kind: string, base: string) => {
 }
 
 /** `custom_providers.rs` `managed`: 404 unknown, 403 unless the caller registered it or is a superuser. */
-/** `custom_providers::managed` (Track C): `mayManage` is the creator, a superuser, or a manager on a member's provider. */
-export function managedCustom(
-  s: RouterState,
-  id: string,
-  mayManage: (p: MockCustomProvider) => boolean,
-) {
+export function managedCustom(s: RouterState, id: string, user: string, superuser: boolean) {
   const p = s.custom.find((x) => x.id === id && !x.deleted)
   if (!p) throw new MockHttpError(404, 'no such custom provider')
-  if (!mayManage(p))
-    throw new MockHttpError(403, "only the provider's creator or a workspace admin can change it")
+  if (!superuser && p.created_by !== user)
+    throw new MockHttpError(403, "only the provider's creator or a superuser can change it")
   return p
 }
-
-/** `?scope=managed`: every live provider the caller manages, with `can_manage`. */
-export const listManagedCustom = (
-  s: RouterState,
-  mayManage: (p: MockCustomProvider) => boolean,
-  ownerName: (id: string | undefined) => string | null,
-): CustomProvider[] =>
-  s.custom
-    .filter((p) => !p.deleted && mayManage(p))
-    .map(({ deleted: _d, models: _m, shared: _s, ...wire }) => ({
-      ...wire,
-      can_manage: true,
-      owner_name: ownerName(wire.created_by),
-    }))
 
 export function createCustom(
   s: RouterState,

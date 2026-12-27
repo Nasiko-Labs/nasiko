@@ -477,7 +477,7 @@ async fn switch_off(state: &AppState, owner_id: Uuid, b: &BuiltinMcp) -> Result<
     match connectors::revoke_share(
         &state.mcp,
         owner_id,
-        connectors::ShareRights::all(true),
+        true,
         m.connector_id,
         ShareTarget::Public,
     )

@@ -1439,13 +1439,13 @@ runs unrestricted only in a session picked into a mode at `auto`. A harness Nasi
 
 **The cap.** An administrator can limit the highest mode a session on an agent may use:
 `PUT /api/agents/{id}` with `"max_session_mode": "plan" | "ask" | "auto_edit" | "auto"`, or `null` to
-clear it (superusers only, both to set and to clear: a cap the agent's owner could lift would not be
-one; an update that leaves the field out keeps it). With no cap, a session can be picked into any
+clear it (workspace admins only, a superuser or `role = 'admin'`, both to set and to clear: a cap a
+member who owns the agent could lift would not be one; an update that leaves the field out keeps it). With no cap, a session can be picked into any
 mode its agent's own configuration allows: `auto`, or `ask` while the agent's HITL flag is on (a
 HITL agent stays at `ask` until an administrator raises its cap to `auto_edit` or `auto`). This
 replaced TECH-2026-019 §3's "`auto` is off until an administrator allows it" (2026-12-08): in `auto`
 everything the agent does runs inside the session's sandbox, its gateway tools included, and a
-superuser who wants `auto` off on an agent caps it. A pick above the ceiling is
+workspace admin who wants `auto` off on an agent caps it. A pick above the ceiling is
 `403 mode_above_ceiling`; a cap lowered
 afterwards holds the session down at its next turn, with a warning: a picked mode the cap no longer
 allows runs in the loosest mode the cap does.

@@ -1296,15 +1296,15 @@ async fn pin_unpin_and_pinned_filters_out_revoked_access() {
     let bob_uuid = Uuid::parse_str(bob["id"].as_str().unwrap()).unwrap();
 
     let own_cid = seed_custom_connector(&server, uuid, "pin-own-tool", "none").await;
+    let bobs_cid = seed_custom_connector(&server, bob_uuid, "pin-bobs-tool", "none").await;
 
-    // A member pins a connector they cannot reach (the superuser's) → 404, nothing pinned.
-    // The superuser manages every connector, so they reach bob's.
+    // Pin an inaccessible connector → 404, nothing pinned.
     let res = common::as_member(
         server
             .client
-            .post(server.url(&format!("/api/mcp/connectors/{own_cid}/pin"))),
-        &bob_uuid.to_string(),
-        "pin-bob",
+            .post(server.url(&format!("/api/mcp/connectors/{bobs_cid}/pin"))),
+        uid,
+        "admin",
     )
     .send()
     .await

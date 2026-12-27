@@ -2144,7 +2144,7 @@ async fn deleting_a_parked_session_releases_its_sandbox_revokes_its_token_and_re
 }
 
 /// A session that asked for an approval deletes like any other; the approval stays, without
-/// its session (`0138_hitl_chat_session_set_null.sql`).
+/// its session (`0142_hitl_chat_session_set_null.sql`).
 #[tokio::test]
 #[serial]
 async fn deleting_a_session_with_an_approval_keeps_the_approval_without_the_session() {

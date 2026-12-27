@@ -120,7 +120,6 @@ export function inView(s: Service, view: View | undefined): boolean {
   if (view === 'shared') return s.kind === 'server' && s.shared && !s.builtin
   if (view === 'external') return s.builtin
   if (view === 'toolkits') return s.kind === 'toolkit'
-  if (view === 'managed') return s.kind === 'server' && !s.builtin
   return true
 }
 

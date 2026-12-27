@@ -9,7 +9,7 @@ use std::time::Instant;
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
-use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, RETRY_AFTER};
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -22,8 +22,6 @@ use super::chat::{
 };
 use crate::LlmRouterCtx;
 use crate::error::GatewayError;
-use crate::granted::{self, WireFormat, replies};
-use crate::grants::{KeyFailure, KeyGrantRef, KeyGrants};
 use crate::guardrail::GuardrailOutcome;
 use crate::inbound::responses::{
     ResponsesRequest, ResponsesStreamRenderer, TerminalOutcome, parse_request, render_response,
@@ -34,11 +32,7 @@ use crate::providers::{ProviderError, fallback, provider_for};
 use crate::resolver::{PgRegistry, RegistryStore, RequestHint};
 use crate::usage::{self, CallFailure, UsageRecord};
 
-// ponytail: a granted call's non-terminal event over this goes on unread and unreworded (an `error` event keeps the provider's words); a check on the event's first bytes would lift it.
 const MAX_INSPECTION_BYTES: usize = 1024 * 1024;
-/// What a terminal event may hold beyond the request it echoes: the response's own output (images
-/// included). With the body limit it bounds the event a granted call reads whole for its usage.
-const GRANTED_TERMINAL_MARGIN_BYTES: usize = 16 * 1024 * 1024;
 const TRANSLATION_HEADER: &str = "x-nasiko-responses-translation";
 const REQUEST_HEADERS: &[&str] = &[
     "x-codex-turn-state",
@@ -103,23 +97,9 @@ pub(crate) fn gateway_error_response(error: GatewayError) -> Response {
     } else {
         error.to_string()
     };
-    let on = match &error {
-        GatewayError::GrantRefused(refusal) => Some(refusal.on),
-        _ => None,
-    };
-    let mut response = responses_error(status, message, code, on);
+    let mut response = responses_error(status, message, code);
     if let Some(secs) = retry_after {
         crate::error::mark_allowance_spent(&mut response, secs);
-    }
-    if let GatewayError::GrantRefused(refusal) = &error {
-        crate::error::mark_grant_refused(&mut response, refusal);
-    }
-    if let GatewayError::GrantedProvider {
-        retry_after: Some(value),
-        ..
-    } = &error
-    {
-        response.headers_mut().insert(RETRY_AFTER, value.clone());
     }
     response
 }
@@ -193,15 +173,6 @@ async fn responses_core_as(
         eval.as_ref(),
     )
     .await?;
-    if let Some(grant) = &routed.resolved.key_grant {
-        granted::check_fields(WireFormat::Responses, &body)?;
-        granted::apply_grant(
-            WireFormat::Responses,
-            &mut body,
-            grant,
-            &routed.resolved.model,
-        );
-    }
     routed.compression = compress_input(ctx, &routed, &mut body).await;
 
     // ── content guardrail seam (request) ──────────────────────────────────────────────────
@@ -299,7 +270,7 @@ async fn responses_core_as(
         let status = upstream.status();
         if !status.is_success() {
             guard.fail_status(status.as_u16());
-            let response = passthrough_error(ctx, &attempt, upstream).await?;
+            let response = passthrough_error(upstream).await?;
             if matches!(status.as_u16(), 404 | 429) || status.is_server_error() {
                 last_response = Some(response);
                 continue;
@@ -308,7 +279,7 @@ async fn responses_core_as(
         }
         forget_unless_routed_model_answered(ctx, &routed, &attempt).await;
         let status = StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::OK);
-        let response = if stream {
+        return if stream {
             guard.disarm();
             stream_response(
                 ctx,
@@ -331,7 +302,6 @@ async fn responses_core_as(
             )
             .await
         };
-        return response.map(|response| without_account_headers(response, &attempt));
     }
     last_response.map(Ok).unwrap_or_else(|| {
         Err(last_error.unwrap_or_else(|| GatewayError::Upstream("no Responses attempts".into())))
@@ -472,7 +442,7 @@ async fn translated_attempt(
                         continue;
                     }
                     guard.fail("provider", failure_of(&error), &error);
-                    return Err(translated_failure(ctx, attempt, error).await);
+                    return Err(classify_translated_error(error));
                 }
             }
         } else {
@@ -556,7 +526,7 @@ async fn translated_attempt(
                         continue;
                     }
                     guard.fail("provider", failure_of(&error), &error);
-                    return Err(translated_failure(ctx, attempt, error).await);
+                    return Err(classify_translated_error(error));
                 }
             }
         }
@@ -576,21 +546,6 @@ async fn forget_unless_routed_model_answered(
         (&attempt.provider, &attempt.model),
     )
     .await;
-}
-
-/// A translated attempt's provider failure. A granted call has one attempt, so its failure is
-/// final: worded by the gateway, with the key marked when the answer was about it.
-async fn translated_failure(
-    ctx: &LlmRouterCtx,
-    attempt: &crate::resolver::ResolvedConfig,
-    error: ProviderError,
-) -> TranslatedAttemptError {
-    let Some(grant) = &attempt.key_grant else {
-        return classify_translated_error(error);
-    };
-    let reworded =
-        replies::granted_error(&*ctx.key_grants, grant.reference, &attempt.provider, error).await;
-    TranslatedAttemptError::Terminal(Box::new(mark_lossy(gateway_error_response(reworded))))
 }
 
 fn classify_translated_error(error: ProviderError) -> TranslatedAttemptError {
@@ -615,7 +570,6 @@ fn classify_translated_error(error: ProviderError) -> TranslatedAttemptError {
         } else {
             "upstream_error"
         },
-        None,
     ))))
 }
 
@@ -642,14 +596,6 @@ fn translated_stream_response(
     };
     let model = attempt.model.clone();
     let content_guardrail = ctx.content_guardrail.clone();
-    // What a failure inside the stream needs to tell the key's keeper, which outlives `ctx`.
-    let granted_key = attempt.key_grant.as_ref().map(|grant| {
-        (
-            ctx.key_grants.clone(),
-            grant.reference,
-            attempt.provider.clone(),
-        )
-    });
     let mut renderer = ResponsesStreamRenderer::new(model.clone(), parsed.tool_kinds.clone());
     let stream = async_stream::stream! {
         let _guard = guard;
@@ -684,14 +630,7 @@ fn translated_stream_response(
                         state.finish_reason = Some("failed:stream".into());
                         state.failure = Some(mid_stream_failure(&error));
                     }
-                    // On a granted call the client reads the gateway's words, not the provider's.
-                    let message = match &granted_key {
-                        Some((keys, reference, provider)) => {
-                            replies::stream_failure(&**keys, *reference, provider, &error).await.to_string()
-                        }
-                        None => error.to_string(),
-                    };
-                    for frame in renderer.fail(message) { yield Ok(frame); }
+                    for frame in renderer.fail(error.to_string()) { yield Ok(frame); }
                     return;
                 }
             }
@@ -903,12 +842,6 @@ fn stream_response(
         request_bytes,
         ..Default::default()
     }));
-    // The provider's own words about its account must not reach the caller, so a granted call's
-    // events are held until whole and sent on reworded (`SseInspector::granted`).
-    let granted_key = attempt
-        .key_grant
-        .as_ref()
-        .map(|grant| (ctx.key_grants.clone(), grant.reference));
     let guard = ResponsesUsageGuard {
         ctx: ctx.clone(),
         routed: Some((routed, attempt)),
@@ -916,30 +849,16 @@ fn stream_response(
         state: Arc::clone(&state),
     };
     let bytes = upstream.bytes_stream();
-    let terminal_event_limit = ctx
-        .cfg
-        .max_body_bytes
-        .saturating_add(GRANTED_TERMINAL_MARGIN_BYTES);
     let content_guardrail = ctx.content_guardrail.clone();
     let stream = async_stream::stream! {
         let _guard = guard;
-        let mut inspector = match granted_key {
-            Some(_) => SseInspector::granted(Arc::clone(&state), content_guardrail, terminal_event_limit),
-            None => SseInspector::new(Arc::clone(&state), content_guardrail),
-        };
+        let mut inspector = SseInspector::new(Arc::clone(&state), content_guardrail);
         futures::pin_mut!(bytes);
         while let Some(next) = bytes.next().await {
             match next {
                 Ok(chunk) => {
                     inspector.push(&chunk).await;
-                    match &granted_key {
-                        None => yield Ok::<Bytes, std::io::Error>(chunk),
-                        Some(granted) => {
-                            if let Some(events) = released_events(&mut inspector, granted).await {
-                                yield Ok(events);
-                            }
-                        }
-                    }
+                    yield Ok::<Bytes, std::io::Error>(chunk);
                 }
                 Err(error) => {
                     tracing::warn!(error = %error, "Responses upstream stream failed midstream");
@@ -951,35 +870,8 @@ fn stream_response(
             }
         }
         inspector.finish().await;
-        if let Some(granted) = &granted_key
-            && let Some(events) = released_events(&mut inspector, granted).await
-        {
-            yield Ok(events);
-        }
-        if let Some((_, reference)) = &granted_key {
-            let state = state.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            // A call that did not fail has usage; without it no budget counts the call.
-            if state.details.is_none() && state.failure.is_none() {
-                tracing::error!(
-                    ?reference,
-                    "a granted call's usage was not read, so no budget counts it"
-                );
-            }
-        }
     };
     build_success_response(status, &headers, Body::from_stream(stream))
-}
-
-/// What a granted call's stream sends next. The key is marked before the event that says
-/// something about it goes out, as on the translated route.
-async fn released_events(
-    inspector: &mut SseInspector,
-    (keys, reference): &(Arc<dyn KeyGrants>, KeyGrantRef),
-) -> Option<Bytes> {
-    if let Some(failure) = inspector.take_key_failure() {
-        keys.key_failed(*reference, failure).await;
-    }
-    inspector.take_held()
 }
 
 fn build_success_response(
@@ -999,53 +891,21 @@ fn build_success_response(
     })
 }
 
-/// The provider's refusal as the caller gets it. On a granted call it is the gateway's own reply
-/// when the provider's concerns the account (and the key is marked if it was about the key),
-/// and the provider's when it describes only the request.
-async fn passthrough_error(
-    ctx: &LlmRouterCtx,
-    attempt: &crate::resolver::ResolvedConfig,
-    upstream: reqwest::Response,
-) -> Result<Response, GatewayError> {
+async fn passthrough_error(upstream: reqwest::Response) -> Result<Response, GatewayError> {
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
     let headers = upstream.headers().clone();
     let bytes = upstream.bytes().await.map_err(|error| {
         GatewayError::Upstream(format!("failed to read upstream error: {error}"))
     })?;
-    if let Some(grant) = &attempt.key_grant
-        && let Some(error) = replies::reply(
-            &attempt.provider,
-            status.as_u16(),
-            &headers,
-            &String::from_utf8_lossy(&bytes),
-        )
-    {
-        replies::mark_failed_key(&*ctx.key_grants, grant.reference, &error).await;
-        return Ok(gateway_error_response(error));
-    }
     let mut response = Response::builder().status(status);
     if let Some(content_type) = headers.get(CONTENT_TYPE) {
         response = response.header(CONTENT_TYPE, content_type);
     }
     response = copy_response_headers(response, &headers);
-    response
-        .body(Body::from(bytes))
-        .map(|response| without_account_headers(response, attempt))
-        .map_err(|error| {
-            GatewayError::Internal(format!("failed to proxy upstream error response: {error}"))
-        })
-}
-
-/// A reply to a granted call carries none of the provider's account headers.
-fn without_account_headers(
-    mut response: Response,
-    attempt: &crate::resolver::ResolvedConfig,
-) -> Response {
-    if attempt.key_grant.is_some() {
-        replies::strip_account_headers(response.headers_mut());
-    }
-    response
+    response.body(Body::from(bytes)).map_err(|error| {
+        GatewayError::Internal(format!("failed to proxy upstream error response: {error}"))
+    })
 }
 
 fn copy_response_headers(
@@ -1074,17 +934,6 @@ struct SseInspector {
     separator_tail: Vec<u8>,
     state: Arc<Mutex<ResponseStreamState>>,
     content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
-    /// On a granted call, the events the stream may send next: each whole event, reworded when it
-    /// carries the provider's failure. `None` leaves the chunks to be sent as they came.
-    held: Option<Vec<u8>>,
-    /// What a failure event said about the key, until the stream takes it.
-    key_failure: Option<KeyFailure>,
-    /// The size past which the event being read is skipped: `MAX_INSPECTION_BYTES`, or
-    /// `terminal_limit` once the event opens as a terminal one.
-    limit: usize,
-    /// How large a terminal event may be and still be read for its usage. A granted call raises
-    /// it, since its terminal event echoes the request; any other call's stays at the limit above.
-    terminal_limit: usize,
 }
 
 impl SseInspector {
@@ -1098,56 +947,12 @@ impl SseInspector {
             separator_tail: Vec::new(),
             state,
             content_guardrail,
-            held: None,
-            key_failure: None,
-            limit: MAX_INSPECTION_BYTES,
-            terminal_limit: MAX_INSPECTION_BYTES,
         }
-    }
-
-    fn granted(
-        state: Arc<Mutex<ResponseStreamState>>,
-        content_guardrail: Arc<dyn crate::guardrail::ContentGuardrail>,
-        terminal_limit: usize,
-    ) -> Self {
-        Self {
-            held: Some(Vec::new()),
-            terminal_limit,
-            ..Self::new(state, content_guardrail)
-        }
-    }
-
-    fn take_held(&mut self) -> Option<Bytes> {
-        let held = self.held.as_mut().filter(|held| !held.is_empty())?;
-        Some(Bytes::from(std::mem::take(held)))
-    }
-
-    fn take_key_failure(&mut self) -> Option<KeyFailure> {
-        self.key_failure.take()
-    }
-
-    /// Moves the event just read, and the separator that ended it, to `held`.
-    fn hold_event(&mut self, separator: &[u8]) {
-        let Some(held) = &mut self.held else {
-            return;
-        };
-        match reword_failure(&self.event) {
-            Some((event, key_failure)) => {
-                held.extend_from_slice(&event);
-                self.key_failure = key_failure.or(self.key_failure);
-            }
-            None => held.extend_from_slice(&self.event),
-        }
-        held.extend_from_slice(separator);
     }
 
     async fn push(&mut self, chunk: &[u8]) {
         for &byte in chunk {
             if self.oversized {
-                // An event over the limit is not read, so a granted call sends it on as it is.
-                if let Some(held) = &mut self.held {
-                    held.push(byte);
-                }
                 self.separator_tail.push(byte);
                 if separator_len_at_end(&self.separator_tail).is_some() {
                     self.oversized = false;
@@ -1160,28 +965,18 @@ impl SseInspector {
 
             self.event.push(byte);
             if let Some(separator_len) = separator_len_at_end(&self.event) {
-                let separator = self.event.split_off(self.event.len() - separator_len);
+                self.event.truncate(self.event.len() - separator_len);
                 inspect_event(&self.event, &self.state, &self.content_guardrail).await;
-                self.hold_event(&separator);
                 self.event.clear();
-                self.limit = MAX_INSPECTION_BYTES;
-            } else if self.event.len() > self.limit {
-                if self.limit < self.terminal_limit && opens_terminal_event(&self.event) {
-                    self.limit = self.terminal_limit;
-                    continue;
-                }
+            } else if self.event.len() > MAX_INSPECTION_BYTES {
                 tracing::warn!(
-                    limit = self.limit,
+                    limit = MAX_INSPECTION_BYTES,
                     "Responses SSE event exceeded inspection limit; skipping event"
                 );
                 let keep_from = self.event.len().saturating_sub(3);
                 self.separator_tail
                     .extend_from_slice(&self.event[keep_from..]);
-                if let Some(held) = &mut self.held {
-                    held.append(&mut self.event);
-                }
                 self.event.clear();
-                self.limit = MAX_INSPECTION_BYTES;
                 self.oversized = true;
             }
         }
@@ -1190,24 +985,8 @@ impl SseInspector {
     async fn finish(&mut self) {
         if !self.oversized && !self.event.is_empty() {
             inspect_event(&self.event, &self.state, &self.content_guardrail).await;
-            self.hold_event(&[]);
         }
     }
-}
-
-/// Whether the event being read opens as a terminal one, judged from its first line: the
-/// `event:` the provider names it by, or else the `type` its data opens with.
-fn opens_terminal_event(event: &[u8]) -> bool {
-    let head = String::from_utf8_lossy(&event[..event.len().min(128)]);
-    let line = head.lines().next().unwrap_or_default();
-    let kind = match line.strip_prefix("event:") {
-        Some(name) => Some(name.trim()),
-        None => line
-            .strip_prefix("data:")
-            .and_then(|data| data.trim_start().strip_prefix("{\"type\":\""))
-            .and_then(|rest| rest.split('"').next()),
-    };
-    terminal_event_outcome(kind).is_some()
 }
 
 fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
@@ -1220,60 +999,21 @@ fn separator_len_at_end(buffer: &[u8]) -> Option<usize> {
     }
 }
 
-/// The JSON an SSE event carries in its `data:` lines.
-fn event_data(text: &str) -> Option<Value> {
+async fn inspect_event(
+    event: &[u8],
+    state: &Arc<Mutex<ResponseStreamState>>,
+    content_guardrail: &Arc<dyn crate::guardrail::ContentGuardrail>,
+) {
+    let text = String::from_utf8_lossy(event);
     let data = text
         .lines()
         .filter_map(|line| line.strip_prefix("data:").map(str::trim_start))
         .collect::<Vec<_>>()
         .join("\n");
     if data.is_empty() {
-        return None;
+        return;
     }
-    serde_json::from_str(&data).ok()
-}
-
-/// A native stream's `response.failed` or `error` event with the provider's error replaced by the
-/// gateway's, and what the provider's error said about the key. `None` for any other event, and
-/// for a failure event with no error to replace.
-fn reword_failure(event: &[u8]) -> Option<(Vec<u8>, Option<KeyFailure>)> {
-    let text = String::from_utf8_lossy(event);
-    let mut value = event_data(&text)?;
-    // `response.failed` holds its error in the response; `error` holds it flat, or under `error`.
-    let at = match value.get("type")?.as_str()? {
-        "response.failed" => "/response/error",
-        "error" if value.get("error").is_some_and(|error| !error.is_null()) => "/error",
-        "error" => "",
-        _ => return None,
-    };
-    let code = value.pointer(&format!("{at}/code")).and_then(Value::as_str);
-    let reply = replies::stream_event_reply(code);
-    let words = match code {
-        Some(replies::CONTEXT_LENGTH_EXCEEDED) => {
-            json!({"code": replies::CONTEXT_LENGTH_EXCEEDED, "message": replies::CONTEXT_TOO_LONG})
-        }
-        _ => json!({"code": error_code(&reply), "message": reply.to_string()}),
-    };
-    if at.is_empty() {
-        value.as_object_mut()?.extend(words.as_object()?.clone());
-    } else {
-        *value.pointer_mut(at)? = words;
-    }
-    let mut lines: Vec<&str> = text
-        .lines()
-        .filter(|line| !line.starts_with("data:"))
-        .collect();
-    let data = format!("data: {value}");
-    lines.push(&data);
-    Some((lines.join("\n").into_bytes(), reply.key_failure()))
-}
-
-async fn inspect_event(
-    event: &[u8],
-    state: &Arc<Mutex<ResponseStreamState>>,
-    content_guardrail: &Arc<dyn crate::guardrail::ContentGuardrail>,
-) {
-    let Some(value) = event_data(&String::from_utf8_lossy(event)) else {
+    let Ok(value) = serde_json::from_str::<Value>(&data) else {
         return;
     };
     let kind = value.get("type").and_then(Value::as_str);
@@ -1426,7 +1166,6 @@ impl AttemptGuard {
                 flow_id: routed.flow_id.clone(),
                 attribution_source: routed.attribution_source,
                 platform_paid: attempt.platform_paid,
-                key_grant: attempt.key_grant.clone(),
                 // Compressed once before any attempt (`compress_input`).
                 compress_metadata: routed.compression.metadata.clone(),
                 // /v1/responses does not share chat_core, so IP-2 never runs here (PRD §9).
@@ -1532,7 +1271,6 @@ fn log_response_usage(
             flow_id: routed.flow_id,
             attribution_source: routed.attribution_source,
             platform_paid: attempt.platform_paid,
-            key_grant: attempt.key_grant.clone(),
             compress_metadata: routed.compression.metadata,
             brevity_metadata: None,
             compact_tools_metadata: None,
@@ -1615,22 +1353,10 @@ fn error_code(error: &GatewayError) -> &'static str {
         | GatewayError::SecretNotFound(_)
         | GatewayError::SecretUnreadable(_)
         | GatewayError::NoApiKey { .. }
-        | GatewayError::NoSharedUserConfig => "routing_configuration_error",
-        GatewayError::GrantRefused(refusal) => refusal.code,
-        GatewayError::NotAvailableOnGrantedKey(_) => crate::error::NOT_AVAILABLE_ON_GRANTED_KEY,
+        | GatewayError::NoSharedUserConfig
+        | GatewayError::KeyRejected(_) => "routing_configuration_error",
         GatewayError::OwnerAllowanceSpent { .. } => "allowance_exhausted",
-        GatewayError::GrantedProvider {
-            key_failure: Some(failure),
-            ..
-        } => crate::error::key_failure_code(*failure),
-        GatewayError::GrantedProvider { status, .. }
-            if *status == StatusCode::TOO_MANY_REQUESTS =>
-        {
-            "rate_limit_exceeded"
-        }
-        GatewayError::Upstream(_)
-        | GatewayError::UpstreamTimeout(_)
-        | GatewayError::GrantedProvider { .. } => "upstream_error",
+        GatewayError::Upstream(_) | GatewayError::UpstreamTimeout(_) => "upstream_error",
         GatewayError::Provider { status, .. } if *status == StatusCode::TOO_MANY_REQUESTS => {
             "rate_limit_exceeded"
         }
@@ -1643,31 +1369,25 @@ fn error_code(error: &GatewayError) -> &'static str {
     }
 }
 
-/// `on` is set only by a key grant's refusal ([`GatewayError::GrantRefused`]): whose grant it is.
-fn responses_error(
-    status: StatusCode,
-    message: String,
-    code: &'static str,
-    on: Option<&'static str>,
-) -> Response {
-    let mut body = json!({
-        "error": {
-            "message": message,
-            "type": if status == StatusCode::UNAUTHORIZED {
-                "authentication_error"
-            } else if status.is_server_error() {
-                "server_error"
-            } else {
-                "invalid_request_error"
-            },
-            "param": Value::Null,
-            "code": code,
-        }
-    });
-    if let Some(on) = on {
-        body["error"]["on"] = json!(on);
-    }
-    (status, Json(body)).into_response()
+fn responses_error(status: StatusCode, message: String, code: &'static str) -> Response {
+    (
+        status,
+        Json(json!({
+            "error": {
+                "message": message,
+                "type": if status == StatusCode::UNAUTHORIZED {
+                    "authentication_error"
+                } else if status.is_server_error() {
+                    "server_error"
+                } else {
+                    "invalid_request_error"
+                },
+                "param": Value::Null,
+                "code": code,
+            }
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -1816,7 +1536,6 @@ mod tests {
             marker_signer: None,
             ledger: Arc::new(nasiko_pricing::NoUsageLedger),
             payer: Arc::new(crate::payer::CallerPays),
-            key_grants: Arc::new(crate::grants::NoKeyGrants),
             turn_recorder: Arc::new(crate::turns::NoTurnRecorder),
             content_guardrail: Arc::new(crate::guardrail::NoGuardrail),
         }
@@ -1861,41 +1580,6 @@ mod tests {
         assert_eq!(value["error"]["message"], "Internal server error");
         assert_eq!(value["error"]["type"], "server_error");
         assert_eq!(value["error"]["code"], "internal_error");
-    }
-
-    #[tokio::test]
-    async fn a_grant_refusal_is_a_403_with_code_and_on_and_is_marked() {
-        let response =
-            gateway_error_response(GatewayError::GrantRefused(crate::grants::GrantRefusal {
-                code: "key_paused",
-                on: "caller",
-                message: "your access is paused".into(),
-            }));
-        assert_eq!(response.status(), StatusCode::FORBIDDEN);
-        assert_eq!(
-            response
-                .extensions()
-                .get::<crate::error::GrantRefusedMark>(),
-            Some(&crate::error::GrantRefusedMark {
-                code: "key_paused",
-                on: "caller"
-            })
-        );
-        let value: Value = serde_json::from_slice(&body(response).await).unwrap();
-        assert_eq!(value["error"]["code"], "key_paused");
-        assert_eq!(value["error"]["on"], "caller");
-        assert_eq!(value["error"]["message"], "your access is paused");
-
-        // No other error carries `on`.
-        let other = gateway_error_response(GatewayError::Forbidden("no flow".into()));
-        assert!(
-            other
-                .extensions()
-                .get::<crate::error::GrantRefusedMark>()
-                .is_none()
-        );
-        let value: Value = serde_json::from_slice(&body(other).await).unwrap();
-        assert!(value["error"].get("on").is_none(), "{value}");
     }
 
     #[tokio::test]
@@ -2311,7 +1995,6 @@ mod tests {
             coding_integration: None,
             is_discovered_agent: false,
             compress_enabled: false,
-            key_grant: None,
         };
         let routed = RoutedRequest {
             agent_id: AGENT.into(),
@@ -2829,7 +2512,6 @@ mod tests {
                 coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
-                key_grant: None,
             },
             flow_id: None,
             attribution_source: None,
@@ -2884,7 +2566,6 @@ mod tests {
                 coding_integration: None,
                 is_discovered_agent: false,
                 compress_enabled: false,
-                key_grant: None,
             },
             flow_id: None,
             attribution_source: None,

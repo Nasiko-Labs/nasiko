@@ -109,6 +109,42 @@ describe('layout', () => {
     expect(rowFor('Claude Code (admin@example.com)')).toHaveTextContent(copy.codingHarness)
   })
 
+  it('says where a coding agent runs: your machine, or a coding session in Nasiko', async () => {
+    // The mock's agents have no harness agent; add one as the server lists it (`workload_kind: harness`).
+    const me = (await (await fetch(new URL('/api/me', location.origin))).json()) as { sub: string }
+    const res = await fetch(new URL(`/api/agents?owner=${me.sub}&limit=200`, location.origin))
+    const agents = (await res.json()) as { id: string; name: string }[]
+    const base = agents.find((a) => a.name !== 'claude-code') ?? agents[0]!
+    const sandbox = {
+      ...base,
+      id: '5eed0023-0000-4000-8000-0000000000aa',
+      name: 'harness-claude-code',
+      display_name: 'Claude Code sessions',
+      workload_kind: 'harness',
+      tags: [],
+      metadata: {},
+      is_coding_agent: false,
+      coding_agent_integration_id: null,
+    }
+    server.use(
+      http.get('/api/agents', ({ request }) =>
+        HttpResponse.json(
+          Number(new URL(request.url).searchParams.get('offset') ?? 0) > 0
+            ? []
+            : [...agents, sandbox],
+        ),
+      ),
+    )
+    renderApp('/router')
+    await ready()
+    expect(rowFor('Claude Code (admin@example.com)')).toHaveTextContent(
+      'Coding harness · your machine',
+    )
+    const session = rowFor('Claude Code sessions')
+    expect(session).toHaveTextContent('Coding sessions · in Nasiko')
+    expect(session).not.toHaveTextContent(copy.codingHarness)
+  })
+
   it('reads routing at most 4 at a time', async () => {
     let inFlight = 0
     let peak = 0

@@ -675,52 +675,17 @@ pub struct UpdateConnectorInput {
 pub struct ShareRights {
     /// Act on a connector someone else owns.
     pub bypass_ownership: bool,
-    /// With `bypass_ownership`, also act on a connector a superuser owns.
-    pub reaches_superuser_owned: bool,
-    /// Change the URL of a connector someone else owns.
-    pub may_change_url: bool,
     /// Share a connector with everyone, and edit the reviewed fields of a public one it owns.
     pub may_publish: bool,
 }
 
 impl ShareRights {
-    /// Every right, or none.
+    /// Both rights, or neither.
     pub const fn all(granted: bool) -> Self {
         Self {
             bypass_ownership: granted,
-            reaches_superuser_owned: granted,
-            may_change_url: granted,
             may_publish: granted,
         }
-    }
-
-    /// Whether `caller` may manage a connector owned by `owner_id`: its owner, or someone
-    /// whose rights reach it. A failed owner lookup is an error, never a yes.
-    pub async fn may_act_on(
-        self,
-        db: &sqlx::PgPool,
-        caller: Uuid,
-        owner_id: Option<Uuid>,
-    ) -> Result<bool> {
-        if owner_id == Some(caller) {
-            return Ok(true);
-        }
-        if !self.bypass_ownership {
-            return Ok(false);
-        }
-        if self.reaches_superuser_owned {
-            return Ok(true);
-        }
-        let Some(owner_id) = owner_id else {
-            return Ok(true);
-        };
-        let superuser_owned: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE id = $1 AND is_superuser)")
-                .bind(owner_id)
-                .fetch_one(db)
-                .await
-                .map_err(McpError::Database)?;
-        Ok(!superuser_owned)
     }
 }
 
@@ -745,25 +710,11 @@ pub async fn update_connector(
         ));
     }
     let owner = connector.owner_id == Some(caller);
-    if !rights
-        .may_act_on(&state.db, caller, connector.owner_id)
-        .await?
-    {
+    if !rights.bypass_ownership && !owner {
         return Err(McpError::Forbidden(
             "this connector does not belong to you".into(),
         ));
     }
-    let url_changed = input
-        .url
-        .as_ref()
-        .is_some_and(|url| Some(url) != connector.url.as_ref());
-    if !owner && !rights.may_change_url && url_changed {
-        return Err(McpError::Forbidden(
-            "only the connector's owner can change its URL".into(),
-        ));
-    }
-    // Saved logins follow the URL; only the owner's move keeps them.
-    let forget_credentials = !owner && url_changed;
     // An admin approved a public connector's server and card text for every
     // user. The owner may not swap them afterwards: an admin can, or the owner
     // can stop sharing it publicly first.
@@ -828,12 +779,8 @@ pub async fn update_connector(
         .headers
         .as_ref()
         .map(|h| serde_json::to_value(h).unwrap_or(Value::Null));
-    let mut tx = state.db.begin().await?;
-    if forget_credentials {
-        repo::forget_connector_credentials(&mut tx, id, &effective_auth).await?;
-    }
     let updated = repo::update_connector(
-        &mut *tx,
+        &state.db,
         id,
         &repo::UpdateConnector {
             name: input.name,
@@ -853,7 +800,6 @@ pub async fn update_connector(
         },
     )
     .await?;
-    tx.commit().await?;
     tracing::info!(name = %updated.name, "updated mcp connector");
     Ok(updated)
 }
@@ -998,53 +944,6 @@ pub async fn list_connectors_view(state: &McpState, user_id: Uuid) -> Result<Val
     }))
 }
 
-/// `GET /api/mcp/connectors?scope=managed` — every custom connector the caller manages, with
-/// its owner. `Forbidden` for a caller whose rights reach only their own.
-pub async fn list_managed_connectors_view(
-    state: &McpState,
-    caller: Uuid,
-    rights: ShareRights,
-) -> Result<Value> {
-    if !rights.bypass_ownership {
-        return Err(McpError::Forbidden(
-            "only a workspace admin can list every connector".into(),
-        ));
-    }
-    let connectors = sqlx::query_as::<_, McpConnector>(
-        "SELECT c.* FROM mcp_connectors c LEFT JOIN users u ON u.id = c.owner_id \
-          WHERE c.provider_type = 'mcp_server' \
-            AND ($1 OR c.owner_id = $2 OR NOT COALESCE(u.is_superuser, false)) \
-          ORDER BY c.name",
-    )
-    .bind(rights.reaches_superuser_owned)
-    .bind(caller)
-    .fetch_all(&state.db)
-    .await
-    .map_err(McpError::Database)?;
-    let owner_ids: Vec<Uuid> = connectors.iter().filter_map(|c| c.owner_id).collect();
-    let owners: std::collections::HashMap<Uuid, String> =
-        sqlx::query_as::<_, (Uuid, String)>("SELECT id, username FROM users WHERE id = ANY($1)")
-            .bind(&owner_ids)
-            .fetch_all(&state.db)
-            .await
-            .map_err(McpError::Database)?
-            .into_iter()
-            .collect();
-    let rows: Vec<Value> = connectors
-        .iter()
-        .map(|c| {
-            let mut dto = connector_dto(c);
-            dto["owner_id"] = json!(c.owner_id);
-            dto["owner_name"] = json!(c.owner_id.and_then(|id| owners.get(&id)));
-            dto["is_owner"] = json!(c.owner_id == Some(caller));
-            dto["can_manage"] = json!(true);
-            dto["can_change_url"] = json!(c.owner_id == Some(caller) || rights.may_change_url);
-            dto
-        })
-        .collect();
-    Ok(json!({ "connectors": rows, "total": rows.len() }))
-}
-
 /// Whether a superuser owns the connector — the platform's own, shown as
 /// official. An unreadable owner reads as not official.
 async fn owned_by_superuser(state: &McpState, owner_id: Option<Uuid>) -> bool {
@@ -1065,30 +964,22 @@ async fn owned_by_superuser(state: &McpState, owner_id: Option<Uuid>) -> bool {
 pub async fn get_connector_view(
     state: &McpState,
     user_id: Uuid,
-    rights: ShareRights,
     connector_id: Uuid,
 ) -> Result<Value> {
-    let not_found = || McpError::NotFound(format!("connector '{connector_id}' not found"));
+    if !state
+        .authorizer
+        .can_access_connector(&state.db, user_id, connector_id)
+        .await?
+    {
+        return Err(McpError::NotFound(format!(
+            "connector '{connector_id}' not found"
+        )));
+    }
     let connector = repo::get_connector_by_id(&state.db, connector_id)
         .await?
-        .ok_or_else(not_found)?;
-    let is_owner = connector.owner_id == Some(user_id);
-    let can_manage = connector.is_mcp_server()
-        && rights
-            .may_act_on(&state.db, user_id, connector.owner_id)
-            .await?;
-    if !can_manage
-        && !state
-            .authorizer
-            .can_access_connector(&state.db, user_id, connector_id)
-            .await?
-    {
-        return Err(not_found());
-    }
+        .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
     let mut dto = connector_dto(&connector);
-    dto["is_owner"] = json!(is_owner);
-    dto["can_manage"] = json!(can_manage);
-    dto["can_change_url"] = json!(can_manage && (is_owner || rights.may_change_url));
+    dto["is_owner"] = json!(connector.owner_id == Some(user_id));
     dto["official"] = json!(owned_by_superuser(state, connector.owner_id).await);
     dto["builtin"] = json!(
         repo::builtin_connector_ids(&state.db, &[connector_id])
@@ -1227,14 +1118,11 @@ pub async fn get_connector_for_deletion(state: &McpState, id: Uuid) -> Result<Mc
 pub async fn authorize_delete(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     id: Uuid,
 ) -> Result<McpConnector> {
     let connector = get_connector_for_deletion(state, id).await?;
-    if !rights
-        .may_act_on(&state.db, caller, connector.owner_id)
-        .await?
-    {
+    if !is_admin && connector.owner_id != Some(caller) {
         return Err(McpError::Forbidden(
             "this connector does not belong to you".into(),
         ));
@@ -1270,7 +1158,7 @@ pub enum ShareTarget {
 async fn owned_shareable(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
 ) -> Result<McpConnector> {
     let connector = repo::get_connector_by_id(&state.db, connector_id)
@@ -1281,10 +1169,7 @@ async fn owned_shareable(
             "only custom MCP connectors can be shared".into(),
         ));
     }
-    if !rights
-        .may_act_on(&state.db, caller, connector.owner_id)
-        .await?
-    {
+    if !is_admin && connector.owner_id != Some(caller) {
         return Err(McpError::Forbidden(
             "only the owner can share this connector".into(),
         ));
@@ -1320,7 +1205,7 @@ async fn owned_shareable(
 async fn reachable_shareable(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
     agent_id: Uuid,
 ) -> Result<McpConnector> {
@@ -1332,17 +1217,7 @@ async fn reachable_shareable(
             "only custom MCP connectors can be shared".into(),
         ));
     }
-    if connector.owner_id != Some(caller)
-        && is_others_harness_agent(state, caller, agent_id).await?
-    {
-        return Err(McpError::Forbidden(
-            "a connector you don't own cannot be attached to someone else's harness agent".into(),
-        ));
-    }
-    if rights
-        .may_act_on(&state.db, caller, connector.owner_id)
-        .await?
-    {
+    if is_admin || connector.owner_id == Some(caller) {
         return Ok(connector);
     }
     if !state
@@ -1370,19 +1245,6 @@ async fn reachable_shareable(
     Ok(connector)
 }
 
-/// Whether `agent_id` is a harness agent `caller` does not own.
-async fn is_others_harness_agent(state: &McpState, caller: Uuid, agent_id: Uuid) -> Result<bool> {
-    sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM agents WHERE id = $1 AND workload_kind = 'harness' \
-           AND owner_id <> $2)",
-    )
-    .bind(agent_id)
-    .bind(caller)
-    .fetch_one(&state.db)
-    .await
-    .map_err(McpError::Database)
-}
-
 /// Owner/admin-gated grant write, generic over `grant_type`/`grantee_id` (raw
 /// strings) so an edition can add grant kinds without this crate knowing them.
 /// `grantee_id` must already be resolved (a target id, or '*' for public).
@@ -1396,6 +1258,7 @@ pub async fn create_share_grant(
     grant_type: &str,
     grantee_id: &str,
 ) -> Result<Value> {
+    let is_admin = rights.bypass_ownership;
     // Making a connector public lists it, with its owner's name, logo and
     // description, for every user of the deployment; on a shared plane that is
     // a way to put text in front of strangers and their models. Only an admin
@@ -1408,9 +1271,9 @@ pub async fn create_share_grant(
     let connector = if grant_type == "agent" {
         let agent_id = Uuid::parse_str(grantee_id)
             .map_err(|_| McpError::BadRequest("invalid agent id".into()))?;
-        reachable_shareable(state, caller, rights, connector_id, agent_id).await?
+        reachable_shareable(state, caller, is_admin, connector_id, agent_id).await?
     } else {
-        owned_shareable(state, caller, rights, connector_id).await?
+        owned_shareable(state, caller, is_admin, connector_id).await?
     };
     let (grant, was_new) =
         repo::create_grant(&state.db, connector.id, grant_type, grantee_id, caller).await?;
@@ -1459,7 +1322,7 @@ pub async fn create_share_grant(
 pub async fn revoke_share_grant(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
     grant_type: &str,
     grantee_id: &str,
@@ -1467,9 +1330,9 @@ pub async fn revoke_share_grant(
     let connector = if grant_type == "agent" {
         let agent_id = Uuid::parse_str(grantee_id)
             .map_err(|_| McpError::BadRequest("invalid agent id".into()))?;
-        reachable_shareable(state, caller, rights, connector_id, agent_id).await?
+        reachable_shareable(state, caller, is_admin, connector_id, agent_id).await?
     } else {
-        owned_shareable(state, caller, rights, connector_id).await?
+        owned_shareable(state, caller, is_admin, connector_id).await?
     };
     let removed =
         repo::revoke_grant_and_connection(&state.db, connector.id, grant_type, grantee_id).await?;
@@ -1535,12 +1398,20 @@ pub async fn share_connector(
 pub async fn revoke_share(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
     target: ShareTarget,
 ) -> Result<()> {
     let (grant_type, grantee_id, grantee_user) = resolve_target(state, target).await?;
-    revoke_share_grant(state, caller, rights, connector_id, grant_type, &grantee_id).await?;
+    revoke_share_grant(
+        state,
+        caller,
+        is_admin,
+        connector_id,
+        grant_type,
+        &grantee_id,
+    )
+    .await?;
     if let Some(uid) = grantee_user {
         crate::session::invalidate_session_cache(state, uid).await;
     }
@@ -1554,11 +1425,11 @@ pub async fn revoke_share(
 pub async fn list_shares_view(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     shows_emails: bool,
     connector_id: Uuid,
 ) -> Result<Value> {
-    let connector = owned_shareable(state, caller, rights, connector_id).await?;
+    let connector = owned_shareable(state, caller, is_admin, connector_id).await?;
     let grants = repo::list_grants_for_connector(&state.db, connector.id).await?;
     let is_public = grants.iter().any(|g| g.grant_type == "public");
     let mut access_reasons = state
@@ -1627,10 +1498,10 @@ pub async fn search_share_targets_view(
 pub async fn list_consumers_view(
     state: &McpState,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
 ) -> Result<Value> {
-    let connector = owned_shareable(state, caller, rights, connector_id).await?;
+    let connector = owned_shareable(state, caller, is_admin, connector_id).await?;
     let agents = repo::list_configured_agent_consumers(&state.db, connector.id).await?;
 
     // Total tools for this connector (for "X of Y" display).

@@ -8,19 +8,12 @@
 import { useQuery } from '@tanstack/react-query'
 import { useNavigate } from '@tanstack/react-router'
 import { TopBar } from '@nasiko/app-core/shell/TopBar'
-import { managesAllResources, meQuery } from '@nasiko/data-access/auth'
+import { meQuery } from '@nasiko/data-access/auth'
 import { PageHeader } from '@nasiko/ui/composites/page-header'
 import { PageLoader } from '@nasiko/ui/composites/page-loader'
-import {
-  useCatalog,
-  useConfigs,
-  useCustomProviders,
-  useManagedCustomProviders,
-  useRegistry,
-} from './api'
+import { useCatalog, useConfigs, useCustomProviders, useRegistry } from './api'
 import { Announcer } from './components/bits'
 import { CustomProviderSheet, type CustomMode } from './components/CustomProviderSheet'
-import { ManagedProviders } from './components/ManagedProviders'
 import { ModelsSection } from './components/ModelsSection'
 import { ProvidersSection } from './components/ProvidersSection'
 import { copy } from './copy'
@@ -37,20 +30,14 @@ export function ProvidersPage({
   const configs = useConfigs()
   const catalog = useCatalog()
   const custom = useCustomProviders()
-  // A workspace manager also manages members' providers (All providers); same key, so the view shares this read.
-  const manager = managesAllResources(me)
-  const managed = useManagedCustomProviders(manager)
   const registry = useRegistry()
   const navigate = useNavigate()
-  // The same rule as the provider's Edit menu (ProvidersSection `canManage`): a link can't open one the viewer doesn't manage.
-  const editing =
-    custom.data?.find((p) => p.id === search.custom) ??
-    managed.data?.find((p) => p.id === search.custom)
+  // The same rule as the provider's Edit menu (ProvidersSection `canManage`): a link can't open someone else's.
+  const editing = custom.data?.find((p) => p.id === search.custom)
   const mode: CustomMode | null =
     search.custom === 'new'
       ? { kind: 'create' }
-      : editing &&
-          (editing.can_manage ?? (me?.is_superuser || (!!me?.sub && editing.created_by === me.sub)))
+      : editing && (me?.is_superuser || (!!me?.sub && editing.created_by === me.sub))
         ? { kind: 'edit', provider: editing }
         : null
   const useInConfig = (provider: string, model: string) =>
@@ -77,7 +64,6 @@ export function ProvidersPage({
               onAdd={() => setSearch({ custom: 'new' })}
               onEdit={(p) => setSearch({ custom: p.id })}
             />
-            {manager ? <ManagedProviders onEdit={(p) => setSearch({ custom: p.id })} /> : null}
             <ModelsSection catalog={catalog} custom={custom.data} onUse={useInConfig} />
           </>
         )}

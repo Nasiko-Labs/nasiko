@@ -36,11 +36,6 @@ pub fn router() -> Router<AppState> {
             get(get_session).put(update_session).delete(delete_session),
         )
         .route(
-            "/chat/sessions/{session_id}/model",
-            get(super::model_pick::get_model).put(super::model_pick::put_model),
-        )
-        .route("/chat/model-options", get(super::model_pick::get_options))
-        .route(
             "/chat/sessions/{session_id}/messages",
             get(list_messages).post(send_message),
         )
@@ -467,19 +462,6 @@ async fn create_session(
         }
     };
 
-    // A model or effort picked before the first message, checked like a later pick.
-    if let Err(refused) = super::model_pick::validate_new(
-        &state,
-        user_id,
-        agent_id,
-        body.model.as_deref(),
-        body.effort.as_deref(),
-    )
-    .await
-    {
-        return refused;
-    }
-
     // tracing::info!(body = ?body, "Received create session request");
     // Derive the session title from the user's first prompt synchronously: block
     // on the LLM so the row is inserted with its final title in a single INSERT.
@@ -501,8 +483,8 @@ async fn create_session(
         "orchestrator"
     };
     let result = sqlx::query_as::<_, ChatSession>(
-        r#"INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title, session_type, desired_mode, desired_model, desired_effort)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+        r#"INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title, session_type, desired_mode)
+           VALUES ($1, $2, $3, $4, $5, $6, $7)
            RETURNING *"#,
     )
     .bind(&session_id)
@@ -512,8 +494,6 @@ async fn create_session(
     .bind(&title)
     .bind(session_type)
     .bind(&desired_mode)
-    .bind(&body.model)
-    .bind(&body.effort)
     .fetch_one(&state.db)
     .await;
 

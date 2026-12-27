@@ -129,7 +129,7 @@ pub async fn agent_proxy(
         .and_then(crate::telemetry::remote_context_from_traceparent)
     {
         use tracing_opentelemetry::OpenTelemetrySpanExt as _;
-        let _ = proxy_span.set_parent(cx);
+        proxy_span.set_parent(cx);
     }
     let flow_ctx = crate::telemetry::flow_context_from_span(&proxy_span)
         .or_else(|| {
@@ -527,6 +527,13 @@ pub async fn agent_proxy(
             Err(e @ crate::coding::turn::CodingTurnError::SessionLimit) => {
                 tracing::info!(%agent_id, "harness turn refused: every running session is in use");
                 Ok(session_limit_answer(&e.to_string()))
+            }
+            Err(
+                e @ (crate::coding::turn::CodingTurnError::BackgroundBusy
+                | crate::coding::turn::CodingTurnError::BackgroundRunning),
+            ) => {
+                tracing::info!(%agent_id, "harness turn refused: background agents still work");
+                Ok(busy_answer(&e.to_string()))
             }
             Err(e) => {
                 tracing::error!(error = %e, %agent_id, "coding-agent turn failed to start");
@@ -1052,6 +1059,20 @@ fn session_limit_answer(message: &str) -> Response {
     });
     axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
 }
+
+/// A harness turn refused because the session's last turn's subagents still work in its
+/// background phase: a `409` JSON-RPC error with the busy code dispatch answers, saying why.
+fn busy_answer(message: &str) -> Response {
+    let error = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": { "code": SESSION_BUSY_RPC_CODE, "message": message },
+    });
+    axum::response::IntoResponse::into_response((StatusCode::CONFLICT, axum::Json(error)))
+}
+
+/// The JSON-RPC code of a session another turn, or a background phase, holds (as dispatch answers).
+const SESSION_BUSY_RPC_CODE: i32 = -32608;
 
 /// What [`answer_harness_task`] or [`refuse_foreign_task`] decided.
 enum EarlyAnswer {

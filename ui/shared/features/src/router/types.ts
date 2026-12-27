@@ -46,8 +46,6 @@ export interface AgentRouting {
   source: RoutingSource
   inbound_format: string
   pinned_model: string | null
-  /** The key grant that covers the agent, when one does: it runs instead of any config, so `llm_config` is null. */
-  granted?: { provider: string; model: string } | null
 }
 
 /** GET and PUT /api/agents/{id}/my-llm-config `data`; both config fields are null with no choice (or a deleted one). */
@@ -101,12 +99,8 @@ export interface CustomProvider {
   last_pricing_success_at?: string | null
   last_pricing_success_models?: number | null
   created_at: string
-  /** Who registered it; absent on servers where only superusers could change one. */
+  /** Who registered it (they and superusers may change it); absent on servers where only superusers could. */
   created_by?: string
-  /** May rename, sync and delete it (its creator, a superuser, or a workspace admin on a member's). Absent on an older server. */
-  can_manage?: boolean
-  /** The creator's username; sent with `scope=managed` only. */
-  owner_name?: string | null
 }
 
 export interface CreateCustomProviderBody {

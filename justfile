@@ -107,8 +107,8 @@ build-harness-images TAG="0.1.0" REPO="nasiko":
     ws=$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')
     declare -A args=(
       [opencode]="--build-arg OPENCODE_VERSION=1.19.5"
-      [claude-code]="--build-arg CLAUDE_CODE_VERSION=2.1.312 --build-arg CLAUDE_CODE_ACP_VERSION=0.16.2"
-      [codex]="--build-arg CODEX_VERSION=0.165.0 --build-arg CODEX_ACP_VERSION=0.16.0"
+      [claude-code]="--build-arg CLAUDE_CODE_VERSION=2.1.337 --build-arg CLAUDE_AGENT_ACP_VERSION=0.115.1"
+      [codex]="--build-arg CODEX_VERSION=0.172.0 --build-arg CODEX_ACP_VERSION=2.13.0"
       [nasiko]=""
     )
     cp "$ws/x86_64-unknown-linux-musl/release/nasiko-harness" agents/harnesses/nasiko/nasiko-harness

@@ -14,7 +14,6 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 use nasiko_mcp_gateway::McpError;
-use nasiko_mcp_gateway::connectors::ShareRights;
 use nasiko_mcp_gateway::provider::GenericMcpProvider;
 use nasiko_mcp_gateway::repo::SourceKind;
 use nasiko_mcp_gateway::types::{MCPServerConfig, ServerType};
@@ -187,7 +186,7 @@ async fn queue_upload(
 
 /// `GET /api/mcp/connectors/{id}/build-status` — plain polling read, no SSE in
 /// v1. Ownership-checked the same way `service::connectors::delete` already
-/// does ([`ShareRights::may_act_on`]).
+/// does (fetch by id, compare `owner_id`, a superuser bypasses).
 ///
 /// Takes `db`/`runtime` directly (not the whole `AppState`) so it's callable
 /// from a test harness that only has a real Postgres pool + a real
@@ -195,10 +194,10 @@ async fn queue_upload(
 pub async fn get_build_status(
     db: &PgPool,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
 ) -> Result<serde_json::Value, McpError> {
-    let connector = load_owned_connector(db, caller, rights, connector_id).await?;
+    let connector = load_owned_connector(db, caller, is_admin, connector_id).await?;
     let row: (Option<String>, Option<String>) = sqlx::query_as(
         "SELECT status, error_msg FROM mcp_connector_builds WHERE connector_id = $1 ORDER BY created_at DESC LIMIT 1",
     )
@@ -232,7 +231,7 @@ struct McpUploadStatusRow {
 pub async fn get_upload_status(
     db: &PgPool,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     upload_id: &str,
 ) -> Result<serde_json::Value, McpError> {
     let row: Option<McpUploadStatusRow> = sqlx::query_as(
@@ -248,7 +247,7 @@ pub async fn get_upload_status(
             "upload '{upload_id}' not found"
         )));
     };
-    if !rights.may_act_on(db, caller, Some(row.owner_id)).await? {
+    if !is_admin && row.owner_id != caller {
         return Err(McpError::Forbidden(
             "this upload does not belong to you".into(),
         ));
@@ -285,7 +284,7 @@ pub async fn destroy_uploaded_connector_container(
 /// of every tool listing, so no caller reaches the stopped server and the endpoint self-heal (run
 /// only after a failed tool call) never looks for it. Nothing restarts it: no reconciler deploys
 /// connectors; a new build or [`deploy_and_verify_uploaded_connector`] is what runs one again.
-/// Whoever manages the connector, as for [`get_build_status`]. A workload already gone counts as stopped,
+/// Owner or superuser, as for [`get_build_status`]. A workload already gone counts as stopped,
 /// so a retry succeeds. Refused with a conflict while a build of the connector is queued or
 /// running: that build marks the connector active and deploys it when it lands, which would undo
 /// the stop, so the caller stops it again once the build is done.
@@ -293,10 +292,10 @@ pub async fn stop_uploaded_connector(
     db: &PgPool,
     runtime: &Arc<dyn ContainerRuntime>,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
 ) -> Result<(), McpError> {
-    let connector = load_owned_connector(db, caller, rights, connector_id).await?;
+    let connector = load_owned_connector(db, caller, is_admin, connector_id).await?;
     if !connector.is_uploaded_build() {
         return Err(McpError::BadRequest(
             "only an uploaded MCP server runs on the platform and can be stopped".into(),
@@ -337,19 +336,19 @@ async fn has_build_in_flight(db: &PgPool, connector_id: Uuid) -> Result<bool, Mc
     Ok(in_flight)
 }
 
-/// The connector `connector_id`, for whoever manages it (`rights`): `NotFound` when there
+/// The connector `connector_id`, for its owner or a superuser (`is_admin`): `NotFound` when there
 /// is no such connector, `Forbidden` when it belongs to someone else. The check every
 /// uploaded-connector route makes before it reads or changes the connector.
 async fn load_owned_connector(
     db: &PgPool,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
 ) -> Result<nasiko_mcp_gateway::repo::McpConnector, McpError> {
     let connector = nasiko_mcp_gateway::repo::get_connector_by_id(db, connector_id)
         .await?
         .ok_or_else(|| McpError::NotFound(format!("connector '{connector_id}' not found")))?;
-    if !rights.may_act_on(db, caller, connector.owner_id).await? {
+    if !is_admin && connector.owner_id != Some(caller) {
         return Err(McpError::Forbidden(
             "this connector does not belong to you".into(),
         ));
@@ -357,18 +356,18 @@ async fn load_owned_connector(
     Ok(connector)
 }
 
-/// `GET /api/mcp/connectors/{id}/build-logs` — the caller passes owner-or-superuser rights, then
-/// the exact same `ContainerRuntime::logs` call the
+/// `GET /api/mcp/connectors/{id}/build-logs` — same ownership check as
+/// `get_build_status`, then the exact same `ContainerRuntime::logs` call the
 /// existing agent logs route (`admin/routes.rs::logs`) already exposes.
 pub async fn get_build_logs(
     db: &PgPool,
     runtime: &Arc<dyn ContainerRuntime>,
     caller: Uuid,
-    rights: ShareRights,
+    is_admin: bool,
     connector_id: Uuid,
     tail: u32,
 ) -> Result<Vec<String>, McpError> {
-    load_owned_connector(db, caller, rights, connector_id).await?;
+    load_owned_connector(db, caller, is_admin, connector_id).await?;
     runtime
         .logs(&ContainerId::from_uuid(connector_id), tail)
         .await

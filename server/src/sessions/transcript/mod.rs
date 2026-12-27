@@ -66,7 +66,9 @@ impl SubagentRef {
             CodingAgentKind::Codex => codex::thread(subagent_id)
                 .map(|thread| Self::Codex { thread })
                 .ok_or(TranscriptError::BadId),
-            CodingAgentKind::OpenCode => Err(TranscriptError::Unavailable),
+            CodingAgentKind::OpenCode | CodingAgentKind::Nasiko => {
+                Err(TranscriptError::Unavailable)
+            }
         }
     }
 }

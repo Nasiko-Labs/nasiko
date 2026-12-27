@@ -1,5 +1,5 @@
 /**
- * Add (anyone) or edit (its creator, a superuser or a workspace admin, `can_manage`) a custom provider (plan §4.6). Test posts the typed base URL and key (the server's test
+ * Add (anyone) or edit (its creator or a superuser) a custom provider (plan §4.6). Test posts the typed base URL and key (the server's test
  * endpoint takes them, not a provider id), so testing a saved provider needs its key typed again. The key is
  * write-only; the base URL must be http(s); test output renders as text only (eng #12). The endpoint type (`kind`) is
  * chosen on a create only: the server can't change it later. Azure also needs its `api-version`.
@@ -69,10 +69,9 @@ const origin = (v: string) => safeHttpUrl(v.trim()) && new URL(v.trim()).origin
 /**
  * The provider form, for a create or for an edit of `src`. The key is required on a create, and on an edit that moves
  * the base URL to a new host: the server keeps the stored key on a PATCH without one (COALESCE), so the new host would
- * receive it unseen. Someone who didn't create it (`foreign`) needs the key for any base URL change
- * (`400 api_key_required`). A default model once set can't be cleared (COALESCE again), nor can an Azure api-version.
+ * receive it unseen. A default model once set can't be cleared (COALESCE again), nor can an Azure api-version.
  */
-const schemaFor = (src: CustomProvider | null, foreign: boolean) =>
+const schemaFor = (src: CustomProvider | null) =>
   z
     .object({
       name: z.string().refine((v) => !!v.trim(), copy.required),
@@ -87,10 +86,7 @@ const schemaFor = (src: CustomProvider | null, foreign: boolean) =>
       sync: z.boolean(),
     })
     .superRefine((f, ctx) => {
-      if (
-        !f.key &&
-        (!src || hostChanged(src, f.baseUrl) || (foreign && urlChanged(src, f.baseUrl)))
-      )
+      if (!f.key && (!src || hostChanged(src, f.baseUrl)))
         ctx.addIssue({ code: 'custom', path: ['key'], message: copy.required })
       if (f.kind === 'azure-openai' && !f.apiVersion.trim())
         ctx.addIssue({ code: 'custom', path: ['apiVersion'], message: copy.required })
@@ -99,8 +95,6 @@ type Form = z.infer<ReturnType<typeof schemaFor>>
 
 const hostChanged = (src: CustomProvider, baseUrl: string) =>
   !!baseUrl.trim() && !!safeHttpUrl(baseUrl.trim()) && origin(baseUrl) !== origin(src.base_url)
-
-const urlChanged = (src: CustomProvider, baseUrl: string) => baseUrl.trim() !== src.base_url
 
 const testText = (r: TestCustomProviderResult) =>
   r.chat_error
@@ -159,16 +153,13 @@ function Body({
   // After an add: the provider's label, name and default model, for the "is ready" step.
   const [added, setAdded] = useState<{ label: string; name: string; model: string } | null>(null)
   // A superuser's provider is shared with everyone; a member's is theirs alone (custom_providers.rs).
-  const me = useQuery(meQuery).data
-  const shared = !!me?.is_superuser
+  const shared = !!useQuery(meQuery).data?.is_superuser
   const ids = useId()
   const announce = useAnnounce()
   const save = useSaveCustomProvider()
   const test = useTestCustomProvider()
   const src = mode.kind === 'edit' ? mode.provider : null
-  // A manager editing someone else's provider: any base URL change takes the key again (custom_providers.rs).
-  const foreign = !!src?.created_by && src.created_by !== me?.sub
-  const [schema] = useState(() => schemaFor(src, foreign))
+  const [schema] = useState(() => schemaFor(src))
   const {
     control,
     register,
@@ -202,7 +193,6 @@ function Body({
   const urlBad = !!baseUrl && !safeHttpUrl(baseUrl.trim())
   const modelBlocked = !!errs.defaultModel
   const newHost = !!src && hostChanged(src, baseUrl)
-  const keyAgain = !!src && foreign && urlChanged(src, baseUrl)
   const invalid = Object.keys(errs).length > 0
   const busy = save.isPending || isSubmitting
   const { reset: resetSave } = save
@@ -236,8 +226,7 @@ function Body({
             id: mode.provider.id,
             body: {
               display_name: name.trim(),
-              // Only when it moved: an unchanged URL resent would read as a change to someone else's provider.
-              ...(baseUrl.trim() !== mode.provider.base_url ? { base_url: baseUrl.trim() } : {}),
+              base_url: baseUrl.trim(),
               ...version,
               ...(key ? { api_key: key } : {}),
               ...(defaultModel.trim() ? { default_model: defaultModel.trim() } : {}),
@@ -447,8 +436,6 @@ function Body({
             {!src ? <p className="text-xs text-muted-foreground">{copy.cpKeyHint}</p> : null}
             {newHost ? (
               <Warn>{copy.cpKeyNewHost}</Warn>
-            ) : keyAgain || routerError(saveError).field === 'key' ? (
-              <Warn>{copy.cpKeyAgain}</Warn>
             ) : src?.api_key_set ? (
               <p className="text-xs text-muted-foreground">
                 {copy.keySaved}. {copy.cpKeyKeep}
@@ -529,8 +516,7 @@ function Body({
           </div>
         </div>
         <SheetFooter className="sticky bottom-0 border-t border-border bg-background">
-          {/* A key-field error (`api_key_required`) shows under the key instead. */}
-          {saveError && routerError(saveError).field !== 'key' ? (
+          {saveError ? (
             <p role="alert" className="text-sm text-destructive">
               {routerError(saveError).problem} {routerError(saveError).cause}
             </p>

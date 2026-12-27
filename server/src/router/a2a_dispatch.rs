@@ -452,6 +452,17 @@ async fn reconnect_stream(
         ));
     }
 
+    // A coding agent's approval is answered over the live ACP connection of the turn or background
+    // phase that asked it, never resumed through a continuation buffer: nothing ever appends to
+    // one for it, so a reconnect would hang. What follows the answer is on that turn's or phase's
+    // own stream (`tasks/resubscribe` on its task).
+    if row.origin == nasiko_hitl::HitlOrigin::CodingAgent {
+        return Err(A2aDispatchError::InvalidRequest(
+            "reconnect is not available for a coding agent's approval — follow its turn or background phase with tasks/resubscribe instead"
+                .into(),
+        ));
+    }
+
     // Still pending — nothing has been dispatched for delivery at all, so no buffer exists or
     // ever will until a human resolves this row. `watch()` would otherwise conjure up a fresh,
     // permanently-non-terminal buffer for it.
@@ -3596,6 +3607,10 @@ async fn harness_agent_stream(
     .map_err(|e| match e {
         crate::coding::turn::CodingTurnError::Busy
         | crate::coding::turn::CodingTurnError::Superseded => A2aDispatchError::SessionBusy,
+        e @ (crate::coding::turn::CodingTurnError::BackgroundBusy
+        | crate::coding::turn::CodingTurnError::BackgroundRunning) => {
+            A2aDispatchError::BackgroundBusy(e.to_string())
+        }
         crate::coding::turn::CodingTurnError::SessionLimit => A2aDispatchError::SessionLimit,
         crate::coding::turn::CodingTurnError::NotConfigured(message) => {
             A2aDispatchError::Unavailable(message)
@@ -3647,6 +3662,11 @@ async fn open_coding_flow(state: &AppState, turn: &CodingDispatch<'_>) -> String
 /// Upsert the `chat_sessions` row for a coding-agent dispatch turn (with `agent_id`
 /// set, unlike [`ensure_orchestrator_chat_session`]) and persist the user message
 /// unless the client owns its transcript. Fire-and-forget bookkeeping.
+///
+/// A harness session opened with `POST /api/sessions` exists before its first message, under the
+/// placeholder title; that message names it, as it names a row this insert creates. Only its
+/// owner's message does (the contextId names the row, whoever sent it), and only before its first
+/// reply, so a later message never renames it.
 async fn ensure_coding_chat_session(
     state: &AppState,
     context_id: &str,
@@ -3672,13 +3692,19 @@ async fn ensure_coding_chat_session(
 
     let _ = sqlx::query(
         "INSERT INTO chat_sessions (session_id, user_id, agent_id, agent_url, title) \
-         VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id) DO NOTHING",
+         VALUES ($1, $2, $3, $4, $5) \
+         ON CONFLICT (session_id) DO UPDATE SET title = EXCLUDED.title \
+         WHERE $7 AND chat_sessions.user_id = EXCLUDED.user_id AND chat_sessions.title = $6 \
+           AND NOT EXISTS (SELECT 1 FROM chat_messages m \
+                           WHERE m.session_id = EXCLUDED.session_id AND m.role = 'assistant')",
     )
     .bind(context_id)
     .bind(user_id)
     .bind(agent_id)
     .bind(format!("/api/agents/{agent_id}"))
     .bind(&title)
+    .bind(crate::coding_agent_telemetry::CODING_SESSION_PLACEHOLDER)
+    .bind(!user_message.trim().is_empty())
     .execute(&state.db)
     .await;
 
@@ -4184,6 +4210,8 @@ pub enum A2aDispatchError {
     SessionNotFound,
     /// The harness session already has a turn running.
     SessionBusy,
+    /// The session's last turn's subagents still work in its background phase.
+    BackgroundBusy(String),
     /// Every running session of the caller's harness agent is in use, so the session's sandbox
     /// could not start (`sessions::room`).
     SessionLimit,
@@ -4273,6 +4301,7 @@ impl A2aDispatchError {
                 -32608,
                 "another turn is already running for this session".to_string(),
             ),
+            Self::BackgroundBusy(message) => (StatusCode::CONFLICT, -32608, message),
             Self::SessionLimit => (
                 StatusCode::CONFLICT,
                 crate::sessions::room::SESSION_LIMIT_RPC_CODE,
