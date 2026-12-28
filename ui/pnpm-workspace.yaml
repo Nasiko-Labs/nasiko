@@ -22,6 +22,9 @@ overrides:
   # CVE-2026-140006 (NAS-1750). 11 keeps 10's API and entry points. Not typescript-eslint 8.76, which takes 11
   # itself: lint ran out of its 8 GB heap with it. Drop this when typescript-eslint moves without that regression.
   '@typescript-eslint/typescript-estree>minimatch': ^11.0.13
+  # monaco-editor 0.58 pins dompurify 3.4.17; before 3.5.0 it carries GHSA-qm7q-q8h9-jg8q and GHSA-hrxw-jjj6-2g2j
+  # (SAFE_FOR_TEMPLATES bypasses; Monaco does not set that option). 3.5 keeps 3.4's API. Drop this once Monaco takes 3.5.
+  'monaco-editor>dompurify': ^3.5.2
 
 # A dependency's install script runs only if it is decided here (pnpm 12 refuses an install with an undecided one).
 #   esbuild              only re-checks its native binary, which its platform package already provides
