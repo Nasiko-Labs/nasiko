@@ -99,7 +99,7 @@ test-unit:
 # adapter versions are pinned in each image's Dockerfile (`ARG`s); the recipe passes the same pins.
 # Needs the x86_64-unknown-linux-musl target and Docker. Usage: just build-harness-images [TAG] [REPO]
 # (REPO is the registry namespace the images are tagged under, e.g. a Docker Hub user or org).
-build-harness-images TAG="0.1.0" REPO="nasiko":
+build-harness-images TAG="0.2.0" REPO="nasiko":
     #!/usr/bin/env bash
     set -euo pipefail
     cargo build --release -p nasiko-harness-shim -p nasiko-harness --target x86_64-unknown-linux-musl

@@ -1166,7 +1166,7 @@ GET /api/harnesses
     {
       "id": "opencode",
       "name": "OpenCode",
-      "image": "opencode:0.1.0",
+      "image": "opencode:0.2.0",
       "protocol_version": 1,
       "enabled": true
     }
