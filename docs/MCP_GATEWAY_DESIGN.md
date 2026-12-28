@@ -672,7 +672,7 @@ sequenceDiagram
 ### 9.4a Built-in servers
 
 A table of well-known remote MCP servers is compiled into the product (`mcp-gateway/src/builtin_catalog.rs`: Linear, Notion, Sentry,
-Atlassian, Stripe, Supabase, Neon, Tavily, Anakin, GitHub, Firecrawl, DeepWiki, Context7, Exa). At boot the server registers each
+Atlassian, Stripe, Supabase, Neon, Tavily, Anakin, Zoma, GitHub, Firecrawl, DeepWiki, Context7, Exa). At boot the server registers each
 one it has not seen, owned by the first superuser and shared publicly (`server/src/builtin_mcp.rs`), so every user sees it and connects with
 their own sign-in or API key; none carries a credential. Each built-in's connector is recorded in `mcp_builtin_connectors` with the
 workspace admin's on/off switch (Settings → MCP toolkits, `PUT /api/settings/mcp-catalog/{slug}`); only that row makes a connector a built-in,

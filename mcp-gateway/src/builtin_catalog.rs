@@ -149,6 +149,16 @@ pub const BUILTIN_MCP: &[BuiltinMcp] = &[
         tool_count: 22,
     },
     BuiltinMcp {
+        slug: "zoma",
+        display_name: "Zoma External",
+        description: "Run ad campaigns on Meta, Google and X from your agents: campaigns, audiences, budgets, reporting and A/B and lift experiments.",
+        url: "https://api.agentweb.pro/api/meta-toolkit/mcp",
+        auth_type: "oauth2",
+        oauth_scopes: None,
+        logo: logos::ZOMA,
+        tool_count: 45,
+    },
+    BuiltinMcp {
         slug: "github",
         display_name: "GitHub External",
         description: "Read repositories, issues and pull requests, and search code on GitHub. Each user enters their own personal access token.",
