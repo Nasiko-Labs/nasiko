@@ -413,6 +413,12 @@ async fn start_turn(
     // fail loud instead of leaving the agent silently toolless.
     let params = session_params(state, &req.session_token, cwd, conn.capabilities().mcp_http)?;
     let acp_session = open_acp_session(&state.db, &conn, lease, params).await?;
+    if req.hitl_enabled
+        && super::proxy::classify_image(&req.spec.image)
+            == Some(super::proxy::CodingAgentKind::Codex)
+    {
+        hold_codex_to_asking(&conn, &acp_session).await?;
+    }
 
     // Accumulate a telemetry event from the turn's updates (NAS-841), attributed
     // to the user the proxy resolved. Metadata-only: the proxy already wrote the
@@ -479,6 +485,27 @@ async fn start_turn(
 /// and the new id is re-recorded so later turns stop retrying the dead one.
 ///
 /// Shared by the exec path and the harness path (`sessions::turn`).
+/// Under HITL, put a deployed Codex agent in its Read-only mode before the prompt. Nothing else can
+/// make it ask: `codex-acp` takes no `-c` flags, and Codex refuses `approval_policy = "untrusted"` in
+/// its config. Nasiko's harness image patches Read-only to ask before every patch and every command
+/// its rules do not allow (`agents/harnesses/codex/patch-modes.mjs`); an image without the patch runs
+/// Codex's own read-only sandbox there, where an edit asks and a command asks or fails. An agent that
+/// cannot be put there is refused rather than run unasked.
+async fn hold_codex_to_asking(
+    conn: &AcpConnection,
+    session: &SessionId,
+) -> Result<(), CodingTurnError> {
+    let map = super::modes::harness_modes::HarnessModes::of(super::proxy::CodingAgentKind::Codex)
+        .mode_map();
+    super::modes::apply::hold_to_asking(conn, session, &map)
+        .await
+        .map_err(|why| {
+            CodingTurnError::Setup(format!(
+                "approvals are on, but the Codex agent could not be put in its read-only mode, so it would act without asking: {why}"
+            ))
+        })
+}
+
 pub(crate) async fn open_acp_session(
     db: &sqlx::PgPool,
     conn: &AcpConnection,
@@ -2195,7 +2222,9 @@ fn hitl_delegate(
     // Only a harness session records its pending card on the row, and only its shim hands a
     // request the agent still waits on to the next connection.
     if let Some(sink) = input.pending_sink {
-        delegate = delegate.with_pending_sink(sink).taking_up_earlier_cards();
+        delegate = delegate
+            .with_pending_sink(sink)
+            .taking_up_earlier_cards(state.db.clone());
     }
     if let Some(cancel) = input.cancel {
         delegate = delegate.with_cancel(cancel);

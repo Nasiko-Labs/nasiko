@@ -6119,6 +6119,16 @@ async fn an_answer_given_while_no_connection_held_the_card_reaches_the_agent() {
         1,
         "nobody was asked twice"
     );
+    let still_carried: bool =
+        sqlx::query_scalar("SELECT question ? 'carried_over' FROM hitl_requests WHERE id = $1")
+            .bind(card)
+            .fetch_one(db)
+            .await
+            .unwrap();
+    assert!(
+        !still_carried,
+        "the answer reaches the agent once: a request asked again with the same id gets a card of its own"
+    );
     let _ = std::fs::remove_dir_all(&dir);
     w.server.cleanup().await;
 }

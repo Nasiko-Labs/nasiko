@@ -90,6 +90,7 @@ export const HARNESS_MOCK_VARIANTS = [
   'coding-session',
   'coding-turn-running',
   'coding-agents-working',
+  'coding-turn-failed',
   // LLM router page variants; same reason.
   'router-empty',
   'router-409',

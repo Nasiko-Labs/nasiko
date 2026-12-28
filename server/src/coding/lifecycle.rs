@@ -238,6 +238,10 @@ pub struct BackgroundBeat {
 /// pending-approval pointer, the heartbeat itself) stays valid. Renewing this way on every beat
 /// means a rename a database blip missed lands on the next one. Reads the session's picked mode,
 /// and takes any cancel requested since the last beat. `None` when the lease is lost.
+///
+/// The cancel is read under the row's lock (`FOR UPDATE`), so one that commits as the beat runs is
+/// either returned here or left for the next beat; a plain subquery would read it from the
+/// statement's snapshot and the update would clear it unseen.
 pub async fn heartbeat_as(
     db: &PgPool,
     lease: &TurnLease,
@@ -245,11 +249,16 @@ pub async fn heartbeat_as(
     active_turn_id: &str,
 ) -> sqlx::Result<Option<BackgroundBeat>> {
     let renewed: Option<(Option<String>, bool)> = sqlx::query_as(
-        "UPDATE chat_sessions AS s \
+        "WITH before AS ( \
+             SELECT session_id, cancel_requested_at FROM chat_sessions \
+             WHERE session_id = $1 AND turn_owner = $2 AND turn_fence = $4 \
+             FOR UPDATE \
+         ) \
+         UPDATE chat_sessions AS s \
          SET lease_expires_at = now() + ($3::bigint * interval '1 second'), active_turn_id = $5, \
              cancel_requested_at = NULL \
-         FROM (SELECT cancel_requested_at FROM chat_sessions WHERE session_id = $1) AS before \
-         WHERE s.session_id = $1 AND s.turn_owner = $2 AND s.turn_fence = $4 \
+         FROM before \
+         WHERE s.session_id = before.session_id \
          RETURNING s.desired_mode, before.cancel_requested_at IS NOT NULL",
     )
     .bind(&lease.session_id)

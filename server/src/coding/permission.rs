@@ -156,8 +156,8 @@ pub struct HitlPermissionDelegate {
     subagents: Option<TurnSubagents>,
     /// Whether a request may be one an earlier connection already showed a card for, which is then
     /// taken up again (`carried_cards`): a harness session's shim hands a request the agent still
-    /// waits on to the next connection.
-    takes_up_cards: bool,
+    /// waits on to the next connection. Holds the database the card taken up is claimed in.
+    takes_up_cards: Option<sqlx::PgPool>,
 }
 
 /// A permission request, and the id its tool call goes by off the ACP wire: a subagent's is keyed
@@ -198,14 +198,14 @@ impl HitlPermissionDelegate {
             turn_deadline: None,
             approvals: None,
             subagents: None,
-            takes_up_cards: false,
+            takes_up_cards: None,
         }
     }
 
     /// Take up again the card an earlier connection showed for a request the agent sends anew,
     /// rather than ask a person twice (see `carried_cards`).
-    pub fn taking_up_earlier_cards(mut self) -> Self {
-        self.takes_up_cards = true;
+    pub fn taking_up_earlier_cards(mut self, db: sqlx::PgPool) -> Self {
+        self.takes_up_cards = Some(db);
         self
     }
 
@@ -321,10 +321,9 @@ impl HitlPermissionDelegate {
         request: &RequestPermissionRequest,
         asker: Option<&Asker>,
     ) -> Option<nasiko_hitl::HitlRequest> {
-        if !self.takes_up_cards {
-            return None;
-        }
+        let db = self.takes_up_cards.as_ref()?;
         let card = super::carried_cards::find(
+            db,
             self.store.as_ref(),
             &self.session_id,
             self.owner_user_id,

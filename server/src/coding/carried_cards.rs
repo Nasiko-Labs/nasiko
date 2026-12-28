@@ -79,8 +79,10 @@ pub(crate) async fn keep_for_the_next_connection(
 
 /// The card an earlier connection showed for the request `tool_call_id` of `asker` (its subagent's
 /// session, `None` for the session's own), when it is still to be taken up: pending, or left open
-/// for the next connection and answered since. The newest such card; `None` when there is none.
+/// for the next connection and answered since. The newest such card, claimed ([`claim`]); `None`
+/// when there is none.
 pub(crate) async fn find(
+    db: &PgPool,
     store: &dyn HitlStore,
     session_id: &str,
     owner: Uuid,
@@ -95,11 +97,36 @@ pub(crate) async fn find(
         }
     };
     let oldest = chrono::Utc::now() - OLDEST_CARRIED;
-    cards
+    let card = cards
         .into_iter()
         .filter(|card| card.created_at > oldest && still_to_take_up(card))
         .filter(|card| is_for(&card.question, asker, tool_call_id))
-        .max_by_key(|card| card.created_at)
+        .max_by_key(|card| card.created_at)?;
+    claim(db, card.id).await.then_some(card)
+}
+
+/// Take the [`CARRIED`] mark off the card `id` as a connection takes it up, so its answer reaches
+/// the agent once: a request asked again later with the same id (a retry, another reconnect, a
+/// harness that reuses ids) gets a card of its own. A card still pending is taken up whatever its
+/// mark, and is marked again if this connection leaves it open too. `false` when an answered card
+/// was claimed by another connection first, or the claim could not be written (the request is then
+/// asked anew rather than answered by a card that may have reached the agent already).
+async fn claim(db: &PgPool, id: Uuid) -> bool {
+    let claimed = sqlx::query(
+        "UPDATE hitl_requests SET question = question - $2 \
+         WHERE id = $1 AND (status = 'pending' OR question ? $2)",
+    )
+    .bind(id)
+    .bind(CARRIED)
+    .execute(db)
+    .await;
+    match claimed {
+        Ok(done) => done.rows_affected() == 1,
+        Err(e) => {
+            tracing::warn!(hitl_id = %id, error = %e, "coding HITL: a card to take up again could not be claimed");
+            false
+        }
+    }
 }
 
 /// Take `card` up on a new connection: hold its answer to the files it kept, as `guard` held it

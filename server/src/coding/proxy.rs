@@ -135,7 +135,9 @@ pub fn classify_image(image: &str) -> Option<CodingAgentKind> {
 /// adapter runs in `permissionMode = "default"`); and the Codex harness image
 /// starts its adapter in Workspace access, which the image patches to ask before
 /// every patch and every command its rules do not allow
-/// (`agents/harnesses/codex/patch-modes.mjs`). The Codex adapter takes no `-c`
+/// (`agents/harnesses/codex/patch-modes.mjs`); a deployed Codex agent with HITL on,
+/// whose image may lack that patch, is put in Read-only before every prompt and
+/// refused when it cannot be (`turn::hold_codex_to_asking`). The Codex adapter takes no `-c`
 /// flags: its web search is turned off through [`CODEX_CONFIG_ENV`] instead (see
 /// [`routed_model_env`]).
 pub fn derive_acp_command(image: &str) -> Option<Vec<String>> {

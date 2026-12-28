@@ -95,6 +95,32 @@ pub async fn apply_session_mode(
     }
 }
 
+/// Put the agent in its native mode for `ask`, and fail unless it ends in a mode `map` knows to
+/// allow no more than that. For an agent nothing else makes ask (no gate holds its own tools), so
+/// a turn is refused rather than run with the agent acting unasked. The error says why.
+pub async fn hold_to_asking(
+    agent: &dyn ModeAgent,
+    session: &SessionId,
+    map: &ModeMap,
+) -> Result<(), String> {
+    let wanted = Wanted {
+        effective: SessionMode::Ask,
+        map,
+    };
+    let applied = apply_session_mode(agent, session, &wanted).await;
+    let asks = applied
+        .agent_mode_id
+        .as_deref()
+        .and_then(|id| map.known_mode_of(id))
+        .is_some_and(|level| level <= SessionMode::Ask);
+    if asks {
+        return Ok(());
+    }
+    Err(applied
+        .warning
+        .unwrap_or_else(|| "it advertised no modes".to_owned()))
+}
+
 async fn switch(
     agent: &dyn ModeAgent,
     session: &SessionId,
@@ -496,5 +522,51 @@ mod tests {
         let applied = run(&agent, SessionMode::Auto, &claude_map()).await;
         assert_eq!(agent.calls(), ["default"]);
         assert!(applied.warning.unwrap().contains("stricter"));
+    }
+
+    fn codex_modes(current: &str) -> SessionModes {
+        modes(
+            ModeSurface::Legacy,
+            current,
+            &["read-only", "workspace-write", "agent-full-access"],
+        )
+    }
+
+    fn codex_map() -> ModeMap {
+        HarnessModes::of(CodingAgentKind::Codex).mode_map()
+    }
+
+    #[tokio::test]
+    async fn an_agent_held_to_asking_is_switched_to_its_mode_for_ask() {
+        let agent = FakeAgent::new(Some(codex_modes("agent-full-access")), Reply::Accepts);
+        let session = SessionId::new("s");
+        assert_eq!(hold_to_asking(&agent, &session, &codex_map()).await, Ok(()));
+        assert_eq!(agent.calls(), ["read-only"]);
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_cannot_be_held_to_asking_is_refused() {
+        let session = SessionId::new("s");
+        let no_modes = FakeAgent::new(None, Reply::Accepts);
+        assert!(
+            hold_to_asking(&no_modes, &session, &codex_map())
+                .await
+                .is_err()
+        );
+        let refuses = FakeAgent::new(Some(codex_modes("agent-full-access")), Reply::Rejects);
+        assert!(
+            hold_to_asking(&refuses, &session, &codex_map())
+                .await
+                .is_err()
+        );
+        let unknown = FakeAgent::new(
+            Some(modes(ModeSurface::Legacy, "yolo", &["yolo"])),
+            Reply::Accepts,
+        );
+        assert!(
+            hold_to_asking(&unknown, &session, &codex_map())
+                .await
+                .is_err()
+        );
     }
 }
