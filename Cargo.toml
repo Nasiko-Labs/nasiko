@@ -9,6 +9,7 @@ members = [
     "observability",
     "pricing",
     "event-store",
+    "insights",
     "savings",
     "runtime",
     "react-agent",
@@ -56,6 +57,7 @@ nasiko-compress = { path = "compress" }
 nasiko-config = { path = "config" }
 nasiko-pricing = { path = "pricing" }
 nasiko-event-store = { path = "event-store" }
+nasiko-insights = { path = "insights" }
 nasiko-savings = { path = "savings" }
 nasiko-flow = { path = "flow" }
 nasiko-step-dag = { path = "step-dag" }
@@ -121,9 +123,14 @@ utoipa-swagger-ui = { version = "10", features = ["axum"] }
 serde = { version = "1", features = ["derive"] }
 # `raw_value`: the agent state API stores and returns JSON bodies byte for byte, never re-encoded.
 serde_json = { version = "1", features = ["raw_value"] }
+# JSON Schema for MCP tool output schemas; the version rmcp already uses, with its `chrono04` feature.
+schemars = { version = "1", features = ["chrono04"] }
 
 # ─── Text / patterns ────────────────────────────────────────────────────────
 regex = "1"
+# SQL parser for the insights_pg_query guard (TECH-2026-050): one SELECT, allowed relations and
+# functions only. Pinned to the version already in the tree (via datafusion) so there is one copy.
+sqlparser = { version = "0.62", features = ["visitor"] }
 # Unified diffs written and applied in process, for replay evals (the server has no git CLI).
 diffy = "0.4"
 
@@ -238,6 +245,7 @@ bytes = "1"
 # Lance builds need `protoc` on PATH. Arrow must match the version Lance links.
 # `gcp` for native `gs://` cold paths: GCS's S3 API ignores If-None-Match, so
 # commits there are atomic only through the native API.
+datafusion = "54.1"
 lance = { version = "13.0.0", default-features = false, features = ["aws", "gcp"] }
 lance-io = { version = "13.0.0", default-features = false, features = ["aws", "gcp"] }
 lance-index = "13.0.0"
@@ -260,7 +268,7 @@ tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 # ─── Agent Client Protocol (coding-agent transport) ─────────────────────────
 # Official Rust SDK for ACP (Agent Client Protocol). Pinned to the v1 schema;
 # `unstable_*` features are deliberately left off (see oss/acp-client).
-agent-client-protocol = { version = "5.7.0", features = ["process"] }
+agent-client-protocol = "2.2.0"
 
 # ─── Common utilities ───────────────────────────────────────────────────────
 chrono = { version = "0.4", features = ["serde"] }

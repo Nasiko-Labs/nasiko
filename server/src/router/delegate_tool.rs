@@ -95,6 +95,8 @@ pub fn sub_task_part(turn: usize, execution_id: Uuid, e: &StepEvent) -> serde_js
 
 /// Metadata key on a routed assistant row holding its saved `sub_task` lanes.
 pub const SAVED_LANES_KEY: &str = "sub_tasks";
+/// Reply metadata key for saved built-in tool calls (`name`, `success`, `duration_ms`).
+pub const SAVED_TOOLS_KEY: &str = "builtin_tools";
 
 fn is_terminal(status: Option<&str>) -> bool {
     matches!(status, Some("success" | "failed"))

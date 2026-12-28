@@ -314,11 +314,12 @@ function defaultRelease(): string {
 }
 
 /**
- * Whether Weave (the EE assistant, its generated views and the GenUI frame) is in this build. Weave is not part of
+ * Whether Weave (the EE assistant: side panel, chat panel and agent features) is in this build. Weave is not part of
  * the current release (decided 13 Nov 2026): production builds, web and desktop, leave it out unless
  * `NASIKO_WEAVE=on`; dev servers and tests keep it unless `NASIKO_WEAVE=off`. When Weave ships, flip
- * `WEAVE_IN_RELEASES`. Read in the code as `import.meta.env.NASIKO_WEAVE_COMPILED_IN`, a boolean literal, so a build
- * without it drops the code instead of hiding it.
+ * `WEAVE_IN_RELEASES`. It gates only Weave, not dashboards (Dashboards, /workspace/<id>, /view, the GenUI frame): those
+ * are in every Enterprise build. Read in the code as `import.meta.env.NASIKO_WEAVE_COMPILED_IN`, a boolean literal, so a
+ * build without it drops the code instead of hiding it.
  */
 const WEAVE_IN_RELEASES = false
 

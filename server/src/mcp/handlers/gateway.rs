@@ -23,6 +23,7 @@ use uuid::Uuid;
 use nasiko_mcp_gateway::protocol;
 use nasiko_mcp_gateway::types::codes;
 
+use crate::mcp::user_policy::{self, UserRole};
 use crate::state::AppState;
 
 /// Agent-facing MCP JSON-RPC gateway. Generic `tools/list` / `tools/call`
@@ -65,15 +66,36 @@ pub async fn mcp_gateway(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Response {
-    // Rule 1: authenticate the agent by its deploy-time gateway credential.
-    let Some(token) = bearer_token(&headers) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            "missing Authorization: Bearer <MCP_GATEWAY_TOKEN>",
-        )
-            .into_response();
+    // Rule 1: authenticate the agent by its deploy-time gateway credential, or the user by their
+    // bearer JWT. A browser has neither in script reach (its session is the HttpOnly
+    // `access_token` cookie), so with no `Authorization` header at all the cookie is read as a
+    // user session, behind the same cross-origin write check as the REST API.
+    let token: String = match bearer_token(&headers) {
+        Some(t) => t.to_string(),
+        None => {
+            let Some(cookie) = cookie_session_token(&headers) else {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    "missing Authorization: Bearer <MCP_GATEWAY_TOKEN>",
+                )
+                    .into_response();
+            };
+            if crate::auth::middleware::is_cross_origin_cookie_write(
+                &state,
+                &axum::http::Method::POST,
+                &headers,
+            ) {
+                return crate::auth::middleware::cross_origin_refused();
+            }
+            // A cookie is only ever a user session: never an agent or session-harness token.
+            if user_caller(&state, &cookie).await.is_none() {
+                return (StatusCode::UNAUTHORIZED, "invalid or expired session").into_response();
+            }
+            cookie
+        }
     };
-    dispatch(&state, token, &headers, body).await
+    let token: &str = &token;
+    dispatch(&state, token, &headers, body, true).await
 }
 
 /// URL-credential form of [`mcp_gateway`] — `POST /api/mcp/s/{token}`.
@@ -144,14 +166,21 @@ pub async fn mcp_gateway_via_url(
     if token.trim().is_empty() {
         return (StatusCode::UNAUTHORIZED, "empty gateway token").into_response();
     }
-    dispatch(&state, token.trim(), &headers, body).await
+    // URL form: agent credentials only. A user JWT in a URL would leak into logs.
+    dispatch(&state, token.trim(), &headers, body, false).await
 }
 
 /// Shared body of both entry points: everything after the credential has been
 /// located. Keeping this single means the two forms cannot drift into different
 /// authorization behaviour — the URL form is a transport detail, not a weaker
 /// door.
-async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Value) -> Response {
+async fn dispatch(
+    state: &AppState,
+    token: &str,
+    headers: &HeaderMap,
+    body: Value,
+    allow_user: bool,
+) -> Response {
     // `method` must be known before the protocol-version check below, because
     // the check is gated on it: streamable-http clients (openai-agents,
     // pydantic-ai, Claude Code) open a session with a method this gateway
@@ -240,11 +269,12 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
     // A harness session's calls are held to the session's mode (TECH-2026-019 §6). Only a session
     // token names the session, so only its calls carry one.
     let mut session_mode = None;
-    let (agent_id, user_id, verified_flow_id, synthesized_tp): (
+    let (agent_id, user_id, verified_flow_id, synthesized_tp, user_role): (
         Uuid,
         Uuid,
         Option<String>,
         Option<String>,
+        Option<UserRole>,
     ) = match session_identity(state, token, header_traceparent).await {
         SessionResolution::Session {
             agent_id,
@@ -266,87 +296,103 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
                 }
             };
             let synthesized = synth_traceparent(&flow_id);
-            (agent_id, user_id, Some(flow_id), Some(synthesized))
+            (agent_id, user_id, Some(flow_id), Some(synthesized), None)
         }
         SessionResolution::Deny(resp) => return resp,
         SessionResolution::NotSession => {
-            let agent_id = match nasiko_mcp_gateway::agent_tokens::authenticate(&state.db, token)
-                .await
-            {
-                Ok(Some(id)) => id,
-                Ok(None) => {
-                    return (StatusCode::UNAUTHORIZED, "unknown or revoked gateway token")
-                        .into_response();
-                }
-                // Rule 5: identity store unreachable → fail closed (403, not
-                // a retryable 5xx that could be read as "try without auth"),
-                // matching FlowGuard's GuardUnavailable posture.
-                Err(e) => {
-                    tracing::error!(error = %e, "mcp gateway: token lookup failed — failing closed");
-                    return (StatusCode::FORBIDDEN, "identity store unavailable").into_response();
-                }
+            let user = if user_path_allowed(allow_user, token) {
+                user_caller(state, token).await
+            } else {
+                None
             };
-
-            // Resolve the user identity. `tools/call` (rules 3+4) requires the
-            // traceparent to name a live flow this agent was dispatched into —
-            // the flow's user is the authorization subject — except for a
-            // CLI-bound local coding-agent row or a discovered A2A agent (rule
-            // 3b, `agent_owner` below), which has no flow to require and
-            // resolves to its owner instead.
-            // Read-only methods (initialize/ping/tools/list, rule 2) work
-            // agent-only: the flow user when one resolves, else the agent's
-            // owner (startup-time tool discovery happens outside any flow).
-            let (user_id, verified_flow_id) = match flow_user(state, header_traceparent, agent_id)
+            if let Some((uid, role)) = user {
+                (Uuid::nil(), uid, None, None, Some(role))
+            } else {
+                let agent_id = match nasiko_mcp_gateway::agent_tokens::authenticate(
+                    &state.db, token,
+                )
                 .await
-            {
-                Ok((user_id, flow_id)) => (user_id, Some(flow_id)),
-                Err(denial) => match agent_owner(state, agent_id).await {
-                    // Deliberate policy (MCP_GATEWAY_AGENT_AUTH.md §5, rule
-                    // 3b): a local coding agent — a row the CLI bound with
-                    // `coding_agent_integration_id` — or an A2A agent the CLI
-                    // discovered (`discovered_on`) is never dispatched
-                    // through the proxy, so it never has a flow; it acts as
-                    // its owner instead, even for `tools/call`. Same
-                    // predicate the LLM router uses for the same rows
-                    // (`oss/llm-router/src/resolver/mod.rs`,
-                    // `coding_agent_integration_id IS NOT NULL` /
-                    // `discovered_on IS NOT NULL`), so the
-                    // gateway and the router agree on which rows count as
-                    // "personal desks" — though not on how they're billed:
-                    // the router always attributes these rows to their
-                    // owner with no flow at all, while the gateway takes a
-                    // verified flow first (above) and only reaches this
-                    // fallback when one doesn't resolve. That difference is
-                    // unreachable today: a coding-agent row is never
-                    // dispatched into, so nothing ever has an endpoint of
-                    // its own to route a flow to.
-                    Ok(Some((owner, true))) => (owner, None),
-                    // Every other flow-less `tools/call` stays denied
-                    // (rules 3+4).
-                    Ok(_) if method == "tools/call" => return denial,
-                    // Read-only methods (rule 2): agent-only identity via
-                    // the owner — unchanged from before the coding-agent
-                    // policy existed.
-                    Ok(Some((owner, false))) => (owner, None),
+                {
+                    Ok(Some(id)) => id,
                     Ok(None) => {
-                        return (
-                            StatusCode::UNAUTHORIZED,
-                            "agent no longer exists — gateway token is stale",
-                        )
+                        return (StatusCode::UNAUTHORIZED, "unknown or revoked gateway token")
                             .into_response();
                     }
-                    // Rule 5 again: an unreachable identity store is not
-                    // "the agent is gone". Reporting 401 here would tell a
-                    // healthy agent its credential is stale and trigger a
-                    // pointless rotate/redeploy.
+                    // Rule 5: identity store unreachable → fail closed (403, not
+                    // a retryable 5xx that could be read as "try without auth"),
+                    // matching FlowGuard's GuardUnavailable posture.
                     Err(e) => {
-                        tracing::error!(error = %e, %agent_id, "mcp gateway: owner lookup failed — failing closed");
+                        tracing::error!(error = %e, "mcp gateway: token lookup failed — failing closed");
                         return (StatusCode::FORBIDDEN, "identity store unavailable")
                             .into_response();
                     }
-                },
-            };
-            (agent_id, user_id, verified_flow_id, None)
+                };
+
+                // Resolve the user identity. `tools/call` (rules 3+4) requires the
+                // traceparent to name a live flow this agent was dispatched into —
+                // the flow's user is the authorization subject — except for a
+                // CLI-bound local coding-agent row or a discovered A2A agent (rule
+                // 3b, `agent_owner` below), which has no flow to require and
+                // resolves to its owner instead.
+                // Read-only methods (initialize/ping/tools/list, rule 2) work
+                // agent-only: the flow user when one resolves, else the agent's
+                // owner (startup-time tool discovery happens outside any flow).
+                let (user_id, verified_flow_id) = match flow_user(
+                    state,
+                    header_traceparent,
+                    agent_id,
+                )
+                .await
+                {
+                    Ok((user_id, flow_id)) => (user_id, Some(flow_id)),
+                    Err(denial) => match agent_owner(state, agent_id).await {
+                        // Deliberate policy (MCP_GATEWAY_AGENT_AUTH.md §5, rule
+                        // 3b): a local coding agent — a row the CLI bound with
+                        // `coding_agent_integration_id` — or an A2A agent the CLI
+                        // discovered (`discovered_on`) is never dispatched
+                        // through the proxy, so it never has a flow; it acts as
+                        // its owner instead, even for `tools/call`. Same
+                        // predicate the LLM router uses for the same rows
+                        // (`oss/llm-router/src/resolver/mod.rs`,
+                        // `coding_agent_integration_id IS NOT NULL` /
+                        // `discovered_on IS NOT NULL`), so the
+                        // gateway and the router agree on which rows count as
+                        // "personal desks" — though not on how they're billed:
+                        // the router always attributes these rows to their
+                        // owner with no flow at all, while the gateway takes a
+                        // verified flow first (above) and only reaches this
+                        // fallback when one doesn't resolve. That difference is
+                        // unreachable today: a coding-agent row is never
+                        // dispatched into, so nothing ever has an endpoint of
+                        // its own to route a flow to.
+                        Ok(Some((owner, true))) => (owner, None),
+                        // Every other flow-less `tools/call` stays denied
+                        // (rules 3+4).
+                        Ok(_) if method == "tools/call" => return denial,
+                        // Read-only methods (rule 2): agent-only identity via
+                        // the owner — unchanged from before the coding-agent
+                        // policy existed.
+                        Ok(Some((owner, false))) => (owner, None),
+                        Ok(None) => {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                "agent no longer exists — gateway token is stale",
+                            )
+                                .into_response();
+                        }
+                        // Rule 5 again: an unreachable identity store is not
+                        // "the agent is gone". Reporting 401 here would tell a
+                        // healthy agent its credential is stale and trigger a
+                        // pointless rotate/redeploy.
+                        Err(e) => {
+                            tracing::error!(error = %e, %agent_id, "mcp gateway: owner lookup failed — failing closed");
+                            return (StatusCode::FORBIDDEN, "identity store unavailable")
+                                .into_response();
+                        }
+                    },
+                };
+                (agent_id, user_id, verified_flow_id, None, None)
+            }
         }
     };
 
@@ -392,7 +438,9 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
             otel.kind = "client",
             otel.status_code = tracing::field::Empty,
             gen_ai.operation.name = "execute_tool",
-            gen_ai.agent.id = %agent_id,
+            gen_ai.agent.id = tracing::field::Empty,
+            enduser.id = tracing::field::Empty,
+            mcp.client.name = tracing::field::Empty,
             tool.name = %tool_name,
             gen_ai.tool.call.id = %call_id,
             tool.success = tracing::field::Empty,
@@ -400,6 +448,14 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
             tool.result = tracing::field::Empty,
             error.message = tracing::field::Empty,
         );
+        if user_role.is_none() {
+            span.record("gen_ai.agent.id", agent_id.to_string().as_str());
+        } else {
+            span.record("enduser.id", user_id.to_string().as_str());
+            if let Some(c) = client_name(headers, &body) {
+                span.record("mcp.client.name", c.as_str());
+            }
+        }
         // The arguments are known before the call, so record them now; the
         // read path reads `tool.arguments` as the span's input. Use the real
         // tool's arguments, unwrapping a `nasiko_call_tool` wrapper, to match
@@ -432,15 +488,26 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
         span
     });
 
-    let request = protocol::handle_request(
-        &state.mcp,
-        user_id,
-        agent_id,
-        &body,
-        traceparent,
-        verified_flow_id.as_deref(),
-        session_mode,
-    );
+    if let Some(role) = user_role {
+        tracing::info!(%user_id, ?role, client = ?client_name(headers, &body), %method, "mcp gateway: user call");
+    }
+    let request = async {
+        match user_role {
+            Some(role) => handle_user_request(state, user_id, role, &body).await,
+            None => {
+                protocol::handle_request(
+                    &state.mcp,
+                    user_id,
+                    agent_id,
+                    &body,
+                    traceparent,
+                    verified_flow_id.as_deref(),
+                    session_mode,
+                )
+                .await
+            }
+        }
+    };
     let result = match &tool_span {
         Some(span) => {
             use tracing::Instrument as _;
@@ -543,6 +610,187 @@ async fn dispatch(state: &AppState, token: &str, headers: &HeaderMap, body: Valu
 // the identity header sent to system backends — never a raw, unverified
 // `traceparent`.
 use crate::mcp::identity::{SessionResolution, bearer_token, flow_user, session_identity};
+
+/// What a bearer looks like before any lookup.
+#[derive(Debug, PartialEq, Eq)]
+enum BearerKind {
+    AgentToken,
+    MaybeUser,
+}
+
+fn classify_bearer(token: &str) -> BearerKind {
+    if token.starts_with("ngt_") {
+        BearerKind::AgentToken
+    } else {
+        BearerKind::MaybeUser
+    }
+}
+
+fn role_for(is_superuser: bool, is_workspace_admin: bool) -> UserRole {
+    if is_superuser {
+        UserRole::Superuser
+    } else if is_workspace_admin {
+        UserRole::WorkspaceAdmin
+    } else {
+        UserRole::Member
+    }
+}
+
+/// The user-JWT path is only for `/api/mcp` (not the `/s/{token}` route) and never for `ngt_` tokens.
+fn user_path_allowed(allow_user: bool, token: &str) -> bool {
+    allow_user && classify_bearer(token) == BearerKind::MaybeUser
+}
+
+/// The `access_token` session cookie, only when the request has no `Authorization` header at all
+/// (an unusable `Authorization` value is a failed bearer, never a reason to fall back to a cookie).
+fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
+    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return None;
+    }
+    crate::auth::middleware::extract_token(headers)
+}
+
+/// A device-bound JWT is not a user credential for the gateway.
+fn claims_usable_as_user(device_id: Option<Uuid>) -> bool {
+    device_id.is_none()
+}
+
+/// Validate `token` as a user JWT (same rules as `validate_bearer`).
+/// `None` = not a user credential; caller falls through to the agent path.
+async fn user_caller(state: &AppState, token: &str) -> Option<(Uuid, UserRole)> {
+    if classify_bearer(token) == BearerKind::AgentToken {
+        return None;
+    }
+    let claims = crate::auth::middleware::validate_session_token(state, token)
+        .await
+        .ok()?;
+    if !claims_usable_as_user(claims.device_id) {
+        return None;
+    }
+    let user_id = claims.user_uuid().ok()?;
+    let admin = !claims.is_superuser && crate::auth::rbac::is_workspace_admin(state, &claims).await;
+    Some((user_id, role_for(claims.is_superuser, admin)))
+}
+
+fn client_name(headers: &HeaderMap, body: &Value) -> Option<String> {
+    body.pointer("/params/clientInfo/name")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .or_else(|| {
+            headers
+                .get(axum::http::header::USER_AGENT)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        })
+}
+
+/// JSON-RPC handling for a human caller: no agent, no flow. Tools gated by
+/// `user_policy` (default deny) on top of the user's own connector reach.
+async fn handle_user_request(
+    state: &AppState,
+    user_id: Uuid,
+    role: UserRole,
+    body: &Value,
+) -> Option<Value> {
+    use nasiko_mcp_gateway::permissions::{EffectiveAccess, PermissionContext};
+    let method = body.get("method").and_then(Value::as_str).unwrap_or("");
+    let req_id = body.get("id").cloned()?;
+    if !protocol::implements(method) {
+        return Some(protocol::rpc_error(
+            &req_id,
+            codes::METHOD_NOT_FOUND,
+            format!("Method not found: {method}"),
+        ));
+    }
+    if method == "ping" {
+        return Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": {} }));
+    }
+    let fail = |code: i64, msg: String| Some(protocol::rpc_error(&req_id, code, msg));
+    let mcp = &state.mcp;
+    if method == "initialize" {
+        return Some(protocol::handle_initialize(
+            &req_id,
+            body,
+            &mcp.config.gateway_instructions,
+            &[],
+        ));
+    }
+    let accessible = match mcp
+        .authorizer
+        .list_accessible_connectors(&mcp.db, user_id)
+        .await
+    {
+        Ok(c) => c,
+        Err(e) => return fail(codes::INTERNAL_ERROR, e.to_string()),
+    };
+    let perms = PermissionContext {
+        agent_id: Uuid::nil(),
+        enabled_connectors: accessible.iter().map(|c| c.id).collect(),
+        rules: Vec::new(),
+        hash: String::new(),
+    };
+    // The user's own access limits gate direct calls exactly as they gate their agents:
+    // a connector tool denied to this user is neither listed nor callable here.
+    let ent = match nasiko_mcp_gateway::entitlements::load_user_entitlement(mcp, user_id).await {
+        Ok(e) => e,
+        Err(e) => return fail(e.json_rpc_code(), e.to_json_rpc().message),
+    };
+    let access = EffectiveAccess::new(&perms, &ent);
+    let mut resolved = match nasiko_mcp_gateway::session::resolve_session(mcp, user_id).await {
+        Ok(r) => r,
+        Err(e) => return fail(e.json_rpc_code(), e.to_json_rpc().message),
+    };
+    if resolved.servers.iter().any(|s| s.system) {
+        let signed = nasiko_mcp_gateway::identity::SignedIdentity::new(Uuid::nil(), user_id, None)
+            .sign(&mcp.config.identity_signing_key);
+        for s in resolved.servers.iter_mut().filter(|s| s.system) {
+            s.headers.insert(
+                nasiko_mcp_gateway::identity::IDENTITY_HEADER.to_string(),
+                signed.clone(),
+            );
+        }
+    }
+    let tools = match nasiko_mcp_gateway::aggregator::aggregate_tools(
+        mcp,
+        user_id,
+        &resolved.servers,
+        &resolved.connected_toolkits,
+        &resolved.toolkit_to_connector,
+        &access,
+        None,
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => return fail(e.json_rpc_code(), e.to_json_rpc().message),
+    };
+    if method == "tools/list" {
+        let tools = user_policy::filter_user_tools(tools, role);
+        return Some(json!({ "jsonrpc": "2.0", "id": req_id, "result": { "tools": tools } }));
+    }
+    // tools/call: the invoked tool (unwrapping `nasiko_call_tool`) must be in
+    // the user's listing and pass the policy.
+    let params = body.get("params").cloned().unwrap_or_else(|| json!({}));
+    let name = protocol::invoked_tool_name(&params);
+    let Some(spec) = tools
+        .iter()
+        .find(|t| t.get("name").and_then(Value::as_str) == Some(name))
+    else {
+        return fail(
+            codes::TOOL_BLOCKED,
+            "This tool is not available to users".into(),
+        );
+    };
+    if let Err(msg) = user_policy::authorize_user_tool(spec, role) {
+        return fail(codes::TOOL_BLOCKED, msg);
+    }
+    Some(
+        protocol::handle_tools_call(
+            mcp, user_id, &req_id, &params, &resolved, &access, None, None,
+        )
+        .await,
+    )
+}
 
 /// Build a well-formed `traceparent` for a flow id from a session token, so the
 /// rest of the gateway (flow events, tool-approval context) sees the same W3C
@@ -727,6 +975,68 @@ fn record_tool_usage(
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn cookie_session_is_read_only_without_an_authorization_header() {
+        let mut h = HeaderMap::new();
+        assert_eq!(cookie_session_token(&h), None);
+        h.insert(
+            axum::http::header::COOKIE,
+            "a=b; access_token=jwt.1.2".parse().unwrap(),
+        );
+        assert_eq!(cookie_session_token(&h).as_deref(), Some("jwt.1.2"));
+        // any Authorization header (even a non-Bearer one) wins: the cookie is never a fallback
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Basic xyz".parse().unwrap(),
+        );
+        assert_eq!(cookie_session_token(&h), None);
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            "Bearer ngt_1".parse().unwrap(),
+        );
+        assert_eq!(cookie_session_token(&h), None);
+    }
+
+    #[test]
+    fn ngt_tokens_are_agent_credentials() {
+        assert_eq!(classify_bearer("ngt_abc"), BearerKind::AgentToken);
+        assert_eq!(classify_bearer("eyJhbGciOi.x.y"), BearerKind::MaybeUser);
+        assert_eq!(classify_bearer("NGT_abc"), BearerKind::MaybeUser);
+        assert_eq!(classify_bearer(""), BearerKind::MaybeUser);
+    }
+
+    #[test]
+    fn device_bound_jwt_is_not_a_user_caller() {
+        assert!(!claims_usable_as_user(Some(Uuid::new_v4())));
+        assert!(claims_usable_as_user(None));
+    }
+
+    #[test]
+    fn token_path_never_takes_the_user_jwt_path() {
+        assert!(!user_path_allowed(false, "eyJhbGciOi.x.y"));
+        assert!(!user_path_allowed(false, "ngt_abc"));
+        assert!(!user_path_allowed(true, "ngt_abc"));
+        assert!(user_path_allowed(true, "eyJhbGciOi.x.y"));
+    }
+
+    #[test]
+    fn role_mapping() {
+        assert_eq!(role_for(true, false), UserRole::Superuser);
+        assert_eq!(role_for(true, true), UserRole::Superuser);
+        assert_eq!(role_for(false, true), UserRole::WorkspaceAdmin);
+        assert_eq!(role_for(false, false), UserRole::Member);
+    }
+
+    #[test]
+    fn client_name_prefers_client_info() {
+        let mut h = HeaderMap::new();
+        h.insert(axum::http::header::USER_AGENT, "curl".parse().unwrap());
+        let b = json!({"params": {"clientInfo": {"name": "claude-code"}}});
+        assert_eq!(client_name(&h, &b).as_deref(), Some("claude-code"));
+        assert_eq!(client_name(&h, &json!({})).as_deref(), Some("curl"));
+        assert_eq!(client_name(&HeaderMap::new(), &json!({})), None);
+    }
 
     #[test]
     fn tool_result_unwraps_the_text_envelope_and_parses_inner_json() {

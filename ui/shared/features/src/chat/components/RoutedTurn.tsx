@@ -18,6 +18,7 @@ import { notesFor, routedReplyText, type Step, type TurnState } from '../a2aRedu
 import {
   agentActivity,
   agentsAsked,
+  toolActivity,
   DELEGATE_PARALLEL,
   listAgents,
   statusLine,
@@ -100,15 +101,17 @@ function RoutedStatusLine({ live, now: fixed }: { live: LiveTurn; now?: number }
   const text = !line
     ? copy.phaseStarting
     : line.kind === 'asking'
-      ? line.agent === DELEGATE_PARALLEL
-        ? copy.delegateLabel(
-            live.state.steps.findLast((s) => s.name === DELEGATE_PARALLEL && !s.via)?.subTasks
-              ?.length ?? 0,
-          )
-        : copy.statusAsking(line.agent)
-      : line.kind === 'writing'
-        ? copy.statusWriting
-        : copy.statusWorking
+      ? copy.statusAsking(line.agent)
+      : line.kind === 'using'
+        ? line.tool === DELEGATE_PARALLEL
+          ? copy.delegateLabel(
+              live.state.steps.findLast((s) => s.name === DELEGATE_PARALLEL && !s.via)?.subTasks
+                ?.length ?? 0,
+            )
+          : copy.statusUsing(line.tool)
+        : line.kind === 'writing'
+          ? copy.statusWriting
+          : copy.statusWorking
   const secs = Math.max(0, Math.floor((now - live.startedAt) / 1000))
   return <WaitingLine label={text} secs={secs} testId="routed-status" />
 }
@@ -260,6 +263,7 @@ export function Activity({
   const listId = useId()
   // A paused turn hasn't ended: its open call waits on the request, so it reads Running.
   const rows = state ? agentActivity(state.steps, !live && !paused) : []
+  const toolRows = state ? toolActivity(state.steps, !live && !paused) : []
   const policies = (state?.steps ?? []).filter((s) => s.kind === 'policy')
   const nameRows =
     !rows.length && names
@@ -280,14 +284,16 @@ export function Activity({
 
   // "Didn't finish" is its own summary, not a failure.
   const failed =
-    rows.filter((r) => r.summary === 'failed' || r.summary === 'mixed').length + policies.length
+    [...rows, ...toolRows].filter((r) => r.summary === 'failed' || r.summary === 'mixed').length +
+    policies.length
   // run_dynamic_workflow lanes: task cards + View run, shown outside the collapsed list (as StepChips).
   const parallel = (state?.steps ?? []).filter((s) => !s.via && s.subTasks?.length)
   const lanes = parallel.map((s) => (
     <ParallelGroup key={`pg-${s.key}`} tasks={s.subTasks ?? []} executionId={s.executionId} />
   ))
-  if (!count && !policies.length && !parallel.length && !flows?.failed) return null
-  if (flows?.failed && !count) {
+  if (!count && !toolRows.length && !policies.length && !parallel.length && !flows?.failed)
+    return null
+  if (flows?.failed && !count && !toolRows.length) {
     return (
       <div className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground">
         {copy.agentDetailsUnavailable}{' '}
@@ -313,7 +319,7 @@ export function Activity({
         ) : (
           <ChevronRight className="size-3" aria-hidden />
         )}
-        {copy.activity(count)}
+        {copy.activity(count, toolRows.length)}
         {failed ? (
           <span className="inline-flex items-center gap-0.5 text-destructive">
             <CircleAlert className="size-3" aria-hidden />
@@ -328,7 +334,16 @@ export function Activity({
           {traceId && !live ? (
             <OpenFlowLink flowId={traceId} size="xs" variant="ghost" className={TOUCH} />
           ) : null}
-          <ul className="space-y-1" aria-label={copy.agentsUsedLabel}>
+          <ul
+            className="space-y-1"
+            aria-label={
+              toolRows.length
+                ? count
+                  ? copy.agentsAndToolsUsedLabel
+                  : copy.toolsUsedLabel
+                : copy.agentsUsedLabel
+            }
+          >
             {(rows.length ? rows : nameRows).map((r) => {
               const note = state ? notesFor(state, r.name) : undefined
               const lastResult = [...r.calls]
@@ -347,6 +362,18 @@ export function Activity({
                 />
               )
             })}
+            {toolRows.map((r) => (
+              <AgentRow
+                key={`tool-${r.name}`}
+                row={r}
+                live={live}
+                excerpt={
+                  [...r.calls].reverse().find((c) => c.detail && c.status !== 'running')?.detail
+                }
+                agents={undefined}
+                traceId={null}
+              />
+            ))}
           </ul>
           {policies.map((p) => {
             const limit = policyLimit(p.detail)
