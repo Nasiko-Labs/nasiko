@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use nasiko_evals::gate::{self, GateRuns, GateVerdict, RunOutcome};
-use nasiko_evals::lang::{go, python};
+use nasiko_evals::lang::{go, node, python};
 use nasiko_evals::spec::{
     self, EXIT_BUILD, EXIT_MODEL_PATCH, EXIT_NO_TESTS, EXIT_TEST_PATCH, EnvSpec, Language,
 };
@@ -136,6 +136,7 @@ async fn test_scope(
         Language::C => return Ok(Some(Vec::new())),
         Language::Python => return Ok(python::test_scope(&task.test_patch)?),
         Language::Go => return Ok(go::test_scope(&task.patch, &task.test_patch)?),
+        Language::Node => return Ok(node::test_scope(spec, &task.test_patch)?),
         Language::Rust => {}
     }
     let mut files = Vec::new();
@@ -165,6 +166,9 @@ fn no_scope_reason(language: Language) -> &'static str {
         Language::Python => "build: the task's tests change no test module, so it has none to run",
         Language::Go => "build: no Go package owns the task's files, so it has no tests to run",
         Language::C => "build: the task has no tests to run",
+        Language::Node => {
+            "build: the task's tests change no runnable Node.js test file, so it has none to run"
+        }
     }
 }
 

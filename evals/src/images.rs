@@ -25,7 +25,7 @@ pub fn opencode_version() -> &'static str {
 }
 
 /// Node image opencode's npm package is installed from (the harness image's base).
-const NODE_IMAGE: &str = "node:22-bookworm-slim";
+const NODE_IMAGE: &str = crate::lang::node::DEFAULT_NODE_IMAGE;
 
 /// Cargo without debug info or incremental state: most of a `target/` directory is both, and
 /// the warm build is baked into the task image, so this is what keeps the image, the builder's
@@ -56,21 +56,50 @@ pub fn env_dockerfile(spec: &EnvSpec) -> String {
         spec::Language::Rust => CARGO_LEAN_ENV,
         spec::Language::Python => PYTHON_ENV,
         spec::Language::Go => GO_LOCAL_TOOLCHAIN_ENV,
-        spec::Language::C => "",
+        spec::Language::C | spec::Language::Node => "",
+    };
+    let node_install = if has_node_runtime(spec) {
+        // Node base images (e.g. `node:22-bookworm-slim` or custom `node:*` overrides) already
+        // ship Node and `npm`; avoid overwriting them or redundantly symlinking npm.
+        format!(
+            "RUN npm install -g opencode-ai@{version} && npm cache clean --force\n",
+            version = opencode_version(),
+        )
+    } else {
+        format!(
+            "# Node and opencode, as in the platform's OpenCode harness image.\n\
+             COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
+             COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
+             RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n",
+            version = opencode_version(),
+        )
     };
     format!(
         "FROM {toolchain}\n\
          RUN apt-get update \\\n    && apt-get install -y --no-install-recommends {packages} \\\n    && rm -rf /var/lib/apt/lists/*\n\
-         # Node and opencode, as in the platform's OpenCode harness image.\n\
-         COPY --from={NODE_IMAGE} /usr/local/bin/node /usr/local/bin/node\n\
-         COPY --from={NODE_IMAGE} /usr/local/lib/node_modules /usr/local/lib/node_modules\n\
-         RUN ln -sf ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \\\n    && npm install -g opencode-ai@{version} && npm cache clean --force\n\
+         {node_install}\
          ENV OPENCODE_DISABLE_AUTOUPDATE=1 OPENCODE_DISABLE_MODELS_FETCH=1 \\\n    OPENCODE_DISABLE_DEFAULT_PLUGINS=1 OPENCODE_DISABLE_LSP_DOWNLOAD=1 \\\n    OPENCODE_DISABLE_PROJECT_CONFIG=1\n\
          {cargo}",
         toolchain = spec.toolchain_image,
         packages = packages.join(" "),
-        version = opencode_version(),
     )
+}
+
+fn has_node_runtime(spec: &EnvSpec) -> bool {
+    if spec.toolchain_image == NODE_IMAGE {
+        return true;
+    }
+    if spec.language != spec::Language::Node {
+        return false;
+    }
+    let without_digest = spec
+        .toolchain_image
+        .split('@')
+        .next()
+        .unwrap_or(&spec.toolchain_image);
+    let last_segment = without_digest.rsplit('/').next().unwrap_or(without_digest);
+    let repo = last_segment.split(':').next().unwrap_or(last_segment);
+    repo == "node"
 }
 
 /// `source.tar` (the repo at the base commit: a `git archive`, or the forge's tarball, either
@@ -104,7 +133,7 @@ pub fn task_dockerfile(
     let jobs = match spec.language {
         spec::Language::Rust => Some(format!("CARGO_BUILD_JOBS={WARM_BUILD_JOBS} ")),
         spec::Language::Go | spec::Language::C => Some(String::new()),
-        spec::Language::Python => None,
+        spec::Language::Python | spec::Language::Node => None,
     };
     if let Some(jobs) = jobs {
         let _ = writeln!(
@@ -324,5 +353,36 @@ mod tests {
             a,
             task_image_tag(&s, "0123456789abcdef", &["-p a".into()], "x")
         );
+    }
+
+    #[test]
+    fn node_default_and_custom_images_install_opencode_cleanly_without_leaking_scope() {
+        let files = crate::lang::RepoFiles {
+            paths: vec!["package.json".into()],
+            ..Default::default()
+        };
+        let mut s = crate::lang::detect("Nasiko-Labs/node-demo", &files).expect("node");
+        let env = env_dockerfile(&s);
+        assert!(env.starts_with("FROM node:22-bookworm-slim\n"), "{env}");
+        assert!(env.contains(&format!(
+            "RUN npm install -g opencode-ai@{} && npm cache clean --force\n",
+            opencode_version()
+        )));
+        assert!(!env.contains("COPY --from="));
+        assert!(!env.contains("npm-cli.js"));
+        assert!(!env.contains("CARGO_"));
+
+        s.toolchain_image = "ghcr.io/mirror/node:20-bookworm-slim@sha256:deadbeef".into();
+        let custom_env = env_dockerfile(&s);
+        assert!(!custom_env.contains("COPY --from="));
+
+        let task = task_dockerfile(
+            "env:node",
+            &s,
+            &["test/secret.test.js".into()],
+            "diff --git a/t b/t\n",
+        );
+        assert!(task.contains("RUN npm install\n"));
+        assert!(!task.contains("test.patch") && !task.contains("test/secret.test.js"));
     }
 }
